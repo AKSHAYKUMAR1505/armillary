@@ -346,7 +346,7 @@ fn activity_follows_working_hours_with_quiet_days_and_a_weekend_gap() {
     assert!(busy >= 4, "expected several busy days, got {busy}: {per_day:?}");
     assert!(quiet_days >= 2, "expected quiet days / a weekend gap, got {quiet_days}: {per_day:?}");
     assert!(per_day.len() >= 10, "sessions should spread over at least 10 distinct days: {per_day:?}");
-    // work hours in US Central are 14:00Z to 02:00Z; nothing should start in the small hours there
+    // work hours in US Mountain are 14:00Z to 02:00Z; nothing should start in the small hours there
     let night: Vec<_> = hours.iter().filter(|h| (3..=10).contains(*h)).collect();
     assert!(night.is_empty(), "sessions should not start between 03:00Z and 10:59Z: {night:?}");
 }

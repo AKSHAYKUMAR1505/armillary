@@ -115,14 +115,14 @@ afterEach(() => {
 describe("fetchForecast", () => {
   it("returns parsed points on 200", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(200, okBody));
-    const f = await fetchForecast("hou-001");
-    expect(f.locationId).toBe("hou-001");
+    const f = await fetchForecast("tor-001");
+    expect(f.locationId).toBe("tor-001");
     expect(f.points).toHaveLength(1);
   });
 
   it("throws ForecastError on a 500", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse(500));
-    await expect(fetchForecast("hou-001")).rejects.toBeInstanceOf(ForecastError);
+    await expect(fetchForecast("tor-001")).rejects.toBeInstanceOf(ForecastError);
   });
 });
 ''')
@@ -156,7 +156,7 @@ describe("fetchForecast", () => {
     c2 = tst.edit("afterEach(() => {\n  vi.restoreAllMocks();\n});",
                   "afterEach(() => {\n  vi.restoreAllMocks();\n  vi.useRealTimers();\n});")
     new_tests = r'''
-    await expect(fetchForecast("hou-001")).rejects.toBeInstanceOf(ForecastError);
+    await expect(fetchForecast("tor-001")).rejects.toBeInstanceOf(ForecastError);
   });
 
   it("retries a 429 with backoff and then succeeds", async () => {
@@ -166,7 +166,7 @@ describe("fetchForecast", () => {
       .mockResolvedValueOnce(jsonResponse(429))
       .mockResolvedValueOnce(jsonResponse(503))
       .mockResolvedValueOnce(jsonResponse(200, okBody));
-    const pending = fetchForecast("hou-001", undefined, new RateLimiter(100, 100));
+    const pending = fetchForecast("tor-001", undefined, new RateLimiter(100, 100));
     await vi.runAllTimersAsync();
     const f = await pending;
     expect(spy).toHaveBeenCalledTimes(3);
@@ -179,18 +179,18 @@ describe("fetchForecast", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(jsonResponse(429, {}, { "retry-after": "2" }))
       .mockResolvedValueOnce(jsonResponse(200, okBody));
-    const pending = fetchForecast("hou-001", undefined, new RateLimiter(100, 100));
+    const pending = fetchForecast("tor-001", undefined, new RateLimiter(100, 100));
     await vi.advanceTimersByTimeAsync(1999);
     expect(spy).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(spy).toHaveBeenCalledTimes(2);
-    await expect(pending).resolves.toMatchObject({ locationId: "hou-001" });
+    await expect(pending).resolves.toMatchObject({ locationId: "tor-001" });
   });
 
   it("gives up after 4 retries and surfaces the status", async () => {
     vi.useFakeTimers();
     const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse(503));
-    const pending = fetchForecast("hou-001", undefined, new RateLimiter(100, 100));
+    const pending = fetchForecast("tor-001", undefined, new RateLimiter(100, 100));
     const assertion = expect(pending).rejects.toMatchObject({ status: 503 });
     await vi.runAllTimersAsync();
     await assertion;
@@ -220,7 +220,7 @@ describe("RateLimiter", () => {
   });
 });
 '''.strip("\n")
-    c3 = tst.edit('    await expect(fetchForecast("hou-001")).rejects.toBeInstanceOf(ForecastError);\n  });\n});',
+    c3 = tst.edit('    await expect(fetchForecast("tor-001")).rejects.toBeInstanceOf(ForecastError);\n  });\n});',
                   new_tests)
     t.append(asst("Writing the tests first: retry on 429/503, Retry-After, the retry cap, the delay curve and the limiter's burst behaviour.", [
         c1, c2, c3,
@@ -428,9 +428,9 @@ export async function fetchForecast(
       .mockResolvedValueOnce(jsonResponse(429, {}, { "retry-after": "2" }))
       .mockResolvedValueOnce(jsonResponse(200, okBody))
       .mockResolvedValueOnce(jsonResponse(200, okBody));
-    const a = fetchForecast("hou-001", undefined, limiter);
+    const a = fetchForecast("tor-001", undefined, limiter);
     await vi.advanceTimersByTimeAsync(10);
-    const b = fetchForecast("hou-002", undefined, limiter);
+    const b = fetchForecast("tor-002", undefined, limiter);
     await vi.advanceTimersByTimeAsync(1989);
     expect(spy).toHaveBeenCalledTimes(1);
     await vi.runAllTimersAsync();
@@ -535,7 +535,7 @@ import { describe, expect, it } from "vitest";
 import { AlertDedupe } from "./dedupe";
 import type { StormCell } from "./types";
 
-const cell: StormCell = { id: "cell-17", maxDbz: 52.4, lat: 29.78, lon: -95.82 };
+const cell: StormCell = { id: "cell-17", maxDbz: 52.4, lat: 43.68, lon: -79.83 };
 
 describe("AlertDedupe", () => {
   it("suppresses a repeat inside the ttl", () => {
@@ -559,7 +559,7 @@ describe("AlertDedupe", () => {
 });
 ''')
     t = []
-    t.append(user("Got a report from the Katy beta group: two push alerts for the same storm cell about a minute apart. "
+    t.append(user("Got a report from the Oslo beta group: two push alerts for the same storm cell about a minute apart. "
                   "dedupe is supposed to stop that. can you figure out why? the dedupe test has also been a flaky test on CI "
                   "all week so it might be related"))
     t.append(asst("Starting with the dedupe module, the monitor that calls it, and the test that keeps failing on CI.", [
@@ -1157,7 +1157,7 @@ function makePoints(startMs: number) {
 
 const now = Date.now();
 export const sampleForecast: Forecast = {
-  locationId: "hou-001",
+  locationId: "tor-001",
   points: makePoints(now - (now % HOUR)),
   fetchedAt: now - 3 * 60_000,
 };
@@ -1182,9 +1182,9 @@ export const sampleForecast: Forecast = {
              " Test Files  1 failed (1)",
              error=True, desc="Run the chart test with the clock near an hour boundary"),
         fx.edit("function makePoints(startMs: number) {", "export function makePoints(startMs: number) {"),
-        fx.edit("const now = Date.now();\nexport const sampleForecast: Forecast = {\n  locationId: \"hou-001\",\n  points: makePoints(now - (now % HOUR)),\n  fetchedAt: now - 3 * 60_000,\n};\n",
+        fx.edit("const now = Date.now();\nexport const sampleForecast: Forecast = {\n  locationId: \"tor-001\",\n  points: makePoints(now - (now % HOUR)),\n  fetchedAt: now - 3 * 60_000,\n};\n",
                 "/** Fixed reference time for tests: 2026-10-06 15:20 UTC. */\nexport const FIXTURE_NOW = Date.UTC(2026, 9, 6, 15, 20);\n\n"
-                "export function makeSampleForecast(now: number): Forecast {\n  return {\n    locationId: \"hou-001\",\n"
+                "export function makeSampleForecast(now: number): Forecast {\n  return {\n    locationId: \"tor-001\",\n"
                 "    points: makePoints(now - (now % HOUR)),\n    fetchedAt: now - 3 * 60_000,\n  };\n}\n"),
         tst.edit('import { describe, expect, it } from "vitest";\nimport { renderChartSvg } from "./ForecastChart";\nimport { sampleForecast } from "../test/fixtures";\n',
                  'import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";\nimport { renderChartSvg } from "./ForecastChart";\nimport { FIXTURE_NOW, makeSampleForecast } from "../test/fixtures";\n'),
@@ -1662,15 +1662,15 @@ import { loadSavedLocations, migrate, saveLocations } from "./savedLocations";
 
 const KEY = "skyline.savedLocations";
 const v1 = [
-  { id: "hou", name: "Houston", lat: 29.76, lon: -95.37 },
-  { id: "gls", name: "Galveston", lat: 29.3, lon: -94.8 },
+  { id: "tor", name: "Toronto", lat: 43.65, lon: -79.38 },
+  { id: "van", name: "Vancouver", lat: 49.3, lon: -123.1 },
 ];
 
 beforeEach(() => localStorage.clear());
 
 describe("saved locations schema migration", () => {
   it("migrates v1 arrays: lon becomes lng and alerts default to true", () => {
-    expect(migrate(v1)?.locations[0]).toEqual({ id: "hou", name: "Houston", lat: 29.76, lng: -95.37, alerts: true });
+    expect(migrate(v1)?.locations[0]).toEqual({ id: "tor", name: "Toronto", lat: 43.65, lng: -79.38, alerts: true });
   });
 
   it("drops v1 entries that are missing coordinates", () => {
@@ -1685,7 +1685,7 @@ describe("saved locations schema migration", () => {
   });
 
   it("round-trips v2", () => {
-    saveLocations([{ id: "hou", name: "Houston", lat: 29.76, lng: -95.37, alerts: false }]);
+    saveLocations([{ id: "tor", name: "Toronto", lat: 43.65, lng: -79.38, alerts: false }]);
     expect(loadSavedLocations()[0].alerts).toBe(false);
   });
 

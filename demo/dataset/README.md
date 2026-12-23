@@ -13,7 +13,7 @@ Never point the app, the importer or a scan at a real home folder. Run the app w
 
 ## What is in it
 
-- **Persona:** Alex Mercer, `alex.mercer@fictional-dev.invalid` (RFC 2606 reserved TLD). Work hours are US Central, so
+- **Persona:** Alex Mercer, `alex.mercer@fictional-dev.invalid` (RFC 2606 reserved TLD). Work hours are US Mountain, so
   sessions start between 14:00Z and 02:00Z.
 - **Window:** 14 days up to the fixed reference `2026-10-12T18:00:00Z` (a Monday): busy Tuesday to Thursday, a quiet
   Friday, nothing on Saturday 3 Oct or Sunday 11 Oct, one short evening session on Sunday 4 Oct and one on Saturday 10 Oct.

@@ -34,7 +34,7 @@ def det_uuid(key):
 
 
 def at(day, hhmm, sec=0):
-    """UTC datetime for 'YYYY-MM-DD' and 'HH:MM'. Work hours are US Central, so 14:00Z to 02:00Z."""
+    """UTC datetime for 'YYYY-MM-DD' and 'HH:MM'. Work hours are US Mountain, so 14:00Z to 02:00Z."""
     h, m = hhmm.split(":")
     y, mo, d = (int(p) for p in day.split("-"))
     return datetime.datetime(y, mo, d, int(h), int(m), sec, tzinfo=UTC)

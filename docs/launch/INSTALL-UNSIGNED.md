@@ -86,7 +86,7 @@ If you skip step 1, you can delete its folder by hand after quitting. In Finder,
 
 ## Sources
 
-All checked on 2 November 2026 (US Central).
+All checked on 2 November 2026.
 
 - Apple Support, "Open a Mac app from an unknown developer", Mac User Guide (the version shown was macOS 27), https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac. Source of "Overriding security settings to open an app is the most common way that a Mac gets infected with malware" and of the steps "choose Apple menu > System Settings, then click Privacy & Security in the sidebar", "Go to Security, then click Open", "Click Open Anyway", "This button is available for about an hour after you try to open the app" and "Enter your login password, then click OK".
 - Apple Support, "Safely open apps on your Mac" (published 27 May 2026), https://support.apple.com/en-us/102445. Source of "click the Open Anyway button" and "The warning prompt reappears and, if you're absolutely sure that you want to open the app anyway, you can click Open". Its example warning reads "Apple cannot check 'Example App' for malicious software" with the buttons Move to Trash and Done.
