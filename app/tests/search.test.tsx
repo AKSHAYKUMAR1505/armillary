@@ -117,6 +117,26 @@ describe("Search View (SPEC 2.7)", () => {
     expect(quoted.textContent).toBe("zzzq");
   });
 
+  it("clears stale hits after a failed search and recovers on success", async () => {
+    const { client } = fakeClient(2);
+    const search = client.search;
+    client.search = async (query, filter) => {
+      if (query === "lanternx") throw new Error("Search unavailable");
+      return search(query, filter);
+    };
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    expect(await screen.findAllByTestId("search-hit-item")).toHaveLength(2);
+    const box = screen.getByRole("searchbox");
+    await userEvent.type(box, "x");
+    expect(await screen.findByText("Search failed. Please try again.")).toBeInTheDocument();
+    expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
+    expect(screen.queryByText("Nothing matches")).not.toBeInTheDocument();
+    await userEvent.type(box, "y");
+    expect(await screen.findAllByTestId("search-hit-item")).toHaveLength(2);
+    expect(screen.queryByText("Search failed. Please try again.")).not.toBeInTheDocument();
+  });
+
   it("groups hits under a header per session with agent, title, project, date and count", async () => {
     const { client } = fakeClient(8);
     setArchiveClient(client);
