@@ -1,10 +1,20 @@
-# Armillary 0.1.1: release notes
+# Armillary 0.1.2: release notes
 
-Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.1, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.1.dmg` and `Armillary-0.1.1.app.zip` from the [v0.1.1 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.1).
+Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.2, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.2.dmg` and `Armillary-0.1.2.app.zip` from the [v0.1.2 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.2).
 
 macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
 
-## What is in 0.1.1
+## What changed since 0.1.1
+
+- **Claude Code tokens are counted once.** Claude Code writes one reply as several lines and repeats the reply's token count on each of them. 0.1.1 added up every line, so totals were too high. A reply now counts once. Totals already in your archive are corrected on the next import, for transcripts that are still on disk.
+- **Sessions that were cut off are imported.** When an agent is stopped while it writes, the last line of its transcript can end in the middle. 0.1.1 skipped such a session completely. The lines before the cut are imported now.
+- **Replaced transcripts keep their tokens.** When an agent replaces a transcript with a new file, replies that are only in the old file stay in the total, also while the new file grows. The next import of a replaced transcript no longer fails.
+- **Search follows the page.** The arrow keys move through search results in the order you see them. Thanks to @KaranDev316 (#26).
+- **The calendar stays reachable.** One day can always be reached with Tab, also after you change the month. Thanks to @KaranDev316 (#27).
+- **A failed search says so.** It clears the old results and shows a message. Thanks to @KaranDev316 (#28).
+- **The archive has one new table.** An archive from 0.1.1 or earlier opens with its content unchanged. An older version of the app cannot open an archive that 0.1.2 has opened. It says so and offers to move the archive aside.
+
+## What is in 0.1.2
 
 - **The first run, "the observatory opens".** A WebGL2 title sequence: night falls, an armillary sphere assembles ring by ring, a consent plaque lists what Armillary reads and never does, each agent it finds ignites as a star while its history imports, constellations form around your projects, and the view hands over to the Orrery. Driven by the real detection and import. Skip with Escape. Replay any time from the rail. Nothing is scanned until you consent.
 - **Seven views:** Orrery (live sessions as planets around project suns, with a "needs you" state), Almanac (history by day), Folio (a session read as a parchment document), Field Guide (80 built-in agents, with where each keeps its data and how much Armillary can do), Switchboard (MCP servers and rules files side by side, read-only), Launchpad (start a command-line agent or a shell in an embedded terminal in a project), Search (one full-text search over every imported session).
@@ -18,11 +28,12 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 ## Known limits
 
 - **Not externally audited.** Internal safety reviews found consent, link, export and deletion problems that this version fixes; no independent third-party audit has been done.
-- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.1 because saving the file was not finished.
+- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.2 because saving the file was not finished.
 - **64 MiB and 250,000 records per file.** Each history file, and each SQLite database or write-ahead log, is read whole and skipped above 64 MiB or 250,000 records, for every imported agent; the Field Guide shows "Skipped, too large" with the limit and the file's name. Very long sessions in one file are not imported. For Roo Code, Kilo Code and Cline, whose conversation spans several files, a task whose conversation file is too large can appear with fewer messages.
 - **Not now, a later decline and Delete archive and reset.** Choosing "Not now", declining on a Replay, or choosing Delete archive and reset stops the watcher, the live detector and any import: a running live-detector pass and an import that is about to start stop immediately; a file already being read finishes and nothing new is read. After "Not now" or a later decline, sessions imported earlier stay in the archive (and in the Almanac, Folio and Search) until Delete archive and reset.
 - **The archive keeps deleted transcripts.** When an agent deletes or prunes its own transcript, the archive keeps its copy until you use Delete archive and reset. There is no per-session delete.
-- **Claude Code sessions in the 0.1.1 download.** Token totals can be too high, because a reply that Claude Code writes as several lines is counted once per line. A session whose last line was cut off is not imported. Both are fixed in the source code since 0.1.1.
+- **Claude Code token totals.** Totals for sessions whose transcript is no longer on disk stay as an earlier version counted them, which can be too high. Output totals can be a little low, because Claude Code describes that number in its transcripts as a placeholder.
+- **PDF attachments.** A Claude Code session that has a PDF attached is not imported yet.
 - **Verified on sample data.** The built app was run end to end on a synthetic home folder (an invented developer and five invented projects). It has had little exercise against real agent folders.
 - **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Qwen's real message format is not expressible; Copilot CLI, Goose, Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time; Goose timestamps need an offset. Full list: `demo/dataset/README.md`.
 - **"Needs you"** appears only from an agent's own waiting signal; otherwise a session shows as working, idle or unknown.
