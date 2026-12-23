@@ -24,11 +24,23 @@ pub fn read_jsonl(boundary: &ReadBoundary, path: &Path) -> Result<Vec<Value>, Re
     let bytes = boundary.read(path)?;
     parse_jsonl(&bytes.bytes[..])
 }
-/// A failed line read or malformed record invalidates the whole snapshot.
+/// A failed line read or malformed record invalidates the whole snapshot. The one exception is a last
+/// line that stops in the middle of a record: the agent was killed while it wrote it, or is still
+/// writing it. The records before it are kept, and the line is read again once the file has grown.
 pub fn parse_jsonl(reader: impl Read) -> Result<Vec<Value>, ReaderError> {
     let mut records = vec![];
-    for (line_number, line) in BufReader::new(reader).lines().enumerate() {
-        let line = line?;
+    let mut reader = BufReader::new(reader);
+    let mut bytes = vec![];
+    for line_number in 0.. {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        if !records.is_empty() && is_cut_off(&bytes) {
+            break;
+        }
+        let line = std::str::from_utf8(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -42,4 +54,12 @@ pub fn parse_jsonl(reader: impl Read) -> Result<Vec<Value>, ReaderError> {
         );
     }
     Ok(records)
+}
+/// A line without its line break that ends before its JSON value does. It may end inside a letter, but
+/// bytes that can never be UTF-8 are damage and not a cut.
+fn is_cut_off(line: &[u8]) -> bool {
+    line.last() != Some(&b'\n')
+        && !line.trim_ascii().is_empty()
+        && std::str::from_utf8(line).err().is_none_or(|e| e.error_len().is_none())
+        && serde_json::from_slice::<Value>(line).is_err_and(|e| e.is_eof())
 }

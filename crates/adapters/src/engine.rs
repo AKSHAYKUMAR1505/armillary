@@ -594,6 +594,7 @@ fn normalize_one(
     let native_parent_id = string(get(s.and_then(|s| s.parent_id.as_ref())));
     let mut messages = vec![];
     let mut observations = vec![];
+    let mut mapped_usage = BTreeMap::new();
     if let Some(s) = s {
         let input = get(s.tokens_in.as_ref()).and_then(Value::as_u64);
         let output = get(s.tokens_out.as_ref()).and_then(Value::as_u64);
@@ -719,9 +720,9 @@ fn normalize_one(
             let input = pointer(record, u.tokens_in_pointer.as_ref()).and_then(Value::as_u64);
             let output = pointer(record, u.tokens_out_pointer.as_ref()).and_then(Value::as_u64);
             if input.is_some() || output.is_some() {
-                let event_key = string(pointer(record, u.event_id_pointer.as_ref()))
-                    .or_else(|| native_event.clone());
-                observations.push(UsageObservation {
+                let mapped_key = string(pointer(record, u.event_id_pointer.as_ref()));
+                let event_key = mapped_key.clone().or_else(|| native_event.clone());
+                let observation = UsageObservation {
                     event_id: normalized_usage_id(
                         &session_id,
                         event_key.as_deref(),
@@ -737,7 +738,17 @@ fn normalize_one(
                     input_tokens: input,
                     output_tokens: output,
                     at,
-                });
+                };
+                // Records that share a mapped event id report the same event again, the later one
+                // with the more complete count. Cumulative counts depend on their order, so those
+                // are not merged and a conflicting repeat is still refused.
+                let index = mapped_key
+                    .filter(|_| observation.semantics == UsageSemantics::Delta)
+                    .map(|k| *mapped_usage.entry(k).or_insert(observations.len()));
+                match index.and_then(|i| observations.get_mut(i)) {
+                    Some(earlier) => *earlier = observation,
+                    None => observations.push(observation),
+                }
             }
         }
     }

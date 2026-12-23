@@ -25,7 +25,7 @@ Seven views, named like the parts of an observatory:
 |---|---|
 | **Orrery** | The live view. Each project is a sun, each running agent session is a planet circling it. A session that needs you swings to the front with a red halo and a "needs you" label. Arrow keys move between planets, Enter opens one. |
 | **Almanac** | History by day. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model. |
-| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is planned (switched off in 0.1.0). |
+| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is planned (not in 0.1.1). |
 | **Field Guide** | An illustrated entry for each of the **80 agents** in the built-in catalogue, niche ones included: whether it is installed, where its data lives on this Mac, how much Armillary can do with it, and a link to its docs. |
 | **Switchboard** | Each agent's MCP servers and rules files (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor rules and others) side by side, differences highlighted. Read-only in 0.1: it never changes a file. Key-looking values are masked. |
 | **Launchpad** | Start an installed command-line agent, or a plain shell, in an embedded terminal inside one of your projects. |
@@ -63,7 +63,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 ## Requirements
 
 - macOS (the only supported platform in 0.1; Windows history reads fail closed by design, and Linux is untested).
-- To build from source: a recent stable Rust toolchain (with `cargo` on your PATH, from [rustup.rs](https://rustup.rs)), Node.js with npm, and the Xcode command line tools.
+- To build from source: a recent stable Rust toolchain (with `cargo` on your PATH, from [rustup.rs](https://rustup.rs)), Node.js 22.12 or newer with npm, and the Xcode command line tools.
 
 ## Install
 

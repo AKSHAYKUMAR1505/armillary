@@ -102,6 +102,13 @@ Unknown semantics and mixed cumulative/delta streams retain the observations but
 leave totals unknown rather than invent an aggregation. Append imports merge usage
 by event ID before recomputing totals.
 
+An adapter whose agent writes one event as several records maps the shared ID with
+`event_id_pointer`. For delta usage those records become one observation with the values
+of the last record. When a file is replaced (a new generation), its own count of an event it still
+holds replaces the accepted one; after an importer version change none of the earlier
+counts are carried over, because the event IDs may differ. A replay of the replaced file
+is compared with the session after this merge.
+
 Session-level mapped token fields are cumulative summaries. Do not also configure
 them alongside delta usage without a dedicated reconciliation policy: mixed
 semantics intentionally produce unknown totals.

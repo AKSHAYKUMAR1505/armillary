@@ -10,19 +10,32 @@ use std::io::Write;
 use tempfile::tempdir;
 
 #[test]
-fn test_jsonl_reader_normal_and_truncated() {
+fn test_jsonl_reader_skips_only_a_cut_off_last_line() {
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("session.jsonl");
+    let read = |bytes: &[u8]| {
+        File::create(&file_path).unwrap().write_all(bytes).unwrap();
+        read_jsonl(&file_path)
+    };
+    let whole = "{\"type\":\"user\",\"content\":\"hello\"}\n   \n{\"type\":\"assistant\",\"content\":\"world\"}\n";
 
-    {
-        let mut f = File::create(&file_path).unwrap();
-        writeln!(f, r#"{{"type":"user","content":"hello"}}"#).unwrap();
-        writeln!(f, r#"   "#).unwrap(); // empty whitespace line
-        writeln!(f, r#"{{"type":"assistant","content":"world"}}"#).unwrap();
-        write!(f, r#"{{"type":"truncated_json_line"#).unwrap(); // mid-line EOF / malformed
-    }
+    // An agent that was killed while it wrote its last line: the lines before it are kept.
+    let cut = format!("{whole}{{\"type\":\"assistant\",\"content\":\"caf\u{e9}");
+    assert_eq!(read(cut.as_bytes()).unwrap().len(), 2);
+    // Also when the cut is in the middle of a letter that takes two bytes.
+    assert_eq!(read(&cut.as_bytes()[..cut.len() - 1]).unwrap().len(), 2);
+    // A whole last line without a line break counts.
+    assert_eq!(read(format!("{whole}{{\"type\":\"user\"}}").as_bytes()).unwrap().len(), 3);
 
-    assert!(matches!(read_jsonl(&file_path), Err(ReaderError::Parse(_))));
+    // Everything else that cannot be read still fails the file.
+    let fails = |bytes: &[u8]| assert!(matches!(read(bytes), Err(ReaderError::Parse(_))));
+    fails(format!("{whole}{{\"type\":\"cut\n{whole}").as_bytes()); // in the middle
+    fails(format!("{whole}{{\"type\":\"cut\n").as_bytes()); // last, but the line was finished
+    fails(format!("{whole}not json").as_bytes()); // unfinished, but not the start of a record
+    fails(b"{\"type\":\"cut"); // nothing was read at all
+    // A last line with bytes that can never be UTF-8 is damaged, not only cut off.
+    let damaged = [whole.as_bytes(), b"{\"type\":\"\xffcut"].concat();
+    assert!(matches!(read(&damaged), Err(ReaderError::Io(_))));
 }
 
 #[test]

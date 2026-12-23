@@ -34,8 +34,13 @@ echo "== frontend"; npm run build
 touch src-tauri/src/main.rs   # the frontend is embedded at compile time
 # A release binary must not carry the build machine's folder names (panic messages embed source paths
 # from the cargo registry and the repository). The last matching prefix wins, so the repository comes last.
-REMAP="--remap-path-prefix=$HOME=~ --remap-path-prefix=$ROOT=armillary"
-echo "== release binary"; ( cd "$ROOT" && RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$REMAP" cargo build ${OFFLINE_FLAG:+$OFFLINE_FLAG} --release --manifest-path app/src-tauri/Cargo.toml --features tauri/custom-protocol )
+# CARGO_ENCODED_RUSTFLAGS separates flags with the byte 0x1f, so a folder name may contain spaces; cargo then
+# ignores RUSTFLAGS, so flags the caller set are carried over, unless the caller set the encoded ones, even to nothing.
+SEP=$'\x1f'
+FLAGS="${CARGO_ENCODED_RUSTFLAGS-$(printf '%s' "${RUSTFLAGS:-}" | tr -s ' ' "$SEP")}"
+FLAGS="${FLAGS#"$SEP"}"; FLAGS="${FLAGS%"$SEP"}"
+FLAGS="${FLAGS:+$FLAGS$SEP}--remap-path-prefix=$HOME=~$SEP--remap-path-prefix=$ROOT=armillary"
+echo "== release binary"; ( cd "$ROOT" && CARGO_ENCODED_RUSTFLAGS="$FLAGS" cargo build ${OFFLINE_FLAG:+$OFFLINE_FLAG} --release --manifest-path app/src-tauri/Cargo.toml --features tauri/custom-protocol )
 if strings -a "$ROOT/app/src-tauri/target/release/orrery-app" | grep -q "$HOME"; then
   echo "FAIL: the release binary still contains $HOME paths" >&2; exit 1
 fi

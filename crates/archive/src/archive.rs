@@ -353,24 +353,7 @@ impl Archive {
             if let Some(previous) = previous {
                 let previous: Session = serde_json::from_str(&previous)?;
                 if matches!(batch.mode, ImportMode::Append { .. }) || new_generation {
-                    let mut obs = previous.usage.observations;
-                    obs.extend(session.usage.observations);
-                    session.usage = Usage::from_observations(obs).map_err(ArchiveError::Invalid)?;
-                    session.started_at = previous.started_at.or(session.started_at);
-                    if session.completion.is_none() {
-                        session.completion = previous.completion;
-                        session.ended_at = previous.ended_at;
-                        if session.completion.is_some() {
-                            session.status = previous.status;
-                        }
-                    }
-                    session.project_root = session.project_root.or(previous.project_root);
-                    session.title = session.title.or(previous.title);
-                    session.model = session.model.or(previous.model);
-                    session.installation_id = session.installation_id.or(previous.installation_id);
-                    session.parent_id = session.parent_id.or(previous.parent_id);
-                    session.native_parent_id =
-                        session.native_parent_id.or(previous.native_parent_id);
+                    keep_earlier(previous, &mut session, new_generation)?;
                 }
             }
             write_session(&tx, &session)?;
@@ -930,6 +913,36 @@ fn validate_batch(b: &ImportBatch) -> Result<()> {
     }
     Ok(())
 }
+/// Carries over what the archive knows from the earlier part of a session that is appended to, or whose
+/// file was replaced.
+fn keep_earlier(previous: Session, session: &mut Session, replaced: bool) -> Result<()> {
+    let mut obs = previous.usage.observations;
+    if replaced {
+        // The file was replaced: its own count of an event it still holds is the one to keep. Another
+        // importer version may name the same events differently, and then the old counts cannot be told
+        // apart from the new ones.
+        let same_importer = previous.provenance.adapter_version == session.provenance.adapter_version;
+        let again: BTreeSet<_> = session.usage.observations.iter().map(|o| &o.event_id).collect();
+        obs.retain(|o| same_importer && !again.contains(&o.event_id));
+    }
+    obs.append(&mut session.usage.observations);
+    session.usage = Usage::from_observations(obs).map_err(ArchiveError::Invalid)?;
+    session.started_at = previous.started_at.or(session.started_at);
+    if session.completion.is_none() {
+        session.completion = previous.completion;
+        session.ended_at = previous.ended_at;
+        if session.completion.is_some() {
+            session.status = previous.status;
+        }
+    }
+    session.project_root = session.project_root.take().or(previous.project_root);
+    session.title = session.title.take().or(previous.title);
+    session.model = session.model.take().or(previous.model);
+    session.installation_id = session.installation_id.take().or(previous.installation_id);
+    session.parent_id = session.parent_id.take().or(previous.parent_id);
+    session.native_parent_id = session.native_parent_id.take().or(previous.native_parent_id);
+    Ok(())
+}
 fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     for n in &b.sessions {
         let current: Option<String> = tx
@@ -943,7 +956,13 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
             return invalid("checkpoint replay contains an unknown session");
         };
         let current: Session = serde_json::from_str(&current)?;
-        if current != n.session {
+        let mut replayed = n.session.clone();
+        if b.source.generation > 1 {
+            // What was accepted for a replaced file includes what the file before it held.
+            keep_earlier(current.clone(), &mut replayed, true)?;
+            replayed.turns = current.turns;
+        }
+        if current != replayed {
             return invalid("checkpoint replay changes session metadata");
         }
         for m in &n.messages {

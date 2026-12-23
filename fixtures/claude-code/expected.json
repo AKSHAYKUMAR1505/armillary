@@ -14,7 +14,7 @@
         },
         "source_id": "claude-code-projects",
         "adapter_id": "claude-code",
-        "adapter_version": "1.1.0",
+        "adapter_version": "1.2.0",
         "source_path": "projects/my-web-app/session-001.jsonl",
         "file_identity": "synthetic:projects/my-web-app/session-001.jsonl",
         "generation": 1,

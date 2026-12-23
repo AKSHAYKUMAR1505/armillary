@@ -16,6 +16,9 @@ for p in app design ui/orrery ui/folio ui/firstrun; do
   name="vitest-$(echo "$p" | tr / -)"
   (cd "$ROOT/$p" && npx vitest run 2>&1) > "$LOG/$name.txt" || status=1
 done
+# The release script, in a folder with a space (prints its own ok or FAIL line)
+bash "$ROOT/tools/build-release.test.sh" > "$LOG/build-release.txt" 2>&1 || status=1
+tail -1 "$LOG/build-release.txt"
 
 echo "suite                    passed  failed  ignored"
 for f in "$LOG"/cargo-workspace.txt "$LOG"/cargo-app.txt; do

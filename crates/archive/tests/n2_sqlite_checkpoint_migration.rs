@@ -16,7 +16,8 @@ use std::path::Path;
 fn align(a: &Archive, b: &mut ImportBatch) {
     let Some(old) = a.source_checkpoint(&b.source.key()).unwrap() else { return };
     let new = &b.source.checkpoint;
-    let unchanged = new.offset == old.checkpoint.offset
+    let unchanged = b.source.adapter_version == old.adapter_version
+        && new.offset == old.checkpoint.offset
         && new.records == old.checkpoint.records
         && new.digest == old.checkpoint.digest
         && b.source.file_identity == old.file_identity;

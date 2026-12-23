@@ -928,7 +928,10 @@ impl Importer {
                         let prior = self.archive.source_checkpoint(&key).map_err(|e| e.to_string())?;
 
                         if let Some(old) = prior {
-                            let file_unchanged = batch.source.checkpoint.offset == old.checkpoint.offset
+                            // A newer importer can read the same bytes differently, so its reading replaces the
+                            // accepted one as the next revision; as a replay it would be refused.
+                            let file_unchanged = batch.source.adapter_version == old.adapter_version
+                                && batch.source.checkpoint.offset == old.checkpoint.offset
                                 && batch.source.checkpoint.records == old.checkpoint.records
                                 && batch.source.checkpoint.digest == old.checkpoint.digest
                                 && batch.source.file_identity == old.file_identity;
@@ -2041,6 +2044,49 @@ mod tests {
         assert!(codes.is_empty(), "{codes:?}");
         assert_eq!(archive.search("zephyrwick", &SearchFilter::default()).unwrap().len(), 2);
         assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty());
+    }
+
+    /// An archive written by an older version of an importer: the files have not changed, but they are
+    /// read differently now. The new reading replaces the old one instead of stopping the import.
+    #[test]
+    fn an_unchanged_file_is_read_again_after_its_importer_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let project = home.join(".claude/projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let line = |uuid: &str| {
+            format!(
+                r#"{{"type":"assistant","uuid":"{uuid}","sessionId":"s1","timestamp":"2026-10-12T14:10:00.000Z","cwd":"/work","message":{{"id":"msg_1","role":"assistant","model":"m","content":[{{"type":"text","text":"{uuid}"}}],"usage":{{"input_tokens":100,"output_tokens":10}}}}}}"#
+            )
+        };
+        std::fs::write(project.join("s1.jsonl"), format!("{}\n{}\n", line("a1"), line("a2"))).unwrap();
+
+        let now = builtin_adapters().into_iter().find(|a| a.id == "claude-code").unwrap();
+        // What 1.1.0 did: one count per line.
+        let mut before = now.clone();
+        before.adapter_version = "1.1.0".into();
+        for source in &mut before.history_sources {
+            let records = source.mapping.as_mut().and_then(|m| m.records.as_mut()).unwrap();
+            records.usage.as_mut().unwrap().event_id_pointer = None;
+        }
+        let targets = |adapter: &AdapterDef| vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![home.join(".claude")] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let env = scoped_env(&home);
+        let output = || {
+            let sessions = archive.sessions_query(&SessionFilter::default()).unwrap().items;
+            assert_eq!(sessions.len(), 1);
+            sessions[0].usage.output_tokens
+        };
+
+        importer.run_with_env(&targets(&before), None, &env, &|_| {}).unwrap();
+        assert_eq!(output(), Some(20));
+        importer.run_with_env(&targets(&now), None, &env, &|_| {}).unwrap();
+        assert_eq!(output(), Some(10));
+        // And once it is up to date, an unchanged file is only a replay again.
+        importer.run_with_env(&targets(&now), None, &env, &|_| {}).unwrap();
+        assert_eq!(output(), Some(10));
+        assert_eq!(archive.stats().unwrap().messages, 2);
     }
 }
 
