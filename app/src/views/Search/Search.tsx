@@ -75,7 +75,7 @@ interface Group {
   hits: Array<{ hit: SearchResult; index: number }>;
 }
 
-/** Group hits by session, in the order each session's best hit arrived; each hit keeps its overall index. */
+/** Group hits by session, in the order each session's best hit arrived; index hits in display order for keyboard navigation. */
 function groupHits(hits: SearchResult[]): Group[] {
   const order: Group[] = [];
   const byId = new Map<string, Group>();
@@ -95,6 +95,10 @@ function groupHits(hits: SearchResult[]): Group[] {
     }
     group.hits.push({ hit, index });
   });
+  let displayIndex = 0;
+  for (const group of order) {
+    for (const item of group.hits) item.index = displayIndex++;
+  }
   return order;
 }
 

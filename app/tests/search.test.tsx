@@ -243,6 +243,23 @@ describe("Search View (SPEC 2.7)", () => {
     expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", 2);
   });
 
+  it("moves through interleaved sessions in the order displayed", async () => {
+    const { client } = fakeClient();
+    client.search = async () => ({
+      items: [hit(1), hit(6), hit(2)], limit: 20, offset: 0, has_more: false,
+    });
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    const hits = await screen.findAllByTestId("search-hit-item");
+    hits[0].focus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(hits[1]).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(hits[2]).toHaveFocus();
+    await userEvent.keyboard("{ArrowUp}");
+    expect(hits[1]).toHaveFocus();
+  });
+
   it("supports arrow-key navigation across hits, including across groups", async () => {
     const { client } = fakeClient(8);
     setArchiveClient(client);
