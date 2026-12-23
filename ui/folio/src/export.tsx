@@ -21,10 +21,15 @@ export interface ExportOptions {
   theme?: Theme;
 }
 
-/** 41 min, 1 h 12 min, "still open", or "duration unknown" when the start is not known. */
-export function formatDuration(startedAt: number | null, endedAt: number | null): string {
+/** A missing end alone does not tell us whether the session is still running. */
+export function formatDuration(
+  startedAt: number | null,
+  endedAt: number | null,
+  status: Session["status"] = "unknown",
+): string {
   if (startedAt === null) return "duration unknown";
-  if (endedAt === null || endedAt <= startedAt) return "still open";
+  if (endedAt === null) return status === "working" ? "still open" : "duration unknown";
+  if (endedAt < startedAt) return "duration unknown";
   const minutes = Math.round((endedAt - startedAt) / 60_000);
   if (minutes < 60) return `${minutes} min`;
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
@@ -141,7 +146,7 @@ function usageLine(session: NormalizedSession["session"]): string {
     `**agent** ${session.agent_id}`,
     tokensLabel(session),
     `${session.turns} turns`,
-    formatDuration(session.started_at, session.ended_at),
+    formatDuration(session.started_at, session.ended_at, session.status),
   ].join(" . ");
 }
 
@@ -222,7 +227,7 @@ export function exportHtml(session: NormalizedSession, options: ExportOptions = 
         <span className="folio-foot__model">{modelLabel(source.session)}</span>
         <span className="folio-foot__count">{tokensLabel(source.session)}</span>
         <span className="folio-foot__item">{`${source.session.turns} turns`}</span>
-        <span className="folio-foot__item">{formatDuration(source.session.started_at, source.session.ended_at)}</span>
+        <span className="folio-foot__item">{formatDuration(source.session.started_at, source.session.ended_at, source.session.status)}</span>
       </footer>
     </div>,
   );
