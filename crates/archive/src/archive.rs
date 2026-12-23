@@ -361,10 +361,7 @@ impl Archive {
                     replaced = Some(earlier);
                     keep_earlier(previous, &mut session);
                 } else if matches!(batch.mode, ImportMode::Append { .. }) {
-                    let mut observations = previous.usage.observations.clone();
-                    observations.append(&mut session.usage.observations);
-                    session.usage = Usage::from_observations(observations).map_err(ArchiveError::Invalid)?;
-                    keep_earlier(previous, &mut session);
+                    append_to(previous, &mut session)?;
                 } else if let Some(earlier) = EarlierUsage::load(&tx, &key, &session.id)? {
                     session.usage = earlier.with(&session)?;
                 }
@@ -968,6 +965,14 @@ impl EarlierUsage {
         Usage::from_observations(earlier.chain(new).cloned().collect()).map_err(ArchiveError::Invalid)
     }
 }
+/// Puts the part of a session that was appended to its file behind what the archive already holds of it.
+fn append_to(previous: Session, session: &mut Session) -> Result<()> {
+    let mut observations = previous.usage.observations.clone();
+    observations.append(&mut session.usage.observations);
+    session.usage = Usage::from_observations(observations).map_err(ArchiveError::Invalid)?;
+    keep_earlier(previous, session);
+    Ok(())
+}
 /// Carries over what the archive knows from the earlier part of a session that is appended to, or whose
 /// file was replaced.
 fn keep_earlier(previous: Session, session: &mut Session) {
@@ -1000,14 +1005,14 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         };
         let current: Session = serde_json::from_str(&current)?;
         let mut replayed = n.session.clone();
-        if b.source.generation > 1 {
+        if matches!(b.mode, ImportMode::Append { .. }) {
+            // Adding the same part once more changes nothing.
+            append_to(current.clone(), &mut replayed)?;
+            replayed.turns = current.turns;
+        } else if b.source.generation > 1 {
             // What was accepted for a replaced file includes what the file before it held. Archives of
             // schema 3 and older did not keep that usage apart, so there the accepted one stands in for it.
-            // An append holds only what it added, so there it stands in for the rest of the new file too.
-            let earlier = match b.mode {
-                ImportMode::Append { .. } => None,
-                ImportMode::Snapshot => EarlierUsage::load(tx, &b.source.key(), &n.session.id)?,
-            };
+            let earlier = EarlierUsage::load(tx, &b.source.key(), &n.session.id)?;
             replayed.usage = earlier.unwrap_or_else(|| EarlierUsage::of(&current)).with(&replayed)?;
             keep_earlier(current.clone(), &mut replayed);
             replayed.turns = current.turns;

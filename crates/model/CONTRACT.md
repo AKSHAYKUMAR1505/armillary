@@ -111,8 +111,9 @@ before the replacement in `earlier_usage` and repeats this merge for every later
 new file. So an event only the old file held stays counted, and an event the agent rewrote inside
 the new file is counted once. If the importer goes back to the version the kept counts came from,
 they count again. A snapshot replay of the replaced file is compared with the session after this
-merge, and an append replay with the accepted session. An archive written before schema 4 has no `earlier_usage`. For a file that was already
-replaced there, the next snapshot counts only that file, as before.
+merge. A replay of an append, for any file, is added to the accepted session the way the import adds
+it and must leave that session unchanged. An archive written before schema 4 has no `earlier_usage`.
+For a file that was already replaced there, the next snapshot counts only that file, as before.
 
 Session-level mapped token fields are cumulative summaries. Do not also configure
 them alongside delta usage without a dedicated reconciliation policy: mixed
