@@ -136,6 +136,8 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
   };
 
   const handlePrevMonth = () => {
+    const lastDay = new Date(viewYear, viewMonth, 0).getDate();
+    setFocusedDay((day) => Math.min(day, lastDay));
     if (viewMonth === 0) {
       setViewMonth(11);
       setViewYear((y) => y - 1);
@@ -145,6 +147,8 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
   };
 
   const handleNextMonth = () => {
+    const lastDay = new Date(viewYear, viewMonth + 2, 0).getDate();
+    setFocusedDay((day) => Math.min(day, lastDay));
     if (viewMonth === 11) {
       setViewMonth(0);
       setViewYear((y) => y + 1);

@@ -542,6 +542,18 @@ describe("appNow and the date picker", () => {
     expect(appNow()).toBeGreaterThanOrEqual(before);
   });
 
+  it.each([
+    ["2031-01-31", "Next month", "2031-02-28"],
+    ["2032-03-31", "Previous month", "2032-02-29"],
+  ])("keeps one day tabbable when leaving %s", (from, direction, expected) => {
+    render(<DateRangePicker from={from} onChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Date range/i }));
+    fireEvent.click(screen.getByRole("button", { name: direction }));
+    const days = screen.getAllByRole("gridcell").filter((day) => day.tabIndex === 0);
+    expect(days).toHaveLength(1);
+    expect(days[0]).toHaveAttribute("data-date", expected);
+  });
+
   it("anchors today, the presets and the default month on appNow()", async () => {
     (window as unknown as Record<string, unknown>).__ARMILLARY_NOW__ = new Date(2031, 2, 15, 12, 0).getTime();
     const onChange = vi.fn();
