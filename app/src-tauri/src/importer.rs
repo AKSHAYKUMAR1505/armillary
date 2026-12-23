@@ -2088,6 +2088,58 @@ mod tests {
         assert_eq!(output(), Some(10));
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
+
+    /// The agent replaced a transcript by a shorter one and goes on writing to it. The replies that only
+    /// the old file held stay in the archive, and so do their tokens.
+    #[test]
+    fn a_replaced_transcript_keeps_the_tokens_of_the_old_file_while_it_grows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let project = home.join(".claude/projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        // (id, line in the file, output tokens). The archive refuses another message on a line it knows.
+        let write = |replies: &[(&str, usize, u64)]| {
+            let mut lines = vec!["{}".to_string(); replies.iter().map(|r| r.1).max().unwrap()];
+            for (id, line, tokens) in replies {
+                lines[line - 1] = format!(
+                    r#"{{"type":"assistant","uuid":"u-{id}","sessionId":"s1","timestamp":"2026-10-12T14:10:00.000Z","cwd":"/work","message":{{"id":"{id}","role":"assistant","model":"m","content":[{{"type":"text","text":"{id}"}}],"usage":{{"input_tokens":100,"output_tokens":{tokens}}}}}}}"#
+                );
+            }
+            lines.join("\n") + "\n"
+        };
+        let file = project.join("s1.jsonl");
+        let adapter = builtin_adapters().into_iter().find(|a| a.id == "claude-code").unwrap();
+        let targets = vec![ImportTarget { adapter, data_dirs: vec![home.join(".claude")] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let env = scoped_env(&home);
+        let output = || {
+            importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+            let codes: Vec<String> = archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect();
+            assert!(codes.is_empty(), "{codes:?}");
+            let session = archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0);
+            (session.usage.output_tokens, session.provenance.generation)
+        };
+
+        std::fs::write(&file, write(&[("first", 1, 5), ("kept", 2, 7)])).unwrap();
+        assert_eq!(output(), (Some(12), 1));
+        // A new file takes its place: the first reply is gone, the other one is still there.
+        let replace = |text: String| {
+            std::fs::write(project.join("new"), text).unwrap();
+            std::fs::rename(project.join("new"), &file).unwrap();
+        };
+        replace(write(&[("kept", 2, 7), ("third", 3, 20)]));
+        assert_eq!(output(), (Some(32), 2));
+        for (last, total) in [(4, 72), (5, 72), (6, 72)] {
+            std::fs::write(&file, write(&[("kept", 2, 7), ("third", 3, 20), ("next", last, 40)])).unwrap();
+            assert_eq!(output(), (Some(total), 2));
+            assert_eq!(output(), (Some(total), 2), "an unchanged file changes nothing");
+        }
+        replace(write(&[("last", 7, 100)]));
+        assert_eq!(output(), (Some(172), 3));
+        std::fs::write(&file, write(&[("last", 7, 100), ("more", 8, 200)])).unwrap();
+        assert_eq!(output(), (Some(372), 3));
+    }
 }
 
 /// PRIV-1 / V-REG-9 (r2 fix round 1): a watcher thread that is waiting out its debounce when

@@ -99,7 +99,7 @@ fn an_archive_with_old_sqlite_checkpoints_still_imports_an_updated_database() {
     let key = db.source.key();
     let migrated = a.source_checkpoint(&key).unwrap().unwrap();
     let second = import(&a, &store);
-    assert_eq!(a.schema_version().unwrap(), 3);
+    assert_eq!(a.schema_version().unwrap(), 4);
     assert_eq!((migrated.generation, migrated.checkpoint.records), (1, 1), "the file keeps its generation");
     let again = second.iter().find(|b| b.source.key() == key).unwrap();
     assert_eq!(again.source.generation, 1, "an updated database is a new revision, not a rotation");
@@ -110,10 +110,10 @@ fn an_archive_with_old_sqlite_checkpoints_still_imports_an_updated_database() {
 }
 
 /// The v1 content copy runs once, with migration 2, and drops the v1 tables. Upgrading a schema 2
-/// archive to schema 3 must not run it again: it would fail on the missing tables and the archive
+/// archive must not run it again: it would fail on the missing tables and the archive
 /// would not open.
 #[test]
-fn a_schema_2_archive_with_migrated_v1_content_opens_at_schema_3() {
+fn a_schema_2_archive_with_migrated_v1_content_opens_at_schema_4() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("old.db");
     {
@@ -127,7 +127,7 @@ fn a_schema_2_archive_with_migrated_v1_content_opens_at_schema_3() {
     drop(Archive::open(&p).unwrap());
     rusqlite::Connection::open(&p).unwrap().execute_batch("PRAGMA user_version = 2").unwrap();
     let a = Archive::open(&p).unwrap();
-    assert_eq!(a.schema_version().unwrap(), 3);
+    assert_eq!(a.schema_version().unwrap(), 4);
     assert_eq!(a.stats().unwrap().sessions, 1);
     assert_eq!(a.search("migrationcanary", &SearchFilter::default()).unwrap().len(), 1);
 }

@@ -350,10 +350,23 @@ impl Archive {
                     |r| r.get(0),
                 )
                 .optional()?;
+            let mut replaced = None;
             if let Some(previous) = previous {
                 let previous: Session = serde_json::from_str(&previous)?;
-                if matches!(batch.mode, ImportMode::Append { .. }) || new_generation {
-                    keep_earlier(previous, &mut session, new_generation)?;
+                // A session can be missing from the first read of the new file and turn up in a later one.
+                let from = &previous.provenance;
+                if new_generation || (from.key() == key && from.generation < batch.source.generation) {
+                    let earlier = EarlierUsage::of(&previous);
+                    session.usage = earlier.with(&session)?;
+                    replaced = Some(earlier);
+                    keep_earlier(previous, &mut session);
+                } else if matches!(batch.mode, ImportMode::Append { .. }) {
+                    let mut observations = previous.usage.observations.clone();
+                    observations.append(&mut session.usage.observations);
+                    session.usage = Usage::from_observations(observations).map_err(ArchiveError::Invalid)?;
+                    keep_earlier(previous, &mut session);
+                } else if let Some(earlier) = EarlierUsage::load(&tx, &key, &session.id)? {
+                    session.usage = earlier.with(&session)?;
                 }
             }
             write_session(&tx, &session)?;
@@ -361,6 +374,9 @@ impl Archive {
                 "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                 params![key, session.id],
             )?;
+            if let Some(earlier) = replaced {
+                earlier.save(&tx, &key, &session.id)?;
+            }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
                 // Source absence is not deletion. Only content for sessions
                 // explicitly present in this complete snapshot is replaced.
@@ -913,20 +929,48 @@ fn validate_batch(b: &ImportBatch) -> Result<()> {
     }
     Ok(())
 }
+/// The usage a session had when its file was replaced. A later read of the new file replaces that file's
+/// own counts, so the counts of the file before it are kept apart.
+#[derive(Serialize, Deserialize)]
+struct EarlierUsage {
+    adapter_version: String,
+    observations: Vec<UsageObservation>,
+}
+impl EarlierUsage {
+    fn of(previous: &Session) -> Self {
+        Self {
+            adapter_version: previous.provenance.adapter_version.clone(),
+            observations: previous.usage.observations.clone(),
+        }
+    }
+    fn load(tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<Option<Self>> {
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM earlier_usage WHERE source_key=?1 AND session_id=?2",
+                params![key, session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+    }
+    fn save(&self, tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<()> {
+        tx.execute("INSERT INTO earlier_usage(source_key,session_id,payload) VALUES(?1,?2,?3) ON CONFLICT(source_key,session_id) DO UPDATE SET payload=excluded.payload",params![key,session_id,serde_json::to_string(self)?])?;
+        Ok(())
+    }
+    /// The usage of `session`, as read from the new file, together with the earlier counts. The new
+    /// file's own count of an event it still holds is the one to keep. Another importer version may name
+    /// the same events differently, and then the old counts cannot be told apart from the new ones.
+    fn with(&self, session: &Session) -> Result<Usage> {
+        let new = &session.usage.observations;
+        let again: BTreeSet<_> = new.iter().map(|o| &o.event_id).collect();
+        let same_importer = self.adapter_version == session.provenance.adapter_version;
+        let earlier = self.observations.iter().filter(|o| same_importer && !again.contains(&o.event_id));
+        Usage::from_observations(earlier.chain(new).cloned().collect()).map_err(ArchiveError::Invalid)
+    }
+}
 /// Carries over what the archive knows from the earlier part of a session that is appended to, or whose
 /// file was replaced.
-fn keep_earlier(previous: Session, session: &mut Session, replaced: bool) -> Result<()> {
-    let mut obs = previous.usage.observations;
-    if replaced {
-        // The file was replaced: its own count of an event it still holds is the one to keep. Another
-        // importer version may name the same events differently, and then the old counts cannot be told
-        // apart from the new ones.
-        let same_importer = previous.provenance.adapter_version == session.provenance.adapter_version;
-        let again: BTreeSet<_> = session.usage.observations.iter().map(|o| &o.event_id).collect();
-        obs.retain(|o| same_importer && !again.contains(&o.event_id));
-    }
-    obs.append(&mut session.usage.observations);
-    session.usage = Usage::from_observations(obs).map_err(ArchiveError::Invalid)?;
+fn keep_earlier(previous: Session, session: &mut Session) {
     session.started_at = previous.started_at.or(session.started_at);
     if session.completion.is_none() {
         session.completion = previous.completion;
@@ -941,7 +985,6 @@ fn keep_earlier(previous: Session, session: &mut Session, replaced: bool) -> Res
     session.installation_id = session.installation_id.take().or(previous.installation_id);
     session.parent_id = session.parent_id.take().or(previous.parent_id);
     session.native_parent_id = session.native_parent_id.take().or(previous.native_parent_id);
-    Ok(())
 }
 fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     for n in &b.sessions {
@@ -958,8 +1001,15 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         let current: Session = serde_json::from_str(&current)?;
         let mut replayed = n.session.clone();
         if b.source.generation > 1 {
-            // What was accepted for a replaced file includes what the file before it held.
-            keep_earlier(current.clone(), &mut replayed, true)?;
+            // What was accepted for a replaced file includes what the file before it held. Archives of
+            // schema 3 and older did not keep that usage apart, so there the accepted one stands in for it.
+            // An append holds only what it added, so there it stands in for the rest of the new file too.
+            let earlier = match b.mode {
+                ImportMode::Append { .. } => None,
+                ImportMode::Snapshot => EarlierUsage::load(tx, &b.source.key(), &n.session.id)?,
+            };
+            replayed.usage = earlier.unwrap_or_else(|| EarlierUsage::of(&current)).with(&replayed)?;
+            keep_earlier(current.clone(), &mut replayed);
             replayed.turns = current.turns;
         }
         if current != replayed {

@@ -4,7 +4,7 @@
 use rusqlite::Transaction;
 
 /// Current schema version. Bump and append a migration when the shape changes.
-pub const LATEST_VERSION: u32 = 3;
+pub const LATEST_VERSION: u32 = 4;
 
 pub fn current_version(tx: &Transaction<'_>) -> rusqlite::Result<u32> {
     tx.query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -20,6 +20,7 @@ pub fn migrate(tx: &Transaction<'_>, v: u32) -> rusqlite::Result<()> {
         1 => tx.execute_batch(SCHEMA_V1),
         2 => tx.execute_batch(SCHEMA_V2),
         3 => tx.execute_batch(SCHEMA_V3),
+        4 => tx.execute_batch(SCHEMA_V4),
         _ => panic!("no migration for version {v}"),
     }
 }
@@ -182,4 +183,16 @@ WHERE json_extract(provenance, '$.adapter_id') IN ('cline', 'roo-code', 'kilo-co
 UPDATE sessions SET payload = json_set(payload, '$.provenance.checkpoint.offset', 0)
 WHERE json_extract(payload, '$.provenance.adapter_id') IN ('cline', 'roo-code', 'kilo-code')
   AND json_extract(payload, '$.provenance.source_path') LIKE '%.json';
+"#;
+
+/// The usage a session had when its file was replaced, once per source and session. The session's own
+/// payload lists the counts of both files without saying which is which, so the next read of the new
+/// file could not tell what to keep. No row means that there is nothing to keep, or that the file was
+/// replaced before this table existed.
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS earlier_usage (
+    source_key TEXT NOT NULL, session_id TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(source_key, session_id),
+    FOREIGN KEY(source_key, session_id) REFERENCES source_sessions(source_key, session_id) ON DELETE CASCADE
+);
 "#;

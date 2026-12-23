@@ -191,7 +191,7 @@ fn v1_migration_preserves_content_and_marks_unresolved_identity() {
         tx.commit().unwrap();
     }
     let a = Archive::open(&p).unwrap();
-    assert_eq!(a.schema_version().unwrap(), 3);
+    assert_eq!(a.schema_version().unwrap(), 4);
     let s = a
         .sessions_query(&SessionFilter::default())
         .unwrap()
@@ -391,4 +391,155 @@ fn a_rotated_file_read_by_a_newer_importer_does_not_add_to_the_old_count() {
     a.import_batch(&rotated).unwrap();
     let got = a.get_session(&old.sessions[0].session.id).unwrap().unwrap();
     assert_eq!(got.usage.output_tokens, Some(85));
+}
+/// `first` as a file that replaced it: the next generation with its own usage.
+fn replaced_by(first: &ImportBatch, generation: u64, usage: Vec<UsageObservation>) -> ImportBatch {
+    let mut next = first.clone();
+    next.source.generation = generation;
+    next.source.file_identity = format!("synthetic:inode:{generation}");
+    grown(&next, 1, usage)
+}
+/// The next read of the same file, with the usage it holds now.
+fn grown(file: &ImportBatch, to: u64, usage: Vec<UsageObservation>) -> ImportBatch {
+    let mut next = file.clone();
+    next.sessions[0].session.usage = Usage::from_observations(usage).unwrap();
+    revision(&mut next, to);
+    next
+}
+fn output(a: &Archive, b: &ImportBatch) -> Option<u64> {
+    let id = &b.sessions[0].session.id;
+    a.get_session(id).unwrap().unwrap().usage.output_tokens
+}
+fn import_twice(a: &Archive, b: &ImportBatch) {
+    assert!(a.import_batch(b).unwrap().applied);
+    assert_eq!(a.import_batch(b).unwrap().reason.as_deref(), Some("replay"));
+}
+#[test]
+fn a_replaced_file_that_grows_keeps_the_usage_of_the_file_before_it() {
+    let a = archive();
+    let first = grown(&batch(4, 1, "p"), 1, vec![delta("old", 5), delta("both", 2)]);
+    a.import_batch(&first).unwrap();
+    let second = replaced_by(&first, 2, vec![delta("both", 3), delta("new", 7)]);
+    import_twice(&a, &second);
+    assert_eq!(output(&a, &first), Some(15));
+    for (n, more) in [(2, 10), (3, 20), (4, 30)] {
+        let usage = vec![delta("both", 3), delta("new", 7), delta("more", more)];
+        import_twice(&a, &grown(&second, n, usage));
+        assert_eq!(output(&a, &first), Some(15 + more));
+    }
+    // Replaced once more: both earlier files keep counting, however often the third one is read.
+    let third = replaced_by(&first, 3, vec![delta("third", 100)]);
+    import_twice(&a, &third);
+    assert_eq!(output(&a, &first), Some(145));
+    import_twice(&a, &grown(&third, 2, vec![delta("third", 100), delta("fourth", 200)]));
+    assert_eq!(output(&a, &first), Some(345));
+}
+#[test]
+fn an_append_to_a_replaced_file_can_be_imported_again() {
+    let a = archive();
+    let mut old = batch(2, 1, "p");
+    old.sessions[0].session.usage = Usage::from_observations(vec![delta("old", 5)]).unwrap();
+    a.import_batch(&old).unwrap();
+    let new = replaced_by(&old, 2, vec![delta("new", 7)]);
+    a.import_batch(&new).unwrap();
+    let mut more = grown(&new, 3, vec![delta("more", 3)]);
+    more.mode = ImportMode::Append {
+        from: new.source.checkpoint.clone(),
+    };
+    more.sessions[0].messages.drain(..2);
+    import_twice(&a, &more);
+    assert_eq!(output(&a, &more), Some(15));
+    // The same append with another count is still refused.
+    more.sessions[0].session.usage = Usage::from_observations(vec![delta("more", 4)]).unwrap();
+    assert!(a.import_batch(&more).is_err());
+}
+#[test]
+fn a_reply_rewritten_inside_a_replaced_file_is_counted_once() {
+    let a = archive();
+    let first = grown(&batch(4, 1, "p"), 1, vec![delta("old", 5), delta("both", 2)]);
+    a.import_batch(&first).unwrap();
+    let second = replaced_by(&first, 2, vec![delta("both", 3), delta("draft", 7)]);
+    a.import_batch(&second).unwrap();
+    // The agent writes the draft again, under another name.
+    import_twice(&a, &grown(&second, 2, vec![delta("both", 3), delta("final", 8)]));
+    assert_eq!(output(&a, &first), Some(16));
+    // Without a count of its own for a reply, the count of the file before it stands.
+    import_twice(&a, &grown(&second, 3, vec![delta("final", 8)]));
+    assert_eq!(output(&a, &first), Some(15));
+    // The same checkpoint with another count is still refused.
+    assert!(a.import_batch(&grown(&second, 3, vec![delta("final", 9)])).is_err());
+    assert!(a.import_batch(&grown(&second, 3, vec![])).is_err());
+}
+#[test]
+fn a_session_missing_from_the_first_read_of_a_replaced_file_keeps_its_usage() {
+    let a = archive();
+    let first = grown(&batch(4, 1, "p"), 1, vec![delta("old", 5)]);
+    a.import_batch(&first).unwrap();
+    // Read right after the agent emptied the file, before it wrote anything.
+    let mut empty = replaced_by(&first, 2, vec![]);
+    empty.sessions.clear();
+    a.import_batch(&empty).unwrap();
+    let second = replaced_by(&first, 2, vec![delta("new", 7)]);
+    import_twice(&a, &grown(&second, 2, vec![delta("new", 7)]));
+    assert_eq!(output(&a, &first), Some(12));
+    import_twice(&a, &grown(&second, 3, vec![delta("new", 7), delta("more", 1)]));
+    assert_eq!(output(&a, &first), Some(13));
+}
+#[test]
+fn a_newer_importer_drops_the_usage_of_the_file_before_a_replaced_one() {
+    let a = archive();
+    let first = grown(&batch(4, 1, "p"), 1, vec![delta("line-1", 85), delta("line-2", 85)]);
+    a.import_batch(&first).unwrap();
+    let mut second = replaced_by(&first, 2, vec![delta("line-3", 5)]);
+    a.import_batch(&second).unwrap();
+    assert_eq!(output(&a, &first), Some(175));
+    // It names the events differently, so it cannot tell which of the old counts it reports again.
+    second.source.adapter_version = "2".into();
+    import_twice(&a, &grown(&second, 2, vec![delta("reply", 5)]));
+    assert_eq!(output(&a, &first), Some(5));
+    import_twice(&a, &grown(&second, 3, vec![delta("reply", 5), delta("next", 6)]));
+    assert_eq!(output(&a, &first), Some(11));
+}
+#[test]
+fn an_archive_of_an_earlier_version_keeps_its_content_and_goes_on_counting() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("archive.db");
+    let first = grown(&batch(4, 1, "p"), 1, vec![delta("old", 5)]);
+    let second = replaced_by(&first, 2, vec![delta("new", 7)]);
+    {
+        let a = Archive::open(&p).unwrap();
+        a.register_agent(&agent("test")).unwrap();
+        a.import_batch(&first).unwrap();
+        a.import_batch(&second).unwrap();
+    }
+    // Schema 3 had no table for the usage of the file before.
+    rusqlite::Connection::open(&p)
+        .unwrap()
+        .execute_batch("DROP TABLE IF EXISTS earlier_usage; PRAGMA user_version = 3")
+        .unwrap();
+    let a = Archive::open(&p).unwrap();
+    assert_eq!(output(&a, &first), Some(12));
+    assert_eq!(a.stats().unwrap().messages, 4);
+    assert_eq!(a.import_batch(&second).unwrap().reason.as_deref(), Some("replay"));
+    let third = replaced_by(&first, 3, vec![delta("third", 100)]);
+    import_twice(&a, &third);
+    import_twice(&a, &grown(&third, 2, vec![delta("third", 100), delta("more", 1)]));
+    assert_eq!(output(&a, &first), Some(113));
+}
+#[test]
+fn a_confirmed_deletion_forgets_the_usage_of_the_file_before() {
+    let a = archive();
+    let first = grown(&batch(4, 1, "p"), 1, vec![delta("old", 5)]);
+    a.import_batch(&first).unwrap();
+    let second = replaced_by(&first, 2, vec![delta("new", 7)]);
+    a.import_batch(&second).unwrap();
+    a.confirm_source_deleted(&ConfirmedSourceDeletion {
+        source: second.source.clone(),
+        evidence: evidence("confirmed_source_deletion"),
+    })
+    .unwrap();
+    let back = replaced_by(&first, 3, vec![delta("back", 1)]);
+    import_twice(&a, &back);
+    import_twice(&a, &grown(&back, 2, vec![delta("back", 1), delta("more", 2)]));
+    assert_eq!(output(&a, &first), Some(3));
 }
