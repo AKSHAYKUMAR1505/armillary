@@ -1,6 +1,6 @@
 # Armillary privacy
 
-Version 0.1.0. Every statement below names where it comes from. Where something was not verified, it says so.
+Version 0.1.1. Every statement below names where it comes from. Where something was not verified, it says so.
 
 The short version: Armillary reads the history your AI agents already keep on your Mac, copies it into one archive file on your Mac, and shows it to you. The app itself makes no network requests and has no telemetry or analytics. Nothing is read until you say yes on the first-run screen.
 
@@ -43,7 +43,7 @@ How it reads, from SPEC.md section 5 and the adapter tests:
 - The archive is a plain SQLite file. No encryption is described in the SPEC and none is in the code (the SQLite library is bundled, with no encryption extension).
 - A small consent file, `firstrun.json`, in the same folder (mode 0600, written atomically): whether you consented, when, whether the first run finished.
 - Two settings are kept in the app's web storage (local storage), outside that folder: the theme and the Launchpad's recent launches (agent and project folder names).
-- **The archive keeps its copy.** When an agent deletes or prunes one of its own transcripts, Armillary does not mirror that: the archive keeps its copy of the transcript until you delete the archive (SPEC.md section 4: missing files "never imply deletion"). 0.1.0 has no way to delete a single session from the app.
+- **The archive keeps its copy.** When an agent deletes or prunes one of its own transcripts, Armillary does not mirror that: the archive keeps its copy of the transcript until you delete the archive (SPEC.md section 4: missing files "never imply deletion"). 0.1.1 has no way to delete a single session from the app.
 
 ## Removing your data
 
@@ -72,7 +72,7 @@ The release build was also checked for dev-only leftovers: the sample snapshot a
 ## Things to know
 
 - **Secrets inside ordinary files.** The credential refusal is by file name and by safe reading. An agent transcript, a settings file or an MCP config can still contain a key or token that the user or agent typed into it. Armillary copies transcripts into the archive as it finds them. The Switchboard masks key-looking values in its previews and in each server's command, arguments and address: passwords in connection addresses and connection strings (`Password=` or `Pwd=` between semicolons, `user:password@host`), the value after `Authorization:`, `Bearer`, `Cookie:` or a header or flag named for a secret (`--token`, `--password`, `--auth`, `--pat`, `--key` and similar), the password after `-p` or `-pPASSWORD` (mysql, sshpass; npx package names and docker port maps after `-p` stay visible) and after the colon in `-u user:password` (curl), `KEY=value` inside a shell command, and token-like parts of a web address: path parts, query and `#fragment` values that look like keys, including hex tokens and UUIDs (`config_scan.rs`, `[masked]`). Short numbers and file paths after such a flag stay visible (`--max-tokens 4096`). That is not a guarantee: a secret in a shape it does not recognise is still shown, for example a short value under a neutral name (`?k=abc123`) or a plain word as a bare argument.
-- **Export is planned, not in 0.1.0.** The Folio's export to Markdown or HTML, and its Redact pass, are switched off in this version because saving the file was not finished (the buttons wrote nothing). The code is kept behind a build switch that is off.
+- **Export is planned, not in 0.1.1.** The Folio's export to Markdown or HTML, and its Redact pass, are switched off in this version because saving the file was not finished (the buttons wrote nothing). The code is kept behind a build switch that is off.
 - **macOS only for v0.1.** Reading histories on Windows fails closed by design (SPEC.md section 5), and the first-run screen and consent plaque are macOS only.
 - **Not externally audited.** Two internal safety reviews found consent, link, export and deletion problems, which this version fixes. No independent third-party audit has been done, so treat the privacy claims as claims backed by this repository's code and tests, and read the code if it matters to you.
 - **Tested on synthetic data.** The built app was verified end to end on a temporary home folder holding a synthetic, invented dataset. It has not been exercised against a large set of real agent folders.

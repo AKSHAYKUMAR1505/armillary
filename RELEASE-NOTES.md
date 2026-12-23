@@ -1,10 +1,10 @@
-# Armillary 0.1.0: release notes
+# Armillary 0.1.1: release notes
 
-Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.0, bundle identifier `com.armillary.app`, product name "Armillary"). This is the first, early release: builds are unsigned and there is no downloadable binary yet.
+Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.1, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.1.dmg` and `Armillary-0.1.1.app.zip` from the [v0.1.1 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.1).
 
 macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
 
-## What is in 0.1.0
+## What is in 0.1.1
 
 - **The first run, "the observatory opens".** A WebGL2 title sequence: night falls, an armillary sphere assembles ring by ring, a consent plaque lists what Armillary reads and never does, each agent it finds ignites as a star while its history imports, constellations form around your projects, and the view hands over to the Orrery. Driven by the real detection and import. Skip with Escape. Replay any time from the rail. Nothing is scanned until you consent.
 - **Seven views:** Orrery (live sessions as planets around project suns, with a "needs you" state), Almanac (history by day), Folio (a session read as a parchment document), Field Guide (80 built-in agents, with where each keeps its data and how much Armillary can do), Switchboard (MCP servers and rules files side by side, read-only), Launchpad (start a command-line agent or a shell in an embedded terminal in a project), Search (one full-text search over every imported session).
@@ -18,7 +18,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 ## Known limits
 
 - **Not externally audited.** Internal safety reviews found consent, link, export and deletion problems that this version fixes; no independent third-party audit has been done.
-- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.0 because saving the file was not finished.
+- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.1 because saving the file was not finished.
 - **64 MiB and 250,000 records per file.** Each history file, and each SQLite database or write-ahead log, is read whole and skipped above 64 MiB or 250,000 records, for every imported agent; the Field Guide shows "Skipped, too large" with the limit and the file's name. Very long sessions in one file are not imported. For Roo Code, Kilo Code and Cline, whose conversation spans several files, a task whose conversation file is too large can appear with fewer messages.
 - **Not now, a later decline and Delete archive and reset.** Choosing "Not now", declining on a Replay, or choosing Delete archive and reset stops the watcher, the live detector and any import: a running live-detector pass and an import that is about to start stop immediately; a file already being read finishes and nothing new is read. After "Not now" or a later decline, sessions imported earlier stay in the archive (and in the Almanac, Folio and Search) until Delete archive and reset.
 - **The archive keeps deleted transcripts.** When an agent deletes or prunes its own transcript, the archive keeps its copy until you use Delete archive and reset. There is no per-session delete.
