@@ -275,6 +275,9 @@ describe("Launchpad View", () => {
     ]);
     expect(chips.map((c) => c.textContent)).toEqual(["notes", "/Users/test/a/project", "/Users/test/b/project"]);
 
+    // The first project is preselected just after the chips appear. If that lands between reading a chip
+    // and clicking it, the click unselects the chip.
+    await waitFor(() => expect(cwdInput).toHaveValue("/Users/test/notes"));
     for (const chip of chips) {
       expect(chip.tagName).toBe("BUTTON");
       const root = chip.getAttribute("data-root") ?? "";

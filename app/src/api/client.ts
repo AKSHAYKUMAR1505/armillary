@@ -118,7 +118,11 @@ export async function subscribe<T>(event: CoreEvent, handler: (payload: T) => vo
     traceFirstDelivery(event);
     handler(e.payload);
   });
-  return unlisten;
+  // Tauri's unlisten is async, although its type says it returns nothing. A view that unmounts before
+  // listen resolves unsubscribes late, when the core can be gone already, so a failure is not news.
+  return () => {
+    void Promise.resolve(unlisten()).catch(() => {});
+  };
 }
 
 /** Test helper: forget which events were traced. */

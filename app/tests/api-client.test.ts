@@ -131,6 +131,23 @@ describe("client: one door for commands and events", () => {
     expect(JSON.stringify(traces[0].args)).not.toContain("secret");
   });
 
+  it("unsubscribing after the core is gone stays quiet", async () => {
+    core(() => null);
+    const off = await subscribe("live:update", () => {});
+    shim!.uninstall();
+    shim = null;
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", record);
+    try {
+      off();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+      process.off("unhandledRejection", record);
+    }
+    expect(unhandled).toEqual([]);
+  });
+
   it("subscribe is a no-op without a core", async () => {
     const off = await subscribe("import:progress", () => {});
     expect(typeof off).toBe("function");
