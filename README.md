@@ -85,8 +85,8 @@ tools/build-release.sh [out-dir]   # frontend, release binary and the .app bundl
 ```
 
 - `cargo` downloads the Rust crates as needed. If you already have them in your local cargo cache and want to build without network access, run the script with `ARMILLARY_OFFLINE=1`. `tools/test-all.sh` and `tools/capture-app/run.sh` honour the same switch.
-- The script's header explains why it runs the three build steps by hand instead of `tauri build` (the pinned CLI, 2.2.2, adds a feature that needs a crate that was not available offline when it was written). It makes no DMG, does not sign and does not notarize. The script was developed and run offline against a warm cargo cache; the default online path and a build from a completely clean machine have not been tried.
-- **Development:** `cd app && npm run dev` serves the interface in a browser at `http://localhost:5173` with built-in sample data; add `?presentation=1` for the full presentation snapshot. `npm run tauri:dev` is the Tauri development entry; it has not been verified and may hit the same pinned-CLI problem.
+- The script's header explains why it runs the three build steps by hand instead of `tauri build` (the pinned CLI, 2.2.2, adds a feature that needs a crate that was not available offline when it was written). It makes no DMG, does not sign and does not notarize. The default online path was last run on 23 December 2026 with empty cargo and npm caches, and it worked; a build from a completely clean machine has not been tried.
+- **Development:** `cd app && npm run dev` serves the interface in a browser at `http://localhost:5173` with built-in sample data. For the full presentation snapshot, start it with `VITE_ARMILLARY_PRESENTATION=1 npm run dev` and add `?presentation=1` to the address. `npm run tauri:dev` is the Tauri development entry; it has not been verified and may hit the same pinned-CLI problem.
 - Never point a run, capture or test at your real home folder unless you mean to. The demo tooling uses an invented home folder (`demo/dataset/generate.py`) and sets `HOME` to it.
 
 ### Layout

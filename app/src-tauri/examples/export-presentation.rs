@@ -84,7 +84,9 @@ fn parse_args() -> Result<Args, String> {
                 queries = PathBuf::from(it.next().ok_or("--queries needs a file")?);
             }
             Some("--generator") => {
-                generator = PathBuf::from(it.next().ok_or("--generator needs a path")?);
+                // Absolute, because the generator is started from the demo home.
+                generator = std::path::absolute(it.next().ok_or("--generator needs a path")?)
+                    .map_err(|e| format!("--generator: {e}"))?;
             }
             Some(flag) if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             _ => positional.push(PathBuf::from(arg)),

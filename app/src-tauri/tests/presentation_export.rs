@@ -444,12 +444,12 @@ fn live_sequence_appends_scans_and_restores_the_input() {
         serde_json::json!([{"pid": 49102, "binary": "claude", "cwd": cwd, "started_at": 1791824940000u64}]).to_string(),
     )
     .unwrap();
-    let stub = tmp.path().join("stub_generate.py");
-    fs::write(&stub, STUB_GENERATOR).unwrap();
+    // Named relative to the folder the exporter is started from, as in demo/presentation/README.md.
+    fs::write(scratch.path().join("stub_generate.py"), STUB_GENERATOR).unwrap();
 
     let before = tree_state(&home);
     let out = tmp.path().join("out");
-    let r = run_export(&home, &out, scratch.path(), &["--generator", stub.to_str().unwrap()]);
+    let r = run_export(&home, &out, scratch.path(), &["--generator", "stub_generate.py"]);
     assert!(r.status.success(), "export failed: {}", String::from_utf8_lossy(&r.stderr));
     assert_trees_equal(&before, &tree_state(&home));
 

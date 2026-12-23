@@ -59,5 +59,9 @@ depend on the HOME path, so regenerate and export from the same path when compar
 
 `app/src-tauri/tests/presentation_export.rs` runs the built example binary. An unfiltered
 `cargo test --manifest-path app/src-tauri/Cargo.toml` (and tools/test-all.sh) builds examples
-first; when running that test file alone, add `--examples` so the example is rebuilt:
-`cargo test --manifest-path app/src-tauri/Cargo.toml --examples --test presentation_export`.
+first; when running that test file alone, build the example before it (`--examples` does not rebuild it):
+
+```sh
+cargo build --manifest-path app/src-tauri/Cargo.toml --example export-presentation
+cargo test --manifest-path app/src-tauri/Cargo.toml --test presentation_export
+```

@@ -26,6 +26,9 @@ case "$got" in
 esac
 
 # Encoded flags that the caller set to nothing switch RUSTFLAGS off, as they do for cargo itself.
-PATH="$BIN:$PATH" CARGO_ENCODED_RUSTFLAGS="" RUSTFLAGS="--no-such-flag" bash "$REPO/tools/build-release.sh" "$TMP/out2" > "$TMP/log" 2>&1 ||
+# The out-dir is relative this time, so it belongs in the folder the script is started from.
+cd "$TMP"
+PATH="$BIN:$PATH" CARGO_ENCODED_RUSTFLAGS="" RUSTFLAGS="--no-such-flag" bash "$REPO/tools/build-release.sh" out2 > "$TMP/log" 2>&1 ||
   { cat "$TMP/log"; echo "FAIL: RUSTFLAGS came back although CARGO_ENCODED_RUSTFLAGS is empty" >&2; exit 1; }
-echo "ok: empty CARGO_ENCODED_RUSTFLAGS switches RUSTFLAGS off"
+[ -d "$TMP/out2/Armillary.app" ] || { echo "FAIL: a relative out-dir is not in the folder the script was started from" >&2; exit 1; }
+echo "ok: empty CARGO_ENCODED_RUSTFLAGS switches RUSTFLAGS off, a relative out-dir is kept"

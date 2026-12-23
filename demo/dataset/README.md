@@ -83,7 +83,7 @@ should keep only the sessions it wants to show.
   `~/.gemini/settings.json`, `~/.cursor/mcp.json`, `~/.config/opencode/opencode.json`, `~/.copilot/mcp-config.json`,
   `~/.codeium/windsurf/mcp_config.json`, `~/.cline/data/settings/cline_mcp_settings.json`, plus a global rules file for each.
 - Project files live in **`<home>/projects/<slug>/`** (the fictional `/Users/fictional-dev/...` folders do not exist on the machine).
-  Pass those eight folders as the scan's `project_roots`. They hold `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
+  Pass those five folders as the scan's `project_roots`. They hold `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`,
   `.cursor/mcp.json`, `.cursor/rules/*.mdc`, `.codex/config.toml`, `.gemini/settings.json`, `opencode.json`,
   `.github/copilot-instructions.md`, `.github/mcp.json`, `.clinerules/*.md`, `.cline/mcp.json`, `.windsurfrules`.
 - The mix: `filesystem` and `fetch` are in all eight agents (`filesystem` is wired differently in Cline), `postgres-readonly` in four,
