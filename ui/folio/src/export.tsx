@@ -26,8 +26,11 @@ export function formatDuration(startedAt: number | null, endedAt: number | null)
   if (startedAt === null) return "duration unknown";
   if (endedAt === null || endedAt <= startedAt) return "still open";
   const minutes = Math.round((endedAt - startedAt) / 60_000);
+  if (minutes === 0) return "less than 1 min";
   if (minutes < 60) return `${minutes} min`;
-  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
 }
 
 /** Unknown stays unknown: a missing title, model or token count is never shown as blank or 0. */
