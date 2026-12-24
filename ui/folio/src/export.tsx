@@ -28,7 +28,7 @@ export function formatDuration(
   status: Session["status"] = "unknown",
 ): string {
   if (startedAt === null) return "duration unknown";
-  if (endedAt === null) return status === "working" ? "still open" : "duration unknown";
+  if (endedAt === null) return status === "working" || status === "waiting" ? "still open" : "duration unknown";
   if (endedAt < startedAt) return "duration unknown";
   const minutes = Math.round((endedAt - startedAt) / 60_000);
   if (minutes < 60) return `${minutes} min`;
