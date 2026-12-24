@@ -4,7 +4,7 @@
 use rusqlite::Transaction;
 
 /// Current schema version. Bump and append a migration when the shape changes.
-pub const LATEST_VERSION: u32 = 4;
+pub const LATEST_VERSION: u32 = 5;
 
 pub fn current_version(tx: &Transaction<'_>) -> rusqlite::Result<u32> {
     tx.query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -21,6 +21,7 @@ pub fn migrate(tx: &Transaction<'_>, v: u32) -> rusqlite::Result<()> {
         2 => tx.execute_batch(SCHEMA_V2),
         3 => tx.execute_batch(SCHEMA_V3),
         4 => tx.execute_batch(SCHEMA_V4),
+        5 => tx.execute_batch(SCHEMA_V5),
         _ => panic!("no migration for version {v}"),
     }
 }
@@ -195,4 +196,19 @@ CREATE TABLE IF NOT EXISTS earlier_usage (
     PRIMARY KEY(source_key, session_id),
     FOREIGN KEY(source_key, session_id) REFERENCES source_sessions(source_key, session_id) ON DELETE CASCADE
 );
+"#;
+
+/// Rows of usage kept apart must survive the source they were read from: when one copy of a session is
+/// confirmed deleted while another live copy still has it, those rows are what keeps the deleted copy's
+/// counts with the session. They still go away with the session itself.
+const SCHEMA_V5: &str = r#"
+CREATE TABLE earlier_usage_new (
+    source_key TEXT NOT NULL, session_id TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(source_key, session_id),
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+INSERT INTO earlier_usage_new(source_key, session_id, payload)
+SELECT source_key, session_id, payload FROM earlier_usage;
+DROP TABLE earlier_usage;
+ALTER TABLE earlier_usage_new RENAME TO earlier_usage;
 "#;

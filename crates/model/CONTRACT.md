@@ -96,7 +96,8 @@ reply, usage event or item completion with the session ending.
 
 Every UsageObservation states `cumulative`, `delta` or `unknown` and has an event ID.
 Repeated identical event IDs are deduplicated. Conflicting repeats are rejected.
-Cumulative totals take the latest known value per metric. Delta observations sum
+Cumulative totals take the latest known value per metric. A reading with no time cannot
+be ordered, so it never stands after a timed reading. Delta observations sum
 with overflow checking. Explicit zero is retained. Unobserved metrics remain null.
 Unknown semantics and mixed cumulative/delta streams retain the observations but
 leave totals unknown rather than invent an aggregation. Append imports merge usage
@@ -178,13 +179,18 @@ The archive's public ingestion API is `import_batch`, not the removed v1
 `confirm_source_deleted` requires `ConfirmedSourceDeletion`, the exact latest accepted
 SourceProvenance and `confirmed_source_deletion` evidence. A failed enumeration or
 one missing-path observation is insufficient. The caller must confirm deletion
-through its scoped watcher/stat policy. The operation removes that source's messages
-and FTS rows atomically; a session is removed only if no source still owns it. A
-source tombstone rejects older queued imports. Reappearance needs a new generation.
-Logical deletion is immediate; SQLite free-page remnants require compaction and the
-application's private retention policy. Source data is never modified.
-A session that another live source still has stays whole and is kept from that source: which
-messages only the deleted file had is not recorded. It goes with the last source that has it.
+through its scoped watcher/stat policy. A source tombstone rejects older queued imports.
+Reappearance needs a new generation. Logical deletion is immediate; SQLite free-page
+remnants require compaction and the application's private retention policy. Source data
+is never modified.
+A session that another live source still has stays whole. Its message rows are not given
+to any one surviving source, because the archive does not know which messages that source
+holds. They stay marked as read from the deleted source, where no later snapshot of one
+surviving source can remove them, and they go away only when the last live source of the
+session is confirmed deleted. Usage counts accepted from the deleted source follow the
+session in the same way. A newer importer version can still correct a wrong count downwards.
+When the deleted source was the last live source of a session, the session, its messages
+and its search rows are removed atomically.
 
 Live state includes `unknown`, `working`, `waiting`, `idle`, `done`, observed time,
 optional state start, evidence, confidence, process identity including start time,

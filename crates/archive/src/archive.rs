@@ -553,30 +553,52 @@ impl Archive {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             v
         };
-        // A session that another file still has stays whole and is kept from that file. Which of its messages only
-        // the deleted file had is not known, and to keep one too many is better than to lose one.
+        // A session that another live file still has stays whole. The archive does not know which messages
+        // that file holds, so the rows are not given to it: they stay marked as read from the deleted file,
+        // where no snapshot of another file can delete them. They go away only with the last live file.
         for id in &ids {
-            let other: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT s.source_key,s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key WHERE o.session_id=?1 AND s.source_key<>?2 AND s.tombstoned=0 ORDER BY s.source_key LIMIT 1",
-                    params![id, key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (Some((other, provenance)), Some(mut session)) = (other, stored_session(&tx, id)?) else {
+            let shared: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM source_sessions o JOIN sources s ON s.source_key=o.source_key WHERE o.session_id=?1 AND s.source_key<>?2 AND s.tombstoned=0)",
+                params![id, key],
+                |r| r.get(0),
+            )?;
+            if !shared {
+                continue;
+            }
+            let Some(session) = stored_session(&tx, id)? else {
                 continue;
             };
-            let provenance: SourceProvenance = serde_json::from_str(&provenance)?;
-            tx.execute(
-                "UPDATE messages SET source_key=?1,source_generation=?2 WHERE source_key=?3 AND session_id=?4",
-                params![other, provenance.generation as i64, key, id],
-            )?;
-            if session.provenance.key() == key {
-                session.provenance = provenance;
-                write_session(&tx, &session)?;
+            // The accepted counts of the deleted file follow the session in the same way. What is already
+            // kept apart is not kept twice.
+            let kept = EarlierUsage::load(&tx, &key, &session.id)?;
+            let known: BTreeSet<_> = kept
+                .as_ref()
+                .map(|e| e.observations.iter().map(|o| o.event_id.clone()).collect())
+                .unwrap_or_default();
+            let payload: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM earlier_usage WHERE source_key=?1 AND session_id=?2",
+                    params![key, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut earlier = match payload {
+                Some(payload) => serde_json::from_str::<EarlierUsage>(&payload)?,
+                None => EarlierUsage {
+                    adapter_version: deletion.source.adapter_version.clone(),
+                    observations: Vec::new(),
+                },
+            };
+            let mut in_row: BTreeSet<_> = earlier.observations.iter().map(|o| o.event_id.clone()).collect();
+            for observation in &session.usage.observations {
+                if !known.contains(&observation.event_id) && in_row.insert(observation.event_id.clone()) {
+                    earlier.observations.push(observation.clone());
+                }
+            }
+            if !earlier.observations.is_empty() {
+                earlier.save(&tx, &key, id)?;
             }
         }
-        tx.execute("DELETE FROM messages WHERE source_key=?1", params![key])?;
         tx.execute(
             "DELETE FROM source_sessions WHERE source_key=?1",
             params![key],
@@ -1086,15 +1108,29 @@ impl EarlierUsage {
         earlier.adapter_version.clone_from(&session.provenance.adapter_version);
         earlier
     }
+    /// Every part kept apart for the session. A row can belong to a source that was confirmed deleted:
+    /// its counts still belong to the session while another file has it.
     fn load(tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<Option<Self>> {
-        let payload: Option<String> = tx
-            .query_row(
-                "SELECT payload FROM earlier_usage WHERE source_key=?1 AND session_id=?2",
-                params![key, session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+        let mut stmt = tx.prepare("SELECT source_key,payload FROM earlier_usage WHERE session_id=?1 ORDER BY source_key")?;
+        let rows = stmt
+            .query_map(params![session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut adapter_version = None;
+        let mut observations = Vec::new();
+        for (source, payload) in rows {
+            let earlier: Self = serde_json::from_str(&payload)?;
+            if adapter_version.is_none() || source == key {
+                adapter_version = Some(earlier.adapter_version.clone());
+            }
+            observations.extend(earlier.observations);
+        }
+        Ok(Some(Self {
+            adapter_version: adapter_version.unwrap_or_default(),
+            observations,
+        }))
     }
     fn save(&self, tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<()> {
         tx.execute("INSERT INTO earlier_usage(source_key,session_id,payload) VALUES(?1,?2,?3) ON CONFLICT(source_key,session_id) DO UPDATE SET payload=excluded.payload",params![key,session_id,serde_json::to_string(self)?])?;
@@ -1107,11 +1143,28 @@ impl EarlierUsage {
         let new = &session.usage.observations;
         let again: BTreeSet<_> = new.iter().map(|o| &o.event_id).collect();
         let same_importer = self.adapter_version == session.provenance.adapter_version;
-        let earlier = self.observations.iter().filter(|o| same_importer && !again.contains(&o.event_id));
-        let mut all: Vec<_> = earlier.chain(new).cloned().collect();
-        // A cumulative count is the latest one, whichever file it is from.
-        if all.iter().all(|o| o.semantics == UsageSemantics::Cumulative && o.at.is_some()) {
-            all.sort_by_key(|o| o.at);
+        let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
+        let mut counts: Vec<_> = new.iter().map(count).collect();
+        let mut seen = BTreeSet::new();
+        let mut earlier = Vec::new();
+        for o in &self.observations {
+            // An event the new file still holds is counted from the new file. Without a native id its
+            // count and time are the only thing the two readings can be compared by.
+            let duplicate = counts.iter().position(|c| *c == count(o)).map(|i| counts.swap_remove(i)).is_some();
+            if same_importer && !again.contains(&o.event_id) && seen.insert(o.event_id.clone()) && !duplicate {
+                earlier.push(o.clone());
+            }
+        }
+        let mut all: Vec<_> = earlier.into_iter().chain(new.iter().cloned()).collect();
+        // A cumulative count is the latest one, whichever file it is from. One without a time cannot be
+        // ordered, so it goes before every count whose time is known.
+        if all.iter().all(|o| o.semantics == UsageSemantics::Cumulative) {
+            all.sort_by(|a, b| match (a.at, b.at) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(a), Some(b)) => a.cmp(&b),
+            });
         }
         Usage::from_observations(all).map_err(ArchiveError::Invalid)
     }

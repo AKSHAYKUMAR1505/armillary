@@ -49,6 +49,33 @@ fn input_tokens(archive: &Archive) -> u64 {
     page.items.iter().map(|s| s.usage.input_tokens.unwrap_or(0)).sum()
 }
 
+
+fn delete(archive: &Archive, b: &ImportBatch) {
+    archive
+        .confirm_source_deleted(&ConfirmedSourceDeletion {
+            source: b.source.clone(),
+            evidence: evidence("confirmed_source_deletion"),
+        })
+        .unwrap();
+}
+
+fn canary(archive: &Archive, n: u32) -> usize {
+    archive.search(&format!("canary{n}"), &Default::default()).unwrap().len()
+}
+
+fn usage_at(b: &mut ImportBatch, tokens: &[(u64, Option<i64>)]) {
+    let source = b.source.clone();
+    let session = &mut b.sessions[0].session;
+    let observations = tokens.iter().enumerate().map(|(i, (n, at))| UsageObservation {
+        event_id: normalized_usage_id(&session.id, Some(&format!("u{i}")), &source.key(), source.generation, i as u32 + 1),
+        semantics: UsageSemantics::Cumulative,
+        input_tokens: Some(*n),
+        output_tokens: None,
+        at: *at,
+    });
+    session.usage = Usage::from_observations(observations.collect()).unwrap();
+}
+
 #[test]
 fn a_copy_with_more_messages_and_fewer_tokens_keeps_the_tokens() {
     for named in [true, false] {
@@ -68,6 +95,69 @@ fn a_copy_with_more_messages_and_fewer_tokens_keeps_the_tokens() {
         assert!(input_tokens(&archive) >= 157, "named {named}: {}", input_tokens(&archive));
         assert_eq!(archive.search("canary5", &Default::default()).unwrap().len(), 1);
     }
+}
+
+/// Three files hold one session. The file that owns the rows is deleted, then the file the rows
+/// would have been given to is read again. A message only the other live file holds must stay.
+#[test]
+fn a_deleted_owner_is_not_moved_into_a_survivor() {
+    let archive = archive();
+    let pa = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+    let pb = read_from(batch(4, 1, "p"), "b.jsonl", 1, 1);
+    let (low_path, high_path, low_n, high_n) = if pa.source.key() < pb.source.key() {
+        ("a.jsonl", "b.jsonl", 3u32, 4u32)
+    } else {
+        ("b.jsonl", "a.jsonl", 3u32, 4u32)
+    };
+    let low = read_from(batch(low_n, 1, "p"), low_path, 1, 1);
+    let high = read_from(batch(high_n, 1, "p"), high_path, 1, 1);
+    let c = read_from(batch(5, 1, "p"), "c.jsonl", 1, 1);
+    archive.import_batch(&low).unwrap();
+    assert!(archive.import_batch(&high).unwrap().applied);
+    assert!(archive.import_batch(&c).unwrap().applied);
+    delete(&archive, &c);
+    assert_eq!(archive.stats().unwrap().messages, 5);
+
+    let low2 = read_from(batch(low_n, 2, "p"), low_path, 1, 2);
+    assert!(archive.import_batch(&low2).unwrap().applied);
+    assert_eq!(canary(&archive, 4), 1, "the other live file still holds canary4");
+    assert_eq!(canary(&archive, 1), 1);
+}
+
+/// The counts accepted from a deleted copy follow the session when the surviving file is read again.
+#[test]
+fn a_deleted_copy_counts_follow_the_session() {
+    let archive = archive();
+    let mut a = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+    counts(&mut a, &[10, 20, 30], true);
+    archive.import_batch(&a).unwrap();
+    let mut b = read_from(batch(4, 1, "p"), "b.jsonl", 1, 1);
+    counts(&mut b, &[10, 20, 30, 40], true);
+    assert!(archive.import_batch(&b).unwrap().applied);
+    assert_eq!(input_tokens(&archive), 100);
+    delete(&archive, &b);
+    assert_eq!(input_tokens(&archive), 100);
+
+    let mut a2 = read_from(batch(4, 2, "p"), "a.jsonl", 1, 2);
+    counts(&mut a2, &[10, 20, 30], true);
+    assert!(archive.import_batch(&a2).unwrap().applied);
+    assert!(input_tokens(&archive) >= 100, "the file grew; the total must not shrink");
+}
+
+/// A running total without a time cannot be ordered. It must not hide a later timed total.
+#[test]
+fn an_untimed_running_total_does_not_hide_a_later_one() {
+    const T0: i64 = 1_700_000_000_000;
+    const T1: i64 = 1_700_000_001_000;
+    let archive = archive();
+    let mut a = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+    usage_at(&mut a, &[(100, Some(T0)), (200, Some(T1))]);
+    archive.import_batch(&a).unwrap();
+    assert_eq!(input_tokens(&archive), 200);
+    let mut b = read_from(batch(4, 1, "p"), "b.jsonl", 1, 1);
+    usage_at(&mut b, &[(100, None)]);
+    assert!(archive.import_batch(&b).unwrap().applied);
+    assert_eq!(input_tokens(&archive), 200);
 }
 
 /// Random histories of one session in two files: they grow, are rewritten, are copied and are read by newer importers.
@@ -134,6 +224,151 @@ fn no_accepted_message_is_lost_in_random_histories() {
                 .collect();
             let lost: Vec<_> = accepted.difference(&stored).collect();
             assert!(lost.is_empty(), "lost {lost:?}\n{}", log.join("\n"));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RandomFile {
+    words: Vec<(String, u64)>,
+    generation: u64,
+    revision: u64,
+    alive: bool,
+    accepted: Option<ImportBatch>,
+}
+
+fn random_file_batch(words: &[(String, u64)], path: &str, generation: u64, revision: u64) -> ImportBatch {
+    let mut b = batch(words.len() as u32, 1, "p");
+    let key = words.iter().map(|(_, n)| n.to_string()).collect::<Vec<_>>().join("-");
+    b.source.checkpoint.digest = stable_id("digest", &[&key]);
+    let mut b = read_from(b, path, generation, revision);
+    let source_key = b.source.key();
+    let session = &mut b.sessions[0];
+    for (m, (word, serial)) in session.messages.iter_mut().zip(words) {
+        let native = format!("event{serial}");
+        m.session_id = session.session.id.clone();
+        m.native_id = Some(native.clone());
+        m.id = stable_message_id(&m.session_id, &native);
+        m.blocks = vec![ContentBlock::Text { text: word.clone() }];
+    }
+    let observations = words.iter().enumerate().map(|(i, (_, serial))| UsageObservation {
+        event_id: normalized_usage_id(&session.session.id, Some(&format!("usage{serial}")), &source_key, generation, i as u32 + 1),
+        semantics: UsageSemantics::Delta,
+        input_tokens: Some(1),
+        output_tokens: None,
+        at: Some(1_700_000_000_000 + *serial as i64 * 1_000),
+    });
+    session.session.usage = Usage::from_observations(observations.collect()).unwrap();
+    b
+}
+
+/// Two live copies grow, are rewritten, copied, deleted and read again in random order. The simple model
+/// is the archive itself reduced to two rules: an accepted event stays while one live file has the session,
+/// and everything goes when the last live file is confirmed deleted.
+#[test]
+fn no_accepted_message_or_token_is_lost_in_random_histories_with_deletions() {
+    let mut seed = 20_261_225_u64;
+    let mut random = move |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    for _history in 0..200 {
+        let archive = archive();
+        let mut expected = BTreeSet::new();
+        let mut files = [
+            RandomFile { words: Vec::new(), generation: 1, revision: 0, alive: true, accepted: None },
+            RandomFile { words: Vec::new(), generation: 1, revision: 0, alive: true, accepted: None },
+        ];
+        let mut serial = 0_u64;
+        let mut log = Vec::new();
+        for step in 0..14 {
+            let f = random(2) as usize;
+            let other_words = files[1 - f].words.clone();
+            let other_live = files[1 - f].alive && files[1 - f].accepted.is_some();
+            let action = random(12);
+            let mut deleted = false;
+            let mut what = "read";
+            if !files[f].alive {
+                files[f].alive = true;
+                files[f].generation += 1;
+                files[f].revision = 0;
+                files[f].words = if random(2) == 0 { other_words.clone() } else { Vec::new() };
+                what = "recreate";
+            } else {
+                match action {
+                    0..=3 => {
+                        for _ in 0..=random(1) {
+                            serial += 1;
+                            files[f].words.push((format!("w{serial}"), serial));
+                        }
+                        what = "grow";
+                    }
+                    4 => {
+                        files[f].words = other_words.clone();
+                        if files[f].words.is_empty() {
+                            serial += 1;
+                            files[f].words.push((format!("w{serial}"), serial));
+                        }
+                        files[f].generation += 1;
+                        files[f].revision = 0;
+                        what = "copy";
+                    }
+                    5 => {
+                        let keep = (random(files[f].words.len() as u64 + 1) as usize).min(files[f].words.len());
+                        let mut words = files[f].words[..keep].to_vec();
+                        serial += 1;
+                        words.push((format!("w{serial}"), serial));
+                        files[f].words = words;
+                        files[f].generation += 1;
+                        files[f].revision = 0;
+                        what = "rewrite";
+                    }
+                    6 if files[f].accepted.is_some() => {
+                        let accepted = files[f].accepted.clone().unwrap();
+                        archive
+                            .confirm_source_deleted(&ConfirmedSourceDeletion {
+                                source: accepted.source.clone(),
+                                evidence: evidence("confirmed_source_deletion"),
+                            })
+                            .unwrap();
+                        files[f].alive = false;
+                        files[f].accepted = None;
+                        deleted = true;
+                        if !other_live {
+                            expected.clear();
+                        }
+                        what = "delete";
+                    }
+                    7 if files[f].words.len() > 1 => {
+                        files[f].words.pop();
+                        files[f].generation += 1;
+                        files[f].revision = 0;
+                        what = "shorten";
+                    }
+                    _ => {}
+                }
+            }
+            if !deleted {
+                files[f].revision += 1;
+                let file = files[f].clone();
+                let path = if f == 0 { "random-a.jsonl" } else { "random-b.jsonl" };
+                let b = random_file_batch(&file.words, path, file.generation, file.revision);
+                let outcome = archive.import_batch(&b);
+                if outcome.as_ref().is_ok_and(|o| o.applied) {
+                    expected.extend(file.words.iter().map(|(word, _)| word.clone()));
+                    files[f].accepted = Some(b);
+                }
+                log.push(format!("{step}: file {f} {what} action {action} outcome {outcome:?} words {:?}", file.words));
+            } else {
+                log.push(format!("{step}: file {f} delete other_live {other_live}"));
+            }
+            let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+            let stored: BTreeSet<_> = page.items.iter()
+                .flat_map(|s| archive.session_messages(&s.id).unwrap())
+                .map(|m| m.blocks[0].search_text())
+                .collect();
+            assert_eq!(stored, expected, "messages differ\n{}", log.join("\n"));
+            assert_eq!(input_tokens(&archive), expected.len() as u64, "tokens differ\n{}", log.join("\n"));
         }
     }
 }
