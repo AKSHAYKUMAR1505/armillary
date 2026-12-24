@@ -9,7 +9,7 @@ use crate::readers::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -581,7 +581,8 @@ fn normalize_one(
             None
         };
     let native_parent_id = string(get(s.and_then(|s| s.parent_id.as_ref())));
-    let mut messages = vec![];
+    let mut messages: Vec<Message> = vec![];
+    let mut places = HashMap::new();
     let mut observations = vec![];
     let mut mapped_usage = BTreeMap::new();
     if let Some(s) = s {
@@ -639,7 +640,7 @@ fn normalize_one(
             shape = read_shape(record, r, other.messages.as_ref(), other.tool_calls.as_ref(), provenance, index)?;
         }
         if !shape.blocks.is_empty() {
-            messages.push(Message {
+            let message = Message {
                 id: normalized_message_id(
                     &session_id,
                     shape.native_event.as_deref(),
@@ -659,7 +660,22 @@ fn normalize_one(
                 }),
                 at: shape.at,
                 blocks: shape.blocks,
+            };
+            // A message that is in the file again stays where it began. Two different messages with one
+            // id are still refused, unless the agent is known to save each change of a message.
+            let last_wins = r.and_then(|r| r.messages.as_ref()).is_some_and(|m| m.last_version_wins);
+            let earlier = message.native_id.clone().and_then(|id| match places.entry(id) {
+                Entry::Occupied(place) => Some(*place.get()),
+                Entry::Vacant(place) => {
+                    place.insert(messages.len());
+                    None
+                }
             });
+            match earlier.and_then(|i| messages.get_mut(i)) {
+                Some(kept) if last_wins => kept.blocks = message.blocks,
+                Some(kept) if kept.role == message.role && kept.blocks == message.blocks => {}
+                _ => messages.push(message),
+            }
         }
         if let Some(u) = r.and_then(|r| r.usage.as_ref()).filter(|u| {
             record_matches(record, r, u.match_type.as_ref())
@@ -849,6 +865,10 @@ fn content_blocks(
                     blocks.push(ContentBlock::Text { text: text.into() });
                     continue;
                 }
+                if let Some(part) = gemini_part(v) {
+                    blocks.extend(part);
+                    continue;
+                }
                 let kind = v.get("type").and_then(Value::as_str).unwrap_or("text");
                 match kind {
                     // Codex names it "Text" in the items of an assistant message.
@@ -912,6 +932,28 @@ fn content_blocks(
             "mapped text shape does not match text_transform".into(),
         )),
     }
+}
+/// A part of a Gemini message that is not text. It has no `type`, only one field with its content:
+/// https://ai.google.dev/api/caching#Part. The two halves of a tool call are in the reply's `toolCalls` too.
+fn gemini_part(v: &Value) -> Option<Option<ContentBlock>> {
+    if v.get("type").is_none() && v.get("thought") == Some(&Value::Bool(true)) {
+        return Some(None);
+    }
+    if v.get("type").is_some() || v.get("text").is_some() {
+        return None;
+    }
+    if v.get("functionCall").is_some() || v.get("functionResponse").is_some() {
+        return Some(None);
+    }
+    let file = v.get("inlineData").or_else(|| v.get("fileData"))?;
+    let mime_type = file.get("mimeType").and_then(Value::as_str);
+    let kind = if mime_type.is_some_and(|m| m.starts_with("image/")) { "image" } else { "document" };
+    let reference = file.get("fileUri").and_then(Value::as_str);
+    Some(Some(ContentBlock::Attachment {
+        reference: reference.map_or_else(|| format!("inline {kind}"), str::to_owned),
+        mime_type: mime_type.map(str::to_owned),
+        label: Some(kind.into()),
+    }))
 }
 fn tool_block(
     v: &Value,

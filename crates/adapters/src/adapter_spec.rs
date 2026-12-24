@@ -128,6 +128,9 @@ pub struct RecordShapeDef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessagesMappingDef {
+    /// The agent saves a changed message again under its id, and the last version is the message.
+    #[serde(default)]
+    pub last_version_wins: bool,
     pub match_type: Option<String>,
     pub role_pointer: Option<String>,
     pub native_id_pointer: Option<String>,

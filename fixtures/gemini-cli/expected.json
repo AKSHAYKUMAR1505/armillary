@@ -14,7 +14,7 @@
         },
         "source_id": "gemini-cli-chats",
         "adapter_id": "gemini-cli",
-        "adapter_version": "0.2.0-unverified",
+        "adapter_version": "0.3.0-unverified",
         "source_path": "tmp/abc12345/chats/session-2026-10-12T14-10-f1e2d3c4.jsonl",
         "file_identity": "synthetic:tmp/abc12345/chats/session-2026-10-12T14-10-f1e2d3c4.jsonl",
         "generation": 1,
@@ -39,14 +39,14 @@
         "output_tokens": 205,
         "observations": [
           {
-            "event_id": "13cbe042f1cdde489ec4397d24858bef1a3fde6bf98ac0c87d3344b168ca358d",
+            "event_id": "7c9a26a56a98c18d91b7fd0ac4b7797407a8b04dd5a66a729318fd520098c82d",
             "semantics": "delta",
             "input_tokens": 1200,
             "output_tokens": 85,
             "at": 1791814205000
           },
           {
-            "event_id": "6a4b1d138f70ec85a200c94e8060c085ae2feeb15e29563ceacbebe463020864",
+            "event_id": "55fbb6e17f7d1d4d32e0cd39279b86f48da92cc9c34043a800ce4c26132e0633",
             "semantics": "delta",
             "input_tokens": 1350,
             "output_tokens": 120,
@@ -59,9 +59,9 @@
     },
     "messages": [
       {
-        "id": "fefc56bcfa19abf6bb62db1a9cd84120f587970caeb8053e55fb1dddd1b29906",
+        "id": "c240bb3fa084373904a952c3e5b631588ee35742c80170e61825aae6d864293d",
         "session_id": "fde8bce957cc152e590559426491a6369d055a4217aa4383be829913567bfe86",
-        "native_id": null,
+        "native_id": "msg-01",
         "seq": 2,
         "role": "user",
         "at": 1791814200000,
@@ -73,9 +73,9 @@
         ]
       },
       {
-        "id": "7e92dfcebbfd4518b541305690821797b41bfb26138d2358c5a527db248dc541",
+        "id": "24340d43fa574fb51ef135f83a44df85ffe37f66abc1d908e6ec03796015196f",
         "session_id": "fde8bce957cc152e590559426491a6369d055a4217aa4383be829913567bfe86",
-        "native_id": null,
+        "native_id": "msg-02",
         "seq": 3,
         "role": "assistant",
         "at": 1791814205000,
@@ -115,9 +115,9 @@
         ]
       },
       {
-        "id": "a8e7041163b18e8a2d9548b8aae7a68d7eab298c13bcde512e7829e01bb162e6",
+        "id": "07f7778f367249b41822a62bc24dced910f6ebb5f4f9f80c562b406dc382680e",
         "session_id": "fde8bce957cc152e590559426491a6369d055a4217aa4383be829913567bfe86",
-        "native_id": null,
+        "native_id": "msg-03",
         "seq": 4,
         "role": "assistant",
         "at": 1791814215000,

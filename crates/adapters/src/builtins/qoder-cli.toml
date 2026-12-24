@@ -18,6 +18,7 @@ vendor = "Bright Zenith Private Limited (Qoder)"
 family = "Chinese labs"
 kind = "cli"
 homepage = "https://qoder.com/cli"
+adapter_version = "0.2.0-unverified"
 docs_url = "https://docs.qoder.com"
 
 [detection]
@@ -100,5 +101,7 @@ files_pointer = "/input/file_path"
 
 [history_sources.mapping.records.usage]
 semantics = "delta"
+# As in Claude Code: the lines of one reply have the same message id and each repeats its usage.
+event_id_pointer = "/message/id"
 tokens_in_pointer = "/message/usage/input_tokens"
 tokens_out_pointer = "/message/usage/output_tokens"

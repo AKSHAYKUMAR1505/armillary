@@ -14,7 +14,7 @@
         },
         "source_id": "iflow-projects",
         "adapter_id": "iflow-cli",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": ".iflow/projects/-Users-demo-ledger-app/7f3d1a90-2c1e-4c9a-9b1f-6d2f0a1c5e70.jsonl",
         "file_identity": "synthetic:.iflow/projects/-Users-demo-ledger-app/7f3d1a90-2c1e-4c9a-9b1f-6d2f0a1c5e70.jsonl",
         "generation": 1,
@@ -35,25 +35,18 @@
       "turns": 1,
       "usage": {
         "semantics": "delta",
-        "input_tokens": 6080,
-        "output_tokens": 303,
+        "input_tokens": 4270,
+        "output_tokens": 239,
         "observations": [
           {
-            "event_id": "0a2c00b923d127ea4d03c578e247c1a21b46583f15c4c1331e523f13d1f344f0",
-            "semantics": "delta",
-            "input_tokens": 1810,
-            "output_tokens": 64,
-            "at": 1791191647884
-          },
-          {
-            "event_id": "f244d74bce35abe825b4f537090044801af28440a53150dc363e372d24990c58",
+            "event_id": "983eb0be0138f2cf9c41e3e751c8961f4c19ee53cf370b9860e6d6c643a46b25",
             "semantics": "delta",
             "input_tokens": 1876,
             "output_tokens": 88,
             "at": 1791191648201
           },
           {
-            "event_id": "5e21c8babcbf721f4be6fcf67e5e3fbe19429cfb733ef2dcba2c1e1382fc350b",
+            "event_id": "1a87f181287ab2b553ecd34a08518f95b7ecf0fed894a574af8510285c1210c2",
             "semantics": "delta",
             "input_tokens": 2394,
             "output_tokens": 151,
@@ -162,7 +155,7 @@
         },
         "source_id": "iflow-projects",
         "adapter_id": "iflow-cli",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": ".iflow/projects/-Users-demo-docs-site/2b8f6c1e-5a7d-4e03-9c48-1f9a7d6b3e52.jsonl",
         "file_identity": "synthetic:.iflow/projects/-Users-demo-docs-site/2b8f6c1e-5a7d-4e03-9c48-1f9a7d6b3e52.jsonl",
         "generation": 1,
@@ -187,14 +180,14 @@
         "output_tokens": 167,
         "observations": [
           {
-            "event_id": "de146145532e357866954b24504d84a87b513937d348b63bd825c9a4a620cd0d",
+            "event_id": "dd38df3ef868e50cea708cbb9d6f1a50cd9b124e0caa8a3e621c61d0c1838d25",
             "semantics": "delta",
             "input_tokens": 1420,
             "output_tokens": 71,
             "at": 1791309736889
           },
           {
-            "event_id": "9621ccf42060c5694ef836492d3fe35a40dc806c50a26bd7a906cbf79cea5dac",
+            "event_id": "ea0e6a5c07cefaeefdae5729a1bfd39b447da600f47ed78f981334cdeac10382",
             "semantics": "delta",
             "input_tokens": 1655,
             "output_tokens": 96,
