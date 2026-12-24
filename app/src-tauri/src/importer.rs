@@ -1298,8 +1298,15 @@ pub(crate) mod testutil {
     }
 
     pub(crate) fn appended_user_record(text: &str) -> String {
+        appended_user_record_with_uuid(text, "u99")
+    }
+
+    /// A user record with a caller-chosen uuid. Message ids derive from the uuid, so a test that
+    /// appends several records must give each its own uuid: re-using one uuid with different text
+    /// is refused as a changed accepted event.
+    pub(crate) fn appended_user_record_with_uuid(text: &str, uuid: &str) -> String {
         format!(
-            r#"{{"type":"user","uuid":"u99","sessionId":"claude-sess-alpha-001","timestamp":"2026-10-12T14:11:00.000Z","cwd":"/Users/developer/code/my-web-app","message":{{"role":"user","content":[{{"type":"text","text":"{text}"}}]}}}}"#
+            r#"{{"type":"user","uuid":"{uuid}","sessionId":"claude-sess-alpha-001","timestamp":"2026-10-12T14:11:00.000Z","cwd":"/Users/developer/code/my-web-app","message":{{"role":"user","content":[{{"type":"text","text":"{text}"}}]}}}}"#
         )
     }
 
@@ -1637,28 +1644,46 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = spawn_watcher(archive.clone(), targets.clone(), tx).unwrap();
 
-        // Give the watcher a moment to register, then change one fixture file.
-        std::thread::sleep(Duration::from_millis(500));
         let session_file = targets[0]
             .data_dirs
             .first()
             .unwrap()
             .join("projects/my-web-app/session-001.jsonl");
         let _guard = cancel_test_guard();
-        append_record(&session_file, &appended_user_record("marker flarewatch note"));
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let hits = archive
-                .search("flarewatch", &SearchFilter::default())
-                .unwrap();
-            if !hits.is_empty() {
-                break;
+        // The watcher registers its paths asynchronously, and on a busy machine a single append
+        // can land before registration and be missed forever. So append a fresh record (its own
+        // uuid, since message ids derive from the uuid), poll briefly, and re-append until one is
+        // re-imported. The test keeps checking the same thing; it just no longer depends on a
+        // fixed registration delay.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut attempt = 0;
+        'retry: loop {
+            attempt += 1;
+            append_record(
+                &session_file,
+                &appended_user_record_with_uuid(
+                    &format!("marker flarewatch note {attempt}"),
+                    &format!("flarewatch-{attempt}"),
+                ),
+            );
+            let poll_until = Instant::now() + Duration::from_secs(2);
+            loop {
+                let hits = archive
+                    .search("flarewatch", &SearchFilter::default())
+                    .unwrap();
+                if !hits.is_empty() {
+                    break 'retry;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    panic!("watcher did not re-import the changed fixture within 30s");
+                }
+                if now >= poll_until {
+                    break; // this append was missed; re-append with a fresh record
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
-            if Instant::now() >= deadline {
-                panic!("watcher did not re-import the changed fixture within 10s");
-            }
-            std::thread::sleep(Duration::from_millis(200));
         }
         drop(_guard);
         drop(watcher);

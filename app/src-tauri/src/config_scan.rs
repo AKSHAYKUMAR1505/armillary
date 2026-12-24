@@ -4186,18 +4186,49 @@ mod masking_round_5 {
     #[test]
     fn long_lines_are_masked_in_linear_time() {
         // A rules file is masked whole before its preview is cut, so one long line must not hang.
-        // The time bounds catch quadratic blowups (one input once took 346 s), not speed: debug builds on a
-        // loaded machine took about 2 s here, so the bounds are 10 s.
-        let pairs = "k=v&".repeat(50_000);
-        let json = format!("{{{}\"token\":\"canarypw\"}}", r#""name":"a","#.repeat(20_000));
-        let words = "password: a ".repeat(20_000);
-        let urls = format!("{}canarypw", "https://h.example/x?u=".repeat(10_000));
-        for text in [pairs.as_str(), json.as_str(), words.as_str(), urls.as_str()] {
-            let started = std::time::Instant::now();
-            assert!(!mask_preview(text).0.contains("canarypw"));
-            assert!(!mask_arg_value(text).0.contains("canarypw"));
-            let elapsed = started.elapsed();
-            assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?} for {}", &text[..40]);
+        // This test catches quadratic blowups (one input once took 346 s), not machine speed: for
+        // each shape it times n and 4n in the same run (best of two each) and requires clearly
+        // sub-quadratic growth, with a generous absolute limit only as a net. The 4n size is the
+        // size this test always used.
+        fn build(shape: &str, n: usize) -> String {
+            match shape {
+                "pairs" => "k=v&".repeat(n),
+                "json" => format!("{{{}\"token\":\"canarypw\"}}", r#""name":"a","#.repeat(n)),
+                "words" => "password: a ".repeat(n),
+                "urls" => format!("{}canarypw", "https://h.example/x?u=".repeat(n)),
+                _ => unreachable!(),
+            }
+        }
+        // (shape, n, 4n). Linear growth is about 4x for 4x the input, quadratic about 16x.
+        for (shape, small_n, large_n) in [
+            ("pairs", 12_500usize, 50_000usize),
+            ("json", 5_000, 20_000),
+            ("words", 5_000, 20_000),
+            ("urls", 2_500, 10_000),
+        ] {
+            let small = build(shape, small_n);
+            let large = build(shape, large_n);
+            let time = |text: &str| {
+                (0..2)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        assert!(!mask_preview(text).0.contains("canarypw"));
+                        assert!(!mask_arg_value(text).0.contains("canarypw"));
+                        started.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let t_small = time(&small);
+            let t_large = time(&large);
+            let growth = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
+            assert!(
+                growth < 10.0,
+                "{shape}: growth {growth:.1}x from {small_n} to {large_n} repeats ({t_small:?} -> {t_large:?})"
+            );
+            // Absolute net: even a loaded machine finishes the large input well within this.
+            assert!(t_large < std::time::Duration::from_secs(120), "{shape}: {t_large:?}");
+            println!("{shape}: {small_n} -> {large_n} repeats: {t_small:?} -> {t_large:?} (growth {growth:.1}x)");
         }
         let (out, n) = mask_arg_value("curl --user=admin:canarypw https://api.example");
         // sol-loop round 10 (N27): the whole `--user` value is masked, user name included; round
@@ -5556,18 +5587,50 @@ mod masking_round_13 {
 
     #[test]
     fn many_references_in_one_argument_are_read_in_linear_time() {
-        // N40: `${V0}` .. `${V99999}` in one argument (888,890 bytes).
-        let arg: String = (0..100_000).map(|n| format!("${{V{n}}}")).collect();
-        assert_eq!(arg.len(), 888_890);
-        let started = std::time::Instant::now();
-        let (out, names, _) = mask_args(&[arg.clone()]);
-        assert!(!is_env_reference(&arg));
-        let elapsed = started.elapsed();
-        assert_eq!(names.len(), 100_000);
+        // N40: `${V0}` .. `${V99999}` in one argument (888,890 bytes). Collecting the references
+        // used to be quadratic here (~5e9 comparisons). This test catches that growth, not machine
+        // speed: it times n and 4n in the same run (best of three each) and requires clearly
+        // sub-quadratic growth, with a generous absolute limit only as a net against a hang.
+        let build = |n: usize| (0..n).map(|i| format!("${{V{i}}}")).collect::<String>();
+        let small = build(25_000);
+        let large = build(100_000);
+        assert_eq!(large.len(), 888_890);
+
+        // One mask_args call, best-of-three wall time, with the correctness checks on every call.
+        // is_env_reference sits inside the timed region, as the old single-limit test had it, so
+        // slow growth there is caught too.
+        let time = |arg: &String, want_names: usize| {
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let (out, names, _) = mask_args(&[arg.clone()]);
+                    assert!(!is_env_reference(arg));
+                    let elapsed = started.elapsed();
+                    assert_eq!(names.len(), want_names);
+                    assert_eq!(out, vec![arg.clone()]);
+                    elapsed
+                })
+                .min()
+                .unwrap()
+        };
+
+        let t_small = time(&small, 25_000);
+        let t_large = time(&large, 100_000);
+
+        // Full-size spot checks, as before.
+        let (_, names, _) = mask_args(&[large.clone()]);
         assert_eq!((names[0].as_str(), names[99_999].as_str()), ("V0", "V99999"));
-        assert_eq!(out, vec![arg]);
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
-        println!("100,000 references: {elapsed:?}");
+
+        // Linear growth is about 4x for 4x the input, quadratic about 16x. Allow generous headroom
+        // for a busy machine, but stay well under the quadratic factor.
+        let growth = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
+        assert!(
+            growth < 10.0,
+            "growth {growth:.1}x from 25,000 to 100,000 references ({t_small:?} -> {t_large:?})"
+        );
+        // Absolute net: even a loaded machine finishes the large input well within this.
+        assert!(t_large < std::time::Duration::from_secs(60), "{t_large:?}");
+        println!("25,000 references: {t_small:?}; 100,000 references: {t_large:?} (growth {growth:.1}x)");
     }
 
     #[test]
