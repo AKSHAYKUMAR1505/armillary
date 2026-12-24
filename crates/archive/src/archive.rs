@@ -1153,34 +1153,42 @@ fn merge_usage(earlier: &[UsageObservation], new: &[UsageObservation]) -> Vec<Us
     }
     // A running total is the last one that was written. The clock can be set back, so the order inside a file
     // is never changed, and the same total is the same place in both, whatever its time. If only one of the two
-    // readings has the end of the other, it goes on after it. Otherwise the one with the latest time is last.
-    // A count without a time is older than one with a time.
+    // readings has the end of the other, it goes on after it. Otherwise the one that ends with the higher total
+    // is last, because a running total grows. For equal ones it is the one with the latest time, and a count
+    // without a time is older than one with a time.
     let total = |o: &UsageObservation| (o.input_tokens, o.output_tokens);
-    let running = |o: &UsageObservation| o.semantics == UsageSemantics::Cumulative;
     let same = |a: &UsageObservation, b: &UsageObservation| {
-        a.event_id == b.event_id || count(a) == count(b) || (running(a) && running(b) && total(a) == total(b))
+        a.event_id == b.event_id || count(a) == count(b) || (running_total(a).is_some() && running_total(b).is_some() && total(a) == total(b))
     };
     let has = |list: &[UsageObservation], last: Option<&UsageObservation>| {
         last.is_some_and(|last| list.iter().any(|o| same(o, last)))
     };
-    let latest = |list: &[UsageObservation]| list.iter().filter_map(|o| o.at).max();
+    let end = |list: &[UsageObservation]| {
+        (list.last().and_then(running_total), list.iter().filter_map(|o| o.at).max())
+    };
     let earlier_goes_on =
-        !has(new, earlier.last()) && (has(earlier, new.last()) || latest(&kept) > latest(new));
+        !has(new, earlier.last()) && (has(earlier, new.last()) || end(earlier) > end(new));
     let new = new.iter().cloned();
     if earlier_goes_on { new.chain(kept).collect() } else { kept.into_iter().chain(new).collect() }
 }
-/// Puts the part of a session that was appended to its file behind what the archive already holds of that file.
-/// Counts of a file before it can be later than the part, so they are merged with it as for a whole reading.
+/// The tokens of a running total, or none for a count of another kind.
+fn running_total(o: &UsageObservation) -> Option<u64> {
+    (o.semantics == UsageSemantics::Cumulative)
+        .then(|| o.input_tokens.unwrap_or(0).saturating_add(o.output_tokens.unwrap_or(0)))
+}
+/// Puts the part of a session that was appended to its file behind what the archive already holds of it. When the
+/// running total of an earlier file is the last one, a lower total in the part has not come that far yet, and the
+/// earlier one stays last.
 fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUsage>) -> Result<()> {
     let mut observations = previous.usage.observations.clone();
-    let earlier = earlier.filter(|e| e.adapter_version == previous.provenance.adapter_version);
-    if let Some(earlier) = &earlier {
-        observations.retain(|o| !earlier.observations.contains(o));
+    let mut part = std::mem::take(&mut session.usage.observations);
+    let last = observations.last();
+    let from_earlier = earlier.is_some_and(|e| last.is_some_and(|last| e.observations.contains(last)));
+    let lower = part.last().and_then(running_total) < last.and_then(running_total);
+    if from_earlier && lower && part.last().is_some_and(|o| running_total(o).is_some()) {
+        std::mem::swap(&mut observations, &mut part);
     }
-    observations.append(&mut session.usage.observations);
-    if let Some(earlier) = &earlier {
-        observations = merge_usage(&earlier.observations, &observations);
-    }
+    observations.append(&mut part);
     session.usage = Usage::from_observations(observations).map_err(ArchiveError::Invalid)?;
     keep_earlier(previous, session);
     Ok(())

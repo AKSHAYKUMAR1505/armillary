@@ -100,7 +100,8 @@ Cumulative totals take the last known value per metric. Inside one file the orde
 records counts, not their times, because a clock can be set back. Of two files, one that
 holds the last count of the other and more after it is the later one, also when it wrote that
 total at another time. Otherwise the file
-with the latest time is, and counts with no time are the older ones. Delta observations sum
+that ends with the higher running total is, and for equal ones the file with the latest time.
+Counts with no time are the older ones. Delta observations sum
 with overflow checking. Explicit zero is retained. Unobserved metrics remain null.
 Unknown semantics and mixed cumulative/delta streams retain the observations but
 leave totals unknown rather than invent an aggregation. Append imports merge usage

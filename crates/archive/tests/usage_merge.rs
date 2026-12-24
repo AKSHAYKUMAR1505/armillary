@@ -191,3 +191,71 @@ fn a_total_that_reappears_with_another_time_still_orders_two_files() {
         Some("replay")
     );
 }
+
+fn new_generation(first: &ImportBatch, observations: Vec<UsageObservation>) -> ImportBatch {
+    let mut next = first.clone();
+    next.source.generation = 2;
+    next.source.file_identity = "synthetic:inode:2".into();
+    revision(&mut next, 1);
+    set_usage(&mut next, observations);
+    next
+}
+
+fn appended(to: &ImportBatch, count: u32, revision: u64, observations: Vec<UsageObservation>) -> ImportBatch {
+    let mut append = batch(count, revision, "p");
+    append.source.generation = to.source.generation;
+    append.source.file_identity = to.source.file_identity.clone();
+    append.sessions[0].session.provenance = append.source.clone();
+    append.mode = ImportMode::Append { from: to.source.checkpoint.clone() };
+    append.sessions[0].messages.drain(..count as usize - 1);
+    set_usage(&mut append, observations);
+    append
+}
+
+fn untimed(o: UsageObservation) -> UsageObservation {
+    UsageObservation { at: None, ..o }
+}
+
+/// What the replacing file wrote itself is never taken for a count of the file before it.
+#[test]
+fn an_append_keeps_every_count_of_the_file_it_belongs_to() {
+    let total = cumulative_input;
+    let (a, b) = (total("a", 100, 900), total("b", 200, 1_000));
+    let cases = [
+        (vec![a.clone(), b.clone()], vec![a.clone(), b.clone(), total("e", 250, 3)], total("f", 260, 4), 260),
+        (vec![a.clone(), b.clone()], vec![a.clone(), b.clone(), untimed(total("e", 250, 0))], untimed(total("f", 260, 0)), 260),
+        (vec![a.clone(), b.clone()], vec![a.clone(), b.clone()], total("f", 260, 4), 260),
+        (vec![a.clone(), b.clone()], vec![a], total("f", 260, 4), 260),
+        (vec![untimed(input("a", 5, 0)), untimed(input("b", 6, 0))], vec![untimed(input("a", 5, 0))], untimed(input("c", 5, 0)), 16),
+    ];
+    for (index, (first_usage, second_usage, part, expected)) in cases.into_iter().enumerate() {
+        let archive = archive();
+        let mut first = batch(3, 1, "p");
+        set_usage(&mut first, first_usage);
+        assert!(archive.import_batch(&first).unwrap().applied);
+        let second = new_generation(&first, second_usage);
+        assert!(archive.import_batch(&second).unwrap().applied);
+        let append = appended(&second, 4, 2, vec![part]);
+        assert!(archive.import_batch(&append).unwrap().applied);
+        assert_eq!(input_total(&archive, &first), Some(expected), "case {index}");
+        assert_eq!(archive.import_batch(&append).unwrap().reason.as_deref(), Some("replay"), "case {index}");
+    }
+}
+
+/// A backup that goes on past the last total of the file before it is the later one, also when it never wrote
+/// that total itself and the clock was set back.
+#[test]
+fn a_file_that_goes_past_the_last_total_is_later_than_the_clock_says() {
+    let archive = archive();
+    let mut first = batch(3, 1, "p");
+    let a = cumulative_input("a", 100, 900);
+    set_usage(&mut first, vec![a.clone(), cumulative_input("b", 200, 1_000)]);
+    assert!(archive.import_batch(&first).unwrap().applied);
+    let mut second = new_generation(&first, vec![a.clone()]);
+    assert!(archive.import_batch(&second).unwrap().applied);
+    assert_eq!(input_total(&archive, &first), Some(200));
+    revision(&mut second, 2);
+    set_usage(&mut second, vec![a, cumulative_input("c", 250, 3)]);
+    assert!(archive.import_batch(&second).unwrap().applied);
+    assert_eq!(input_total(&archive, &first), Some(250));
+}
