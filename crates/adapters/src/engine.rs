@@ -831,18 +831,22 @@ fn content_blocks(
                     // Claude extended thinking is not part of the reply, and a redacted block holds
                     // only encrypted data: neither becomes a transcript block.
                     "thinking" | "redacted_thinking" => {}
-                    // An image keeps a reference only; its inline base64 data is never stored.
-                    "image" => blocks.push(ContentBlock::Attachment {
+                    // Images and documents keep references only; inline base64 data is never stored.
+                    "image" | "document" => blocks.push(ContentBlock::Attachment {
                         reference: v
                             .pointer("/source/url")
                             .and_then(Value::as_str)
-                            .unwrap_or("inline image")
+                            .unwrap_or(if kind == "image" {
+                                "inline image"
+                            } else {
+                                "inline document"
+                            })
                             .into(),
                         mime_type: v
                             .pointer("/source/media_type")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        label: Some("image".into()),
+                        label: Some(kind.into()),
                     }),
                     "code" | "edit" | "checklist" | "error" | "attachment" => {
                         blocks.push(
