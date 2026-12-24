@@ -15,11 +15,12 @@ use crate::modules::{extract_files_from_value, table_columns, table_exists};
 use crate::readers::jsonl::ReaderError;
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// OpenCode 2 has tables of its own. The ones of version 1 stay in the database after the update. OpenCode does
 /// not copy everything into the new ones: a summary loses its message, and an old tool result loses its text. So
-/// a session that is in both keeps its messages of version 1, and the new tables add what came after them.
+/// a session that is in both keeps its messages of version 1, and the new tables add what came after them: new
+/// messages, and those that version 2 changed after the update.
 pub fn read_from_snapshot(
     adapter: &AdapterDef,
     source: &HistorySourceDef,
@@ -31,9 +32,10 @@ pub fn read_from_snapshot(
         sessions = read_tables(adapter, source, provenance, conn, "session_v2")?;
     }
     if let Some(table) = ["session", "sessions"].into_iter().find(|t| table_exists(conn, t)) {
+        let changed = if sessions.is_empty() { HashSet::new() } else { changed_messages(conn)? };
         for old in read_tables(adapter, source, provenance, conn, table)? {
             match sessions.iter_mut().find(|new| new.session.id == old.session.id) {
-                Some(new) => add_newer_messages(new, old),
+                Some(new) => add_newer_messages(new, old, &changed),
                 None => sessions.push(old),
             }
         }
@@ -41,10 +43,39 @@ pub fn read_from_snapshot(
     Ok(sessions)
 }
 
-fn add_newer_messages(new: &mut NormalizedSession, old: NormalizedSession) {
-    let known: HashSet<String> = old.messages.iter().map(|m| m.id.clone()).collect();
-    let newer = std::mem::replace(&mut new.messages, old.messages);
-    new.messages.extend(newer.into_iter().filter(|m| !known.contains(&m.id)));
+/// The ids of the messages that were written in version 2 later than everything the session has in the tables of
+/// version 1. The update copies the old times, so these are the ones that changed or came after it.
+fn changed_messages(conn: &Connection) -> Result<HashSet<String>, ReaderError> {
+    let has = |table: &str, columns: &[&str]| {
+        let found = table_columns(conn, table);
+        columns.iter().all(|c| found.contains(*c))
+    };
+    if !has("session_message", &["id", "session_id", "time_updated"]) || !has("message", &["session_id", "time_updated"]) {
+        return Ok(HashSet::new());
+    }
+    let mut old = "SELECT session_id, time_updated FROM message".to_string();
+    if has("part", &["session_id", "time_updated"]) {
+        old.push_str(" UNION ALL SELECT session_id, time_updated FROM part");
+    }
+    let failed = |e: rusqlite::Error| ReaderError::Parse(e.to_string());
+    let mut rows = conn.prepare(&format!(
+        "SELECT m.id FROM session_message m
+         JOIN (SELECT session_id, max(time_updated) AS last FROM ({old}) GROUP BY session_id) o ON o.session_id = m.session_id
+         WHERE m.time_updated > o.last"
+    )).map_err(failed)?;
+    let ids = rows.query_map([], |row| row.get(0)).map_err(failed)?;
+    ids.collect::<Result<_, _>>().map_err(failed)
+}
+
+fn add_newer_messages(new: &mut NormalizedSession, old: NormalizedSession, changed: &HashSet<String>) {
+    let places: HashMap<String, usize> = old.messages.iter().enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
+    for message in std::mem::replace(&mut new.messages, old.messages) {
+        match places.get(&message.id) {
+            None => new.messages.push(message),
+            Some(place) if message.native_id.as_ref().is_some_and(|id| changed.contains(id)) => new.messages[*place] = message,
+            Some(_) => {}
+        }
+    }
     for (index, message) in new.messages.iter_mut().enumerate() {
         message.seq = index as u32 + 1;
     }

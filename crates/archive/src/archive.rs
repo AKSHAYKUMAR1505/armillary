@@ -425,7 +425,8 @@ impl Archive {
                     replaced = Some(earlier);
                     keep_earlier(previous, &mut session);
                 } else if matches!(batch.mode, ImportMode::Append { .. }) {
-                    append_to(previous, &mut session)?;
+                    let earlier = EarlierUsage::load(&tx, &key, &session.id)?;
+                    append_to(previous, &mut session, earlier)?;
                 } else if from.key() != key {
                     // Neither file has all of the other, so the counts of both belong to the session.
                     let earlier = EarlierUsage::missing_from(&previous, &session);
@@ -1103,16 +1104,20 @@ impl EarlierUsage {
     }
     /// The counts kept apart for the session. The row can belong to another file, also to one that was confirmed
     /// deleted: its counts belong to the session while a file has it. An archive of schema 4 can have several
-    /// rows. They name the same events differently, so only one of them is used.
+    /// rows, each with counts of its own, and the first save puts one row in their place. So they are read together.
     fn load(tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<Option<Self>> {
-        let payload: Option<String> = tx
-            .query_row(
-                "SELECT payload FROM earlier_usage WHERE session_id=?1 ORDER BY source_key<>?2,source_key LIMIT 1",
-                params![session_id, key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+        let mut rows = tx.prepare(
+            "SELECT payload FROM earlier_usage WHERE session_id=?1 ORDER BY source_key<>?2,source_key",
+        )?;
+        let mut rows = decode_rows::<Self, _>(&mut rows, params![session_id, key])?.into_iter();
+        let Some(mut all) = rows.next() else {
+            return Ok(None);
+        };
+        // The counts of another importer version cannot be told apart from these.
+        for row in rows.filter(|row| row.adapter_version == all.adapter_version).collect::<Vec<_>>() {
+            all.observations = merge_usage(&row.observations, &all.observations);
+        }
+        Ok(Some(all))
     }
     /// Takes the place of every row of the session. What is saved comes from the session's own usage, which has
     /// the counts of those rows already.
@@ -1126,39 +1131,56 @@ impl EarlierUsage {
     /// the same events differently, and then the old counts cannot be told apart from the new ones.
     fn with(&self, session: &Session) -> Result<Usage> {
         let new = &session.usage.observations;
-        let again: BTreeSet<_> = new.iter().map(|o| &o.event_id).collect();
         let same_importer = self.adapter_version == session.provenance.adapter_version;
-        let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
-        let mut counts: Vec<_> = new.iter().map(count).collect();
-        let mut seen = BTreeSet::new();
-        let mut earlier = Vec::new();
-        for o in &self.observations {
-            // An event the new file still holds is counted from the new file. Without a native id its
-            // count and time are the only thing the two readings can be compared by.
-            let duplicate = counts.iter().position(|c| *c == count(o)).map(|i| counts.swap_remove(i)).is_some();
-            if same_importer && !again.contains(&o.event_id) && seen.insert(o.event_id.clone()) && !duplicate {
-                earlier.push(o.clone());
-            }
-        }
-        // A running total is the last one that was written. The clock can be set back, so the order inside a file
-        // is never changed. If only one of the two readings has the end of the other, it goes on after it.
-        // Otherwise the one with the latest time is last. A count without a time is older than one with a time.
-        let same = |a: &UsageObservation, b: &UsageObservation| a.event_id == b.event_id || count(a) == count(b);
-        let has = |list: &[UsageObservation], last: Option<&UsageObservation>| {
-            last.is_some_and(|last| list.iter().any(|o| same(o, last)))
-        };
-        let latest = |list: &[UsageObservation]| list.iter().filter_map(|o| o.at).max();
-        let earlier_goes_on = !has(new, self.observations.last())
-            && (has(&self.observations, new.last()) || latest(&earlier) > latest(new));
-        let new = new.iter().cloned();
-        let all = if earlier_goes_on { new.chain(earlier).collect() } else { earlier.into_iter().chain(new).collect() };
+        let all = if same_importer { merge_usage(&self.observations, new) } else { new.clone() };
         Usage::from_observations(all).map_err(ArchiveError::Invalid)
     }
 }
-/// Puts the part of a session that was appended to its file behind what the archive already holds of it.
-fn append_to(previous: Session, session: &mut Session) -> Result<()> {
+/// Two readings of one session in one list, without the counts of `earlier` that `new` has as well.
+fn merge_usage(earlier: &[UsageObservation], new: &[UsageObservation]) -> Vec<UsageObservation> {
+    let again: BTreeSet<_> = new.iter().map(|o| &o.event_id).collect();
+    let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
+    let mut counts: Vec<_> = new.iter().map(count).collect();
+    let mut seen = BTreeSet::new();
+    let mut kept = Vec::new();
+    for o in earlier {
+        // An event the new reading still holds is counted from there. Without a native id its count and
+        // time are the only thing the two readings can be compared by.
+        let duplicate = counts.iter().position(|c| *c == count(o)).map(|i| counts.swap_remove(i)).is_some();
+        if !again.contains(&o.event_id) && seen.insert(&o.event_id) && !duplicate {
+            kept.push(o.clone());
+        }
+    }
+    // A running total is the last one that was written. The clock can be set back, so the order inside a file
+    // is never changed, and the same total is the same place in both, whatever its time. If only one of the two
+    // readings has the end of the other, it goes on after it. Otherwise the one with the latest time is last.
+    // A count without a time is older than one with a time.
+    let total = |o: &UsageObservation| (o.input_tokens, o.output_tokens);
+    let running = |o: &UsageObservation| o.semantics == UsageSemantics::Cumulative;
+    let same = |a: &UsageObservation, b: &UsageObservation| {
+        a.event_id == b.event_id || count(a) == count(b) || (running(a) && running(b) && total(a) == total(b))
+    };
+    let has = |list: &[UsageObservation], last: Option<&UsageObservation>| {
+        last.is_some_and(|last| list.iter().any(|o| same(o, last)))
+    };
+    let latest = |list: &[UsageObservation]| list.iter().filter_map(|o| o.at).max();
+    let earlier_goes_on =
+        !has(new, earlier.last()) && (has(earlier, new.last()) || latest(&kept) > latest(new));
+    let new = new.iter().cloned();
+    if earlier_goes_on { new.chain(kept).collect() } else { kept.into_iter().chain(new).collect() }
+}
+/// Puts the part of a session that was appended to its file behind what the archive already holds of that file.
+/// Counts of a file before it can be later than the part, so they are merged with it as for a whole reading.
+fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUsage>) -> Result<()> {
     let mut observations = previous.usage.observations.clone();
+    let earlier = earlier.filter(|e| e.adapter_version == previous.provenance.adapter_version);
+    if let Some(earlier) = &earlier {
+        observations.retain(|o| !earlier.observations.contains(o));
+    }
     observations.append(&mut session.usage.observations);
+    if let Some(earlier) = &earlier {
+        observations = merge_usage(&earlier.observations, &observations);
+    }
     session.usage = Usage::from_observations(observations).map_err(ArchiveError::Invalid)?;
     keep_earlier(previous, session);
     Ok(())
@@ -1331,7 +1353,7 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
         let earlier = EarlierUsage::load(tx, &b.source.key(), &n.session.id)?;
         if matches!(b.mode, ImportMode::Append { .. }) {
             // Adding the same part once more changes nothing.
-            append_to(current.clone(), &mut replayed)?;
+            append_to(current.clone(), &mut replayed, earlier)?;
             replayed.turns = current.turns;
         } else if b.source.generation > 1 || earlier.is_some() {
             // What was accepted for a replaced or copied file includes what the file before it held. Archives

@@ -98,7 +98,8 @@ Every UsageObservation states `cumulative`, `delta` or `unknown` and has an even
 Repeated identical event IDs are deduplicated. Conflicting repeats are rejected.
 Cumulative totals take the last known value per metric. Inside one file the order of its
 records counts, not their times, because a clock can be set back. Of two files, one that
-holds the last count of the other and more after it is the later one. Otherwise the file
+holds the last count of the other and more after it is the later one, also when it wrote that
+total at another time. Otherwise the file
 with the latest time is, and counts with no time are the older ones. Delta observations sum
 with overflow checking. Explicit zero is retained. Unobserved metrics remain null.
 Unknown semantics and mixed cumulative/delta streams retain the observations but
