@@ -93,6 +93,8 @@ pub struct SessionMappingDef {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub model: Option<String>,
+    /// Read `model` from the first record of this type, for an agent whose header does not name it.
+    pub model_match_type: Option<String>,
     pub status: Option<String>,
     pub timestamp_format: Option<String>,
     pub parent_id: Option<String>,
@@ -110,6 +112,17 @@ pub struct RecordsMappingDef {
     pub messages: Option<MessagesMappingDef>,
     pub tool_calls: Option<ToolCallsMappingDef>,
     pub usage: Option<UsageMappingDef>,
+    /// Other shapes the same agent writes (an older or newer version, say). They are tried in order for a
+    /// record that `messages` and `tool_calls` do not describe.
+    #[serde(default)]
+    pub alternatives: Vec<RecordShapeDef>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordShapeDef {
+    pub messages: Option<MessagesMappingDef>,
+    pub tool_calls: Option<ToolCallsMappingDef>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +260,11 @@ impl AdapterDef {
                             if v.is_object() && key != "role_map" {
                                 pointers(v)?;
                             }
+                            if key == "alternatives" {
+                                for shape in v.as_array().into_iter().flatten() {
+                                    pointers(shape)?;
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -276,7 +294,8 @@ impl AdapterDef {
                         ));
                     }
                     if r.type_pointer.is_none()
-                        && (r.messages.as_ref().is_some_and(|m| m.match_type.is_some())
+                        && (!r.alternatives.is_empty()
+                            || r.messages.as_ref().is_some_and(|m| m.match_type.is_some())
                             || r.tool_calls
                                 .as_ref()
                                 .is_some_and(|t| t.match_type.is_some())
@@ -284,11 +303,14 @@ impl AdapterDef {
                     {
                         return Err(bad("match_type requires records.type_pointer".into()));
                     }
-                    if let Some(m) = &r.messages {
+                    let shapes = std::iter::once((&r.messages, &r.tool_calls))
+                        .chain(r.alternatives.iter().map(|a| (&a.messages, &a.tool_calls)));
+                    for (messages, tool_calls) in shapes {
+                        let Some(m) = messages else { continue };
                         if m.role_map.is_some() && m.item_type_pointer.is_none() {
                             return Err(bad("role_map requires item_type_pointer".into()));
                         }
-                        if let Some(tc) = &r.tool_calls {
+                        if let Some(tc) = tool_calls {
                             if m.text_transform.as_deref() == Some("json")
                                 && m.text_pointer == tc.content_array_pointer
                                 && m.text_pointer.is_some()

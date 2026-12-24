@@ -287,7 +287,7 @@ const ALL_22_HISTORY_ADAPTERS: &[(&str, u32, usize)] = &[
     ("cursor-cli", 1, 2),
     ("factory-droid", 1, 3),
     ("gemini-cli", 1, 3),
-    ("github-copilot-cli", 1, 3),
+    ("github-copilot-cli", 1, 4),
     ("goose", 3, 6),
     ("hermes-agent-cli", 1, 2),
     ("iflow-cli", 2, 9),
@@ -491,7 +491,7 @@ fn test_real_layout_all_22_history_adapters_together() {
 
     assert_eq!(summary.adapters, 22, "all 22 adapters must report import completion");
     assert_eq!(summary.sessions, 27, "total sessions must equal 27 (sum of all fixtures)");
-    assert_eq!(summary.messages, 80, "total messages must equal 80 (sum of all fixtures)");
+    assert_eq!(summary.messages, 81, "total messages must equal 81 (sum of all fixtures)");
 
     let page = archive.sessions_query(&SessionFilter::default()).unwrap();
     assert_eq!(page.total, 27, "archive must contain all 27 sessions");
@@ -657,7 +657,7 @@ fn test_real_layout_simulated_linux() {
 
     assert_eq!(summary.adapters, 22);
     assert_eq!(summary.sessions, 27);
-    assert_eq!(summary.messages, 80);
+    assert_eq!(summary.messages, 81);
 }
 
 #[test]

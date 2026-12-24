@@ -130,8 +130,8 @@ These come from how the current adapters read the files (`crates/adapters/src/bu
 - **Gemini.** Fixed by RV-ADP (adapter 0.2.0-unverified): tool calls read `args` and `result`, files from `args/file_path`; the
   dataset no longer writes the extra `input` copy. **Qwen.** Real Qwen records are `message.parts` with `functionCall` and `functionResponse`
   parts, which the declarative mapping cannot express (open); the dataset keeps writing `toolCalls` with `input` for it.
-- **Copilot CLI, Goose, Cursor CLI, Amp.** Tool calls import, tool results do not. Copilot imports `command` only (no input for
-  `view` or `edit`).
+- **Goose, Cursor CLI, Amp.** Tool calls import, tool results do not. The Copilot CLI sessions of this dataset have no results;
+  the importer reads them.
 - **Time.** Cursor CLI stamps every message with the chat's creation time (duration 0). Aider and Amp keep a time on the first
   message only (Amp also an end time from its usage ledger). Aider's history has no per-message times at all.
 - **Project root.** Aider and Amp sessions carry no project root, so they appear unassigned (decision: left as is; real aider

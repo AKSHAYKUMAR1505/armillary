@@ -8,6 +8,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 
 - **A replaced history file with the same messages is imported again.** When a history file was replaced by a new file, by a backup or by an agent that saves a new file and renames it, sessions of Aider, Antigravity CLI, Factory Droid, Gemini CLI, GitHub Copilot CLI, Kimi Code CLI, Open Interpreter and Qwen Code stopped being imported for good, also when nothing in them had changed.
 - **Forked Codex sessions are imported.** Codex copies the history of the first session into the file of a fork, with the header of the first session. Such a file was refused as "multiple native sessions". It is imported now, under the fork's own id.
+- **Codex and GitHub Copilot CLI sessions have their messages.** The importers looked for the messages in a place where these two agents do not write them, so a session came in empty. Codex sessions now also have their tool calls, the results and the model; Copilot CLI sessions have the results of tool calls. Sessions that were already imported are filled in at the next import. Copilot CLI does not write the tokens of a reply to its session file, so its sessions have no token count.
 
 ## What changed since 0.1.1
 
@@ -41,7 +42,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **PDF attachments.** A Claude Code session that has a PDF attached is not imported yet.
 - **Rewritten transcripts.** If a line of the new file holds a different message than before, because a message moved or another one took its place, Armillary keeps what it had for that session and does not import the new file. 0.1.1 did the same.
 - **Verified on sample data.** The built app was run end to end on a synthetic home folder (an invented developer and five invented projects). It has had little exercise against real agent folders.
-- **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Qwen's real message format is not expressible; Copilot CLI, Goose, Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time; Goose timestamps need an offset. Full list: `demo/dataset/README.md`.
+- **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Qwen's real message format is not expressible; Goose, Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time; Goose timestamps need an offset. Full list: `demo/dataset/README.md`.
 - **"Needs you"** appears only from an agent's own waiting signal; otherwise a session shows as working, idle or unknown.
 - **Windows and Linux are not supported in 0.1.** Windows history reads fail closed by design.
 - **Switchboard is read-only.** Copying a server or rule between agents (with a diff preview and backup) is planned for 0.2. Chorus and Relay are not built.

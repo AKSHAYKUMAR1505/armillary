@@ -1,5 +1,6 @@
-{"type":"session.start","id":"evt-001","timestamp":"2026-10-12T14:00:00Z","payload":{"sessionId":"copilot-sess-beta-001","cwd":"/Users/developer/code/copilot-project","model":"gpt-4o"}}
-{"type":"user.message","id":"evt-002","timestamp":"2026-10-12T14:00:05Z","payload":{"text":"Explain the authentication flow."}}
-{"type":"tool.execution_start","id":"evt-003","timestamp":"2026-10-12T14:00:10Z","payload":{"toolName":"grep_search","command":"grep -rn 'auth' src/","path":"src/auth.ts"}}
-{"type":"assistant.message","id":"evt-004","timestamp":"2026-10-12T14:00:20Z","payload":{"text":"The authentication flow uses JSON Web Tokens."}}
-{"type":"assistant.usage","id":"evt-005","timestamp":"2026-10-12T14:00:21Z","payload":{"inputTokens":1500,"outputTokens":250}}
+{"type":"session.start","data":{"sessionId":"copilot-sess-beta-001","version":1,"producer":"copilot-agent","copilotVersion":"1.0.0","startTime":"2026-10-12T14:00:00.000Z","selectedModel":"gpt-4o","context":{"cwd":"/Users/developer/code/copilot-project"}},"id":"evt-001","timestamp":"2026-10-12T14:00:00Z"}
+{"type":"user.message","data":{"content":"Explain the authentication flow."},"id":"evt-002","timestamp":"2026-10-12T14:00:05Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-001","toolName":"grep_search","arguments":{"command":"grep -rn 'auth' src/","path":"src/auth.ts"}},"id":"evt-003","timestamp":"2026-10-12T14:00:10Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-001","success":true,"result":{"content":"src/auth.ts:12: fn auth()"}},"id":"evt-006","timestamp":"2026-10-12T14:00:12Z"}
+{"type":"assistant.message","data":{"content":"The authentication flow uses JSON Web Tokens."},"id":"evt-004","timestamp":"2026-10-12T14:00:20Z"}
+{"type":"assistant.usage","data":{"inputTokens":1500,"outputTokens":250},"id":"evt-005","timestamp":"2026-10-12T14:00:21Z"}

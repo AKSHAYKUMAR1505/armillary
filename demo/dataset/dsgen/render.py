@@ -437,22 +437,22 @@ def render_qwen(home, s):
 def _copilot_tool(s, c):
     k, a = c.kind, c.args
     if k == "read":
-        return {"toolName": "view", "path": abspath(s.project, a["path"])}
+        return "view", {"path": abspath(s.project, a["path"])}
     if k == "grep":
-        return {"toolName": "grep", "command": f"rg -n \"{a['pattern']}\" {a['path']}", "path": abspath(s.project, a["path"])}
+        return "grep", {"command": f"rg -n \"{a['pattern']}\" {a['path']}", "path": abspath(s.project, a["path"])}
     if k == "glob":
-        return {"toolName": "glob", "command": a["pattern"]}
+        return "glob", {"command": a["pattern"]}
     if k == "ls":
-        return {"toolName": "view", "path": abspath(s.project, a["path"])}
+        return "view", {"path": abspath(s.project, a["path"])}
     if k == "bash":
-        return {"toolName": "bash", "command": a["command"]}
+        return "bash", {"command": a["command"]}
     if k == "edit":
-        return {"toolName": "edit", "path": abspath(s.project, a["path"])}
+        return "edit", {"path": abspath(s.project, a["path"])}
     if k == "write":
-        return {"toolName": "create", "path": abspath(s.project, a["path"])}
+        return "create", {"path": abspath(s.project, a["path"])}
     if k == "todo":
-        return {"toolName": "update_todo", "command": "; ".join(f"[{st}] {t}" for t, st, _ in a["items"])}
-    return {"toolName": "task", "command": a.get("description", "")}
+        return "update_todo", {"command": "; ".join(f"[{st}] {t}" for t, st, _ in a["items"])}
+    return "task", {"command": a.get("description", "")}
 
 
 def render_copilot(home, s):
@@ -461,22 +461,25 @@ def render_copilot(home, s):
     sid = det_uuid("copilot/" + s.key)
     cwd = project_cwd(s.project)
     recs = [{"type": "session.start", "id": det_uuid(f"copilot/{s.key}/start"), "timestamp": iso(tm.start_ms),
-             "payload": {"sessionId": sid, "cwd": cwd, "model": s.model, "copilotVersion": "0.0.395"}}]
+             "data": {"sessionId": sid, "version": 1, "producer": "copilot-agent", "copilotVersion": "0.0.395",
+                      "startTime": iso(tm.start_ms), "selectedModel": s.model, "context": {"cwd": cwd}}}]
     n = 0
 
-    def add(ms, typ, payload):
+    def add(ms, typ, data):
         nonlocal n
         n += 1
-        recs.append({"type": typ, "id": det_uuid(f"copilot/{s.key}/evt/{n}"), "timestamp": iso(ms), "payload": payload})
+        recs.append({"type": typ, "id": det_uuid(f"copilot/{s.key}/evt/{n}"), "timestamp": iso(ms), "data": data})
 
     for ti, t in enumerate(s.turns):
         if t.role == "user":
-            add(tm.turn_ms[ti], "user.message", {"text": t.text})
+            add(tm.turn_ms[ti], "user.message", {"content": t.text})
             continue
         if t.text:
-            add(tm.turn_ms[ti], "assistant.message", {"text": t.text})
+            add(tm.turn_ms[ti], "assistant.message", {"content": t.text})
         for ci, c in enumerate(t.calls):
-            add(tm.call_end_ms[ti][ci], "tool.execution_start", _copilot_tool(s, c))
+            name, args = _copilot_tool(s, c)
+            add(tm.call_end_ms[ti][ci], "tool.execution_start",
+                {"toolCallId": det_uuid(f"copilot/{s.key}/call/{ti}/{ci}"), "toolName": name, "arguments": args})
         fresh, out_tokens, cache_read = usage[ti]
         add(tm.results_ms[ti] if t.calls else tm.turn_ms[ti], "assistant.usage",
             {"inputTokens": fresh + cache_read, "outputTokens": out_tokens})
