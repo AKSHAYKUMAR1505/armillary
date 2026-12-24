@@ -5,7 +5,7 @@ use crate::{
     schema,
 };
 pub use armillary_model::stable_session_id;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -148,7 +148,9 @@ impl Archive {
             ));
         }
         if version < schema::LATEST_VERSION {
-            let tx = conn.transaction()?;
+            let tx = writing(&mut conn)?;
+            // Another copy of the app may have made the tables while this one waited.
+            let version = schema::current_version(&tx)?;
             for v in version + 1..=schema::LATEST_VERSION {
                 schema::migrate(&tx, v)?;
                 // The v1 tables are moved aside by migration 2 and copied over once, right after it.
@@ -215,7 +217,7 @@ impl Archive {
     fn apply_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
         let key = batch.source.key();
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = writing(&mut conn)?;
         for d in &batch.diagnostics {
             if d.source_key != key {
                 return invalid("diagnostic source does not match batch");
@@ -501,7 +503,7 @@ impl Archive {
             return invalid("source deletion requires explicit confirmed_source_deletion evidence");
         }
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = writing(&mut conn)?;
         let key = deletion.source.key();
         let old: Option<String> = tx
             .query_row(
@@ -788,7 +790,7 @@ impl Archive {
     }
     pub fn live_update(&self, mutation: &LiveMutation) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = writing(&mut conn)?;
         apply_live(&tx, mutation)?;
         tx.commit()?;
         Ok(())
@@ -814,7 +816,7 @@ impl Archive {
     }
     pub fn compact(&self) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = writing(&mut conn)?;
         let sessions = {
             let mut s = tx.prepare("SELECT payload FROM sessions")?;
             decode_rows::<Session, _>(&mut s, [])?
@@ -826,6 +828,11 @@ impl Archive {
         conn.execute_batch("VACUUM; PRAGMA optimize;")?;
         Ok(())
     }
+}
+/// A transaction that will write. It waits for another copy of the app before it reads: one that reads first
+/// and writes later is refused as soon as the other wrote in between ("database is locked").
+fn writing(conn: &mut Connection) -> Result<Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 fn invalid<T>(m: &str) -> Result<T> {
     Err(ArchiveError::Invalid(m.into()))

@@ -17,6 +17,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **Antigravity CLI sessions grow.** New messages of a conversation were not imported as long as Antigravity's list of prompts stayed the same, and its title and start came from the last prompt instead of the first. Each conversation is now read on its own.
 - **Kimi Code tool calls keep their order,** and a session with several of them in a row is no longer refused at the second import.
 - **A clock that was set back does not refuse a session.** An end before the start is left out instead.
+- **Two copies of Armillary can run at once.** When both imported, one could stop with "database is locked", and two first starts at the same moment could fail with "table agents already exists". They wait for each other now.
 
 ## What changed since 0.1.1
 
