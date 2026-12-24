@@ -100,7 +100,13 @@ describe("fromContract: session", () => {
   it("maps status onto the Folio union", () => {
     const status = (value: string) => fromContract(cSession({ status: value }), []).session.status;
     for (const keep of ["working", "waiting", "idle", "done", "unknown"]) expect(status(keep)).toBe(keep);
-    for (const done of ["completed", "complete", "ended", "finished"]) expect(status(done)).toBe("done");
+    for (const active of ["active", "open", "running", "in_progress", "in progress", "live", "  ACTIVE "]) {
+      expect(status(active)).toBe("working");
+    }
+    for (const done of ["completed", "complete", "ended", "finished", "closed", "success", "succeeded", " DONE "]) {
+      expect(status(done)).toBe("done");
+    }
+    expect(status(" Waiting ")).toBe("waiting");
     expect(status("exploded")).toBe("unknown");
     expect(status("")).toBe("unknown");
   });

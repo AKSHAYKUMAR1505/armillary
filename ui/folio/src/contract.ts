@@ -12,13 +12,24 @@ const SUMMARY_KEYS = ["command", "cmd", "file_path", "path", "filePath", "target
 const PATH_SUMMARY_KEYS = new Set(["file_path", "path", "filePath", "target_file"]);
 
 function mapStatus(status: string): SessionStatus {
-  switch (status) {
+  const normalized = status.trim().toLowerCase();
+  switch (normalized) {
+    case "active":
+    case "open":
+    case "running":
+    case "in_progress":
+    case "in progress":
+    case "live":
+      return "working";
     case "working":
     case "waiting":
     case "idle":
     case "done":
     case "unknown":
-      return status;
+      return normalized;
+    case "closed":
+    case "success":
+    case "succeeded":
     case "completed":
     case "complete":
     case "ended":
