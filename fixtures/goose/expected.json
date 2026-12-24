@@ -14,7 +14,7 @@
         },
         "source_id": "goose-sessions-db",
         "adapter_id": "goose",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": "sessions/sessions.sqlite",
         "file_identity": "synthetic:sessions/sessions.sqlite",
         "generation": 1,
@@ -27,7 +27,7 @@
       },
       "project_root": "/Users/developer/code/payments-api",
       "title": "Debug webhook retries",
-      "started_at": null,
+      "started_at": 1791736800000,
       "ended_at": null,
       "model": "gpt-5.1-codex",
       "status": "unknown",
@@ -43,7 +43,7 @@
             "semantics": "cumulative",
             "input_tokens": 58900,
             "output_tokens": 2810,
-            "at": null
+            "at": 1791738300000
           }
         ]
       },
@@ -57,7 +57,7 @@
         "native_id": "msg_20261011_7_0",
         "seq": 1,
         "role": "user",
-        "at": null,
+        "at": 1791736820000,
         "blocks": [
           {
             "type": "text",
@@ -71,7 +71,7 @@
         "native_id": "msg_20261011_7_1",
         "seq": 2,
         "role": "assistant",
-        "at": null,
+        "at": 1791738295000,
         "blocks": [
           {
             "type": "text",
@@ -96,7 +96,7 @@
         },
         "source_id": "goose-sessions-db",
         "adapter_id": "goose",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": "sessions/sessions.sqlite",
         "file_identity": "synthetic:sessions/sessions.sqlite",
         "generation": 1,
@@ -109,7 +109,7 @@
       },
       "project_root": "/Users/developer/code/payments-api",
       "title": "Old migration notes",
-      "started_at": null,
+      "started_at": 1791543600000,
       "ended_at": null,
       "model": "claude-haiku-4-5",
       "status": "unknown",
@@ -125,7 +125,7 @@
             "semantics": "cumulative",
             "input_tokens": 30100,
             "output_tokens": 1500,
-            "at": null
+            "at": 1791545650000
           }
         ]
       },
@@ -149,7 +149,7 @@
         },
         "source_id": "goose-sessions-db",
         "adapter_id": "goose",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": "sessions/sessions.sqlite",
         "file_identity": "synthetic:sessions/sessions.sqlite",
         "generation": 1,
@@ -162,7 +162,7 @@
       },
       "project_root": "/Users/developer/code/payments-api",
       "title": "Provider routing refactor",
-      "started_at": null,
+      "started_at": 1791796500000,
       "ended_at": null,
       "model": "claude-sonnet-4-5",
       "status": "unknown",
@@ -178,7 +178,7 @@
             "semantics": "cumulative",
             "input_tokens": 142300,
             "output_tokens": 6140,
-            "at": null
+            "at": 1791799350000
           }
         ]
       },
@@ -192,7 +192,7 @@
         "native_id": "msg_20261012_3_0",
         "seq": 1,
         "role": "user",
-        "at": null,
+        "at": 1791796512000,
         "blocks": [
           {
             "type": "text",
@@ -206,7 +206,7 @@
         "native_id": "msg_20261012_3_1",
         "seq": 2,
         "role": "assistant",
-        "at": null,
+        "at": 1791796600000,
         "blocks": [
           {
             "type": "text",
@@ -232,7 +232,7 @@
         "native_id": "msg_20261012_3_2",
         "seq": 3,
         "role": "user",
-        "at": null,
+        "at": 1791799085000,
         "blocks": [
           {
             "type": "text",
@@ -246,7 +246,7 @@
         "native_id": "msg_20261012_3_3",
         "seq": 4,
         "role": "assistant",
-        "at": null,
+        "at": 1791799348000,
         "blocks": [
           {
             "type": "text",

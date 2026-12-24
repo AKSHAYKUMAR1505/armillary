@@ -14,7 +14,7 @@
         },
         "source_id": "opencode-sqlite",
         "adapter_id": "opencode",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": "opencode.db",
         "file_identity": "synthetic:opencode.db",
         "generation": 1,

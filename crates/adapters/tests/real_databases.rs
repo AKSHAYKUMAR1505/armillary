@@ -1,0 +1,133 @@
+//! Goose and OpenCode databases with the tables and values these agents write themselves.
+//!
+//! Evidence, read 2026-12-24:
+//! - block/goose, crates/goose/src/session/session_manager.rs (`create_schema`, and the INSERT into messages) and
+//!   crates/oi-kit-provider-types/src/conversation/message.rs (`MessageContentBlock`), tool_result_serde.rs.
+//! - anomalyco/opencode v2.6.7, packages/core/src/session/sql.ts, packages/schema/src/session-message.ts, and
+//!   packages/schema/src/v1/session.ts (`ToolPart`) for the databases of version 1.
+
+use orrery_adapters::engine::AdapterEngine;
+use orrery_adapters::get_builtin_adapter;
+use orrery_adapters::model::{ContentBlock, NormalizedSession};
+use serde_json::{json, Value};
+
+fn read(agent: &str, file: &str, sql: &str) -> Vec<NormalizedSession> {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+    AdapterEngine::process_fixture_dir(&get_builtin_adapter(agent).unwrap(), home.path()).unwrap()
+}
+
+/// Role, time and blocks of each message, a block as "text", (name, input) or (call, output, is_error).
+fn transcript(session: &NormalizedSession) -> Vec<(String, Option<i64>, Value)> {
+    session
+        .messages
+        .iter()
+        .map(|m| {
+            let blocks = m.blocks.iter().map(|b| match b {
+                ContentBlock::Text { text } => json!(text),
+                ContentBlock::ToolCall { call_id, name, input, .. } => json!([call_id, name, input]),
+                ContentBlock::ToolResult { call_id, output, is_error } => json!([call_id, output, is_error]),
+                ContentBlock::Attachment { reference, .. } => json!({"file": reference}),
+                other => panic!("unexpected {other:?}"),
+            });
+            (m.role.clone(), m.at, blocks.collect())
+        })
+        .collect()
+}
+
+/// 2026-12-24T15:00:00Z
+const START: i64 = 1_798_124_400_000;
+
+#[test]
+fn goose_messages_have_their_times_and_tools() {
+    let sessions = read("goose", "sessions/sessions.sqlite", r#"
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+            user_set_name BOOLEAN DEFAULT FALSE, session_type TEXT NOT NULL DEFAULT 'user', working_dir TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            accumulated_input_tokens INTEGER, accumulated_output_tokens INTEGER, model_config_json TEXT);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP, tokens INTEGER, metadata_json TEXT);
+        INSERT INTO sessions VALUES ('20261224_1', 'Fix login', '', 0, 'user', '/work/app', '2026-12-24 15:00:00',
+            '2026-12-24 15:01:00', 100, 20, '{"model_name":"gpt-5"}');
+        INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES
+            ('m1', '20261224_1', 'user', '[{"type":"text","text":"fix the login"}]', 1798124401),
+            ('m2', '20261224_1', 'assistant', '[{"type":"thinking","thinking":"hm","signature":""},{"type":"toolRequest","id":"t1","toolCall":{"status":"success","value":{"name":"developer__shell","arguments":{"command":"ls"}}}},{"type":"toolRequest","id":"t2","toolCall":{"status":"success","value":{"name":"developer__shell","arguments":{"command":"no"}}}}]', 1798124402),
+            ('m3', '20261224_1', 'user', '[{"type":"toolResponse","id":"t1","toolResult":{"status":"success","value":{"content":[{"type":"text","text":"src"}],"isError":false}}},{"type":"toolResponse","id":"t2","toolResult":{"status":"error","error":"-32603: not found"}}]', 1798124403),
+            ('m4', '20261224_1', 'assistant', '[{"type":"text","text":"Done."}]', 1798124404);
+    "#);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session.started_at, Some(START), "SQLite's CURRENT_TIMESTAMP is UTC");
+    assert_eq!(sessions[0].session.model.as_deref(), Some("gpt-5"));
+    let at = |seconds: i64| Some(START + seconds * 1000);
+    assert_eq!(transcript(&sessions[0]), [
+        ("user".into(), at(1), json!(["fix the login"])),
+        ("assistant".into(), at(2), json!([["t1", "developer__shell", {"command": "ls"}], ["t2", "developer__shell", {"command": "no"}]])),
+        ("user".into(), at(3), json!([["t1", [{"type": "text", "text": "src"}], false], ["t2", "-32603: not found", true]])),
+        ("assistant".into(), at(4), json!(["Done."])),
+    ]);
+}
+
+const OPENCODE_1: &str = r#"
+    CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT,
+        time_created INTEGER, time_updated INTEGER, tokens_input INTEGER, tokens_output INTEGER);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    INSERT INTO session VALUES ('ses_1', 'p', NULL, 'a', '/work/app', 'Old', 1798124400000, 1798124400000, 1, 1);
+    INSERT INTO message VALUES ('msg_1', 'ses_1', 1798124401000, 0, '{"role":"user"}'), ('msg_2', 'ses_1', 1798124402000, 0, '{"role":"assistant"}');
+    INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_1', 1, 1, '{"type":"text","text":"fix the login"}'),
+        ('prt_2', 'msg_2', 'ses_1', 2, 2, '{"type":"tool","callID":"t1","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"src","title":"ls","metadata":{},"time":{"start":1,"end":2}}}'),
+        ('prt_3', 'msg_2', 'ses_1', 3, 3, '{"type":"tool","callID":"t2","tool":"bash","state":{"status":"error","input":{"command":"no"},"error":"not found","time":{"start":1,"end":2}}}');
+"#;
+
+fn opencode_transcript() -> Vec<(String, Option<i64>, Value)> {
+    vec![
+        ("user".into(), Some(START + 1000), json!(["fix the login"])),
+        ("assistant".into(), Some(START + 2000), json!([
+            ["t1", "bash", {"command": "ls"}], ["t1", "src", false],
+            ["t2", "bash", {"command": "no"}], ["t2", "not found", true],
+        ])),
+    ]
+}
+
+#[test]
+fn opencode_1_tools_have_their_names_inputs_and_results() {
+    let sessions = read("opencode", "opencode.db", OPENCODE_1);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(transcript(&sessions[0]), opencode_transcript());
+}
+
+/// Version 2 has tables of its own. After the update the ones of version 1 stay in the database as they were.
+#[test]
+fn opencode_2_sessions_are_read_from_the_new_tables() {
+    let sessions = read("opencode", "opencode.db", &format!(r#"{OPENCODE_1}
+        INSERT INTO session VALUES ('ses_0', 'p', NULL, 'z', '/work/old', 'Not taken over', 1798124300000, 1798124300000, 1, 1);
+        INSERT INTO message VALUES ('msg_0', 'ses_0', 1798124301000, 0, '{{"role":"user"}}');
+        INSERT INTO part VALUES ('prt_0', 'msg_0', 'ses_0', 1, 1, '{{"type":"text","text":"older"}}');
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT,
+            tokens_input INTEGER, tokens_output INTEGER, model TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal));
+        INSERT INTO session_v2 VALUES ('ses_1', 'p', NULL, 'a', '/work/app', 'New', 100, 20, '{{"id":"gpt-5","providerID":"openai"}}', 1798124400000, 1798124400000);
+        INSERT INTO session_message VALUES
+            ('msg_2', 'ses_1', 'assistant', 3, 1798124402000, 0, '{{"time":{{"created":1798124402000}},"agent":"build","model":{{"id":"gpt-5","providerID":"openai"}},"content":[]}}'),
+            ('msg_0a', 'ses_1', 'model-switched', 1, 1798124400000, 0, '{{"time":{{"created":1798124400000}},"model":{{"id":"gpt-5","providerID":"openai"}}}}'),
+            ('msg_1', 'ses_1', 'user', 2, 1798124401000, 0, '{{"time":{{"created":1798124401000}},"text":"fix the login"}}'),
+            ('msg_3', 'ses_1', 'assistant', 4, 1798124403000, 0, '{{"time":{{"created":1798124403000}},"content":[{{"type":"reasoning","text":"hm"}},{{"type":"text","text":"Done."}}]}}'),
+            ('msg_4', 'ses_1', 'idle', 5, 1798124404000, 0, '{{"time":{{"created":1798124404000}},"outcome":"succeeded"}}');
+        INSERT INTO session_part VALUES
+            ('msg_2', 'ses_1', 1, 'tool', 't2', 0, 0, '{{"type":"tool","id":"t2","name":"bash","state":{{"status":"error","input":{{"command":"no"}},"error":{{"type":"unknown","message":"not found"}}}}}}'),
+            ('msg_2', 'ses_1', 0, 'tool', 't1', 0, 0, '{{"type":"tool","id":"t1","name":"bash","state":{{"status":"completed","input":{{"command":"ls"}},"content":[{{"type":"text","text":"src"}}]}}}}');
+    "#));
+    let session = |id: &str| sessions.iter().find(|s| s.session.native_id.as_deref() == Some(id)).unwrap();
+    assert_eq!(sessions.len(), 2, "one that version 2 did not take over is still there");
+    assert_eq!(session("ses_0").messages.len(), 1);
+    let new = session("ses_1");
+    assert_eq!((new.session.title.as_deref(), new.session.model.as_deref()), (Some("New"), Some("gpt-5")));
+    assert_eq!(new.session.usage.input_tokens, Some(100));
+    let mut expected = opencode_transcript();
+    expected.push(("assistant".into(), Some(START + 3000), json!(["Done."])));
+    assert_eq!(transcript(new), expected);
+}

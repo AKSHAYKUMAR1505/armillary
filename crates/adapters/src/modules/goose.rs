@@ -197,14 +197,8 @@ pub fn read_from_snapshot(
             Some(&raw_id),
             &provenance.source_path,
         );
-        let started_at = created_raw.as_deref().and_then(|s| {
-            let normalized = s.trim().replace(' ', "T");
-            parse_timestamp(&Value::String(normalized), None)
-        });
-        let ended_at = updated_raw.as_deref().and_then(|s| {
-            let normalized = s.trim().replace(' ', "T");
-            parse_timestamp(&Value::String(normalized), None)
-        });
+        let started_at = created_raw.as_deref().and_then(parse_time);
+        let ended_at = updated_raw.as_deref().and_then(parse_time);
 
         let title = user_set_name
             .filter(|s| !s.trim().is_empty())
@@ -213,7 +207,7 @@ pub fn read_from_snapshot(
 
         let model = model_cfg.and_then(|raw| {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+                if let Some(m) = val.get("model_name").or_else(|| val.get("model")).and_then(|v| v.as_str()) {
                     return Some(m.to_string());
                 }
             }
@@ -237,13 +231,18 @@ pub fn read_from_snapshot(
             } else {
                 "tool_calls"
             };
-            let time_col = if msg_cols.contains("created_at") {
+            let time_col = if msg_cols.contains("created_timestamp") {
+                "CAST(created_timestamp AS TEXT)"
+            } else if msg_cols.contains("created_at") {
                 "created_at"
             } else {
                 "NULL"
             };
 
-            let order_col = if msg_cols.contains("id") {
+            // Goose itself reads a conversation in the first of these orders.
+            let order_col = if msg_cols.contains("created_timestamp") && msg_cols.contains("id") {
+                "created_timestamp, id"
+            } else if msg_cols.contains("id") {
                 "id"
             } else if msg_cols.contains("created_at") {
                 "created_at"
@@ -276,10 +275,7 @@ pub fn read_from_snapshot(
                     for m_res in m_rows.flatten() {
                         let (mid, role_opt, content_raw, tc_raw, created_str) = m_res;
                         let role = role_opt.unwrap_or_else(|| "user".to_string());
-                        let at = created_str.as_deref().and_then(|s| {
-                            let normalized = s.trim().replace(' ', "T");
-                            parse_timestamp(&Value::String(normalized), None)
-                        });
+                        let at = created_str.as_deref().and_then(parse_time);
 
                         let mut blocks = Vec::new();
 
@@ -288,7 +284,9 @@ pub fn read_from_snapshot(
                                 match parsed {
                                     Value::Array(items) => {
                                         for item in items {
-                                            if let Some(t) =
+                                            if let Some(tool) = tool_block(&item) {
+                                                blocks.push(tool);
+                                            } else if let Some(t) =
                                                 item.get("text").and_then(|v| v.as_str())
                                             {
                                                 blocks.push(ContentBlock::Text {
@@ -447,4 +445,48 @@ pub fn read_from_snapshot(
     }
 
     Ok(sessions)
+}
+
+/// A time as Goose stores it: seconds, or SQLite's CURRENT_TIMESTAMP, which is UTC and does not say so.
+fn parse_time(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Ok(seconds) = s.parse::<i64>() {
+        return parse_timestamp(&Value::from(seconds), None);
+    }
+    parse_timestamp(&Value::String(s.replace(' ', "T")), None).or_else(|| {
+        let time = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok()?;
+        Some(time.and_utc().timestamp_millis())
+    })
+}
+
+/// The two halves of a tool call in a message's content (`ToolRequest` and `ToolResponse` in Goose's
+/// conversation/message.rs). Both hold a result: {status: "success", value} or {status: "error", error}.
+fn tool_block(item: &Value) -> Option<ContentBlock> {
+    let id = item.get("id").and_then(Value::as_str)?.to_string();
+    match item.get("type").and_then(Value::as_str)? {
+        "toolRequest" => {
+            let call = item.pointer("/toolCall/value").or_else(|| item.get("toolCall"))?;
+            let input = call.get("arguments").cloned().unwrap_or(Value::Null);
+            let mut files = Vec::new();
+            extract_files_from_value(&input, &mut files);
+            Some(ContentBlock::ToolCall {
+                call_id: id.clone(),
+                native_id: Some(id),
+                name: call.get("name").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+                input,
+                files,
+            })
+        }
+        "toolResponse" => {
+            let result = item.get("toolResult")?;
+            let failed = result.get("status").and_then(Value::as_str) == Some("error");
+            let output = if failed { result.get("error") } else { result.pointer("/value/content") };
+            Some(ContentBlock::ToolResult {
+                call_id: id,
+                output: output.unwrap_or(result).clone(),
+                is_error: Some(failed || result.pointer("/value/isError") == Some(&Value::Bool(true))),
+            })
+        }
+        _ => None,
+    }
 }

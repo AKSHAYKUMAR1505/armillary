@@ -130,8 +130,8 @@ These come from how the current adapters read the files (`crates/adapters/src/bu
 - **Gemini.** Fixed by RV-ADP (adapter 0.2.0-unverified): tool calls read `args` and `result`, files from `args/file_path`; the
   dataset no longer writes the extra `input` copy. **Qwen.** Real Qwen records are `message.parts` with `functionCall` and `functionResponse`
   parts, which the declarative mapping cannot express (open); the dataset keeps writing `toolCalls` with `input` for it.
-- **Goose, Cursor CLI, Amp.** Tool calls import, tool results do not. The Copilot CLI sessions of this dataset have no results;
-  the importer reads them.
+- **Cursor CLI, Amp.** Tool calls import, tool results do not. The Copilot CLI and Goose sessions of this dataset have no
+  results; the importers read them.
 - **Time.** Cursor CLI stamps every message with the chat's creation time (duration 0). Aider and Amp keep a time on the first
   message only (Amp also an end time from its usage ledger). Aider's history has no per-message times at all.
 - **Project root.** Aider and Amp sessions carry no project root, so they appear unassigned (decision: left as is; real aider
@@ -139,7 +139,7 @@ These come from how the current adapters read the files (`crates/adapters/src/bu
 - **Aider format.** Fixed by RV-ADP (adapter 1.1.0): the module and this renderer follow aider's real history (`#### ` is the user,
   `> ` is tool output, `Tokens:` lines are per-message usage). `/run` output never reaches the real file, so the dataset writes only the
   command and the `Added N lines of output` note. A session's native id is now `<file>#<start time>`.
-- **Goose.** Message times need an offset (`...Z`) to parse; real Goose's `YYYY-MM-DD HH:MM:SS` would import with no time.
+- **Goose.** The dataset writes times with an offset (`...Z`); real Goose writes `YYYY-MM-DD HH:MM:SS` in UTC, which imports too.
 
 ## Tests
 
