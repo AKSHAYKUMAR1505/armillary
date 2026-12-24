@@ -16,7 +16,6 @@ use crate::model::{
 };
 use chrono::DateTime;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -69,8 +68,9 @@ pub fn process(
                 source_bytes.file_identity.clone()
             };
 
-            // The messages are in agents/main/wire.jsonl; its digest joins state.json's, so a
-            // session that grows or changes there without touching state.json is a new revision.
+            // The messages are in agents/main/wire.jsonl, a log that only grows, so its length is the
+            // extent of the source: a shorter one is another file, and takes nothing from what was
+            // accepted. The digest covers state.json too.
             let wire = path
                 .parent()
                 .map(|p| p.join("agents/main/wire.jsonl"))
@@ -90,14 +90,14 @@ pub fn process(
                 generation: context.generation,
                 checkpoint: Checkpoint {
                     revision: context.revision,
-                    offset: source_bytes.bytes.len() as u64,
+                    offset: wire.as_ref().map_or(0, |w| w.bytes.len() as u64),
                     records: 0,
                     digest,
                 },
             };
 
             if let Ok(state_doc) = serde_json::from_slice::<Value>(&source_bytes.bytes) {
-                let wire_content = wire.and_then(|b| String::from_utf8(b.bytes).ok());
+                let wire_content = wire.map(|b| String::from_utf8_lossy(&b.bytes).into_owned());
 
                 if let Some(sess) = parse_kimi_session(adapter, &provenance, &state_doc, wire_content.as_deref()) {
                     batches.push(ImportBatch {
@@ -178,8 +178,8 @@ fn parse_kimi_session(
     let mut messages: Vec<Message> = Vec::new();
     let mut observations: Vec<UsageObservation> = Vec::new();
 
-    // Map tool_calls by call_id so tool.begin and tool.end can be paired
-    let mut tool_calls_map: HashMap<String, (String, Value, Vec<String>)> = HashMap::new();
+    // The calls since the last message, in the order they began.
+    let mut tool_calls: Vec<ContentBlock> = Vec::new();
 
     if let Some(content) = wire_content {
         for line in content.lines() {
@@ -205,7 +205,7 @@ fn parse_kimi_session(
                         files.push(p.to_string());
                     }
 
-                    tool_calls_map.insert(call_id, (name, args, files));
+                    tool_calls.push(ContentBlock::ToolCall { call_id, native_id: None, name, input: args, files });
                 }
                 "context.append_message" => {
                     if let Some(msg_val) = event.get("message") {
@@ -253,16 +253,8 @@ fn parse_kimi_session(
                         let mut blocks = Vec::new();
 
                         // Attach pending tool calls to assistant message if any
-                        if role == "assistant" && !tool_calls_map.is_empty() {
-                            for (call_id, (name, args, files)) in tool_calls_map.drain() {
-                                blocks.push(ContentBlock::ToolCall {
-                                    call_id,
-                                    native_id: None,
-                                    name,
-                                    input: args,
-                                    files,
-                                });
-                            }
+                        if role == "assistant" {
+                            blocks.append(&mut tool_calls);
                         }
 
                         if let Some(content_val) = msg_val.get("content") {

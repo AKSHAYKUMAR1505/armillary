@@ -90,7 +90,8 @@ pub fn parse_timestamp_val(val: &Value) -> Option<i64> {
     None
 }
 
-/// Reads a JSON file safely using the filesystem boundary.
+/// Reads a JSON file safely using the filesystem boundary. `None` for one that is not
+/// whole, as when its agent is writing it; the caller then leaves the session as the archive has it.
 pub fn read_json_file(boundary: &ReadBoundary, path: &Path) -> Option<(Value, u64, String)> {
     if is_credential_file(path) {
         return None;

@@ -953,3 +953,133 @@ fn a_copy_that_goes_on_takes_the_session_with_it() {
         assert_eq!(hits.len(), if agent == "codex-cli" { 1 } else { 3 }, "{agent}: search finds each message once");
     }
 }
+
+/// The file whose name ends with `name`.
+fn history_file(lab: &Lab, name: &str) -> PathBuf {
+    let mut open = vec![lab.home.clone()];
+    while let Some(path) = open.pop() {
+        if path.is_dir() {
+            open.extend(fs::read_dir(path).unwrap().flatten().map(|e| e.path()));
+        } else if path.to_str().unwrap().ends_with(name) {
+            return path;
+        }
+    }
+    panic!("{}: no {name}", lab.agent)
+}
+
+/// An agent that is stopped, or read, while it writes leaves the first part of a file, or an empty one.
+/// The session keeps every message it had, and is as before once the file is whole again.
+#[test]
+fn a_half_written_file_takes_nothing_from_the_session() {
+    let mut wrong = Vec::new();
+    for (agent, name) in [
+        ("antigravity-cli", "transcript.jsonl"),
+        ("cline", ".messages.json"),
+        ("continue", ".json"),
+        ("kilo-code", "api_conversation_history.json"),
+        ("kimi-code-cli", "wire.jsonl"),
+        ("roo-code", "api_conversation_history.json"),
+    ] {
+        // The interface's own log of a task has other messages than the conversation file.
+        for cut in ["half", "inside a letter", "empty"] {
+            let lab = Lab::staged(agent);
+            let path = history_file(&lab, name);
+            if agent == "roo-code" || agent == "kilo-code" {
+                let ui = path.with_file_name("ui_messages.json");
+                let mut log: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&ui).unwrap()).unwrap();
+                log.push(log[1].clone());
+                fs::write(&ui, serde_json::to_vec(&log).unwrap()).unwrap();
+            }
+            assert_eq!(lab.import(), [""; 0], "{agent}");
+            let before = lab.sessions();
+            let whole = fs::read(&path).unwrap();
+            fs::write(&path, match cut {
+                "half" => whole[..whole.len() / 2].to_vec(),
+                "inside a letter" => [&whole[..], &"🙂".as_bytes()[..2]].concat(),
+                _ => Vec::new(),
+            })
+            .unwrap();
+            lab.import();
+            if lab.sessions() != before {
+                wrong.push(format!("{agent}, {cut}: {before:?} became {:?}", lab.sessions()));
+            }
+            fs::write(&path, &whole).unwrap();
+            let problems = lab.import();
+            if !problems.is_empty() || lab.sessions() != before {
+                wrong.push(format!("{agent}, whole after {cut}: {:?}, {problems:?}", lab.sessions()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const STEP: &str = r#"{"type":"USER_INPUT","created_at":"2026-12-24T15:00:0@Z","content":"<USER_REQUEST>step @</USER_REQUEST>"}"#;
+
+#[test]
+fn antigravity_reads_each_conversation_on_its_own() {
+    let lab = Lab::empty("antigravity-cli");
+    let step = |n: u8| STEP.replace('@', &n.to_string());
+    let prompt = |id: &str, minute: u8, text: &str| format!(r#"{{"conversationId":"{id}","workspace":"/work/app","display":"{text}","timestamp":"2026-12-24T15:{minute:02}:00Z"}}"#);
+    let log = |id: &str, name: &str| format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/{name}");
+    // history.jsonl has a line for every prompt, so also for the ones after the first.
+    lab.write(".gemini/antigravity-cli/history.jsonl", &[&prompt("a", 0, "first"), &prompt("a", 30, "thanks"), &prompt("b", 1, "other")]);
+    lab.write(&log("a", "transcript.jsonl"), &[&step(1)]);
+    lab.write(&log("a", "transcript_full.jsonl"), &[&step(1)]);
+    lab.write(&log("b", "transcript.jsonl"), &[&step(1)]);
+    assert_eq!(lab.import(), [""; 0]);
+    let page = lab.archive.sessions_query(&SessionFilter::default()).unwrap();
+    let a = page.items.iter().find(|s| s.native_id.as_deref() == Some("a")).unwrap();
+    assert_eq!((a.title.as_deref(), a.project_root.as_deref()), (Some("first"), Some("/work/app")));
+    // Only the transcript grows.
+    lab.write(&log("a", "transcript.jsonl"), &[&step(1), &step(2), &step(3)]);
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        let counts: Vec<_> = lab.sessions().into_iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(counts, [("a".to_string(), 3), ("b".to_string(), 1)]);
+    }
+}
+
+#[test]
+fn kimi_keeps_the_order_of_several_tool_calls() {
+    let lab = Lab::staged("kimi-code-cli");
+    let mut lines: Vec<String> = (0..12).map(|i| format!(r#"{{"type":"tool.begin","call_id":"c{i}","name":"Read","args":{{"path":"/f{i}"}}}}"#)).collect();
+    lines.push(r#"{"type":"context.append_message","message":{"role":"assistant","content":"ok"}}"#.into());
+    fs::write(history_file(&lab, "wire.jsonl"), lines.join("\n") + "\n").unwrap();
+    for _ in 0..3 {
+        assert_eq!(lab.import(), [""; 0]);
+    }
+    let session = &lab.archive.sessions_query(&SessionFilter::default()).unwrap().items[0].id;
+    let calls: Vec<_> = lab.archive.session_messages(session).unwrap()[0].blocks.iter()
+        .filter_map(|b| match b {
+            armillary_model::ContentBlock::ToolCall { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, (0..12).map(|i| format!("c{i}")).collect::<Vec<_>>());
+}
+
+/// The clock of the computer is set right, and back, while a session runs.
+#[test]
+fn a_clock_that_goes_back_does_not_refuse_a_session() {
+    let mut wrong = Vec::new();
+    for (agent, name, from, to) in [
+        ("amp", ".json", "\"timestamp\":\"2026", "\"timestamp\":\"2025"),
+        ("antigravity-cli", "transcript.jsonl", "\"created_at\":\"2026", "\"created_at\":\"2025"),
+        ("cline", ".messages.json", "\"ts\":17", "\"ts\":16"),
+        ("roo-code", "ui_messages.json", "\"ts\":17", "\"ts\":16"),
+        ("kimi-code-cli", "state.json", "\"updatedAt\":\"2026", "\"updatedAt\":\"2025"),
+    ] {
+        let lab = Lab::staged(agent);
+        let path = history_file(&lab, name);
+        let text = fs::read_to_string(&path).unwrap().replace("\": ", "\":");
+        if !text.contains(from) {
+            wrong.push(format!("{agent}: the history has no {from}: {}", &text[..text.len().min(600)]));
+        }
+        fs::write(&path, text.replace(from, to)).unwrap();
+        let problems = lab.import();
+        if !problems.is_empty() || lab.sessions().iter().all(|s| s.1 == 0) {
+            wrong.push(format!("{agent}: {:?} {problems:?}", lab.sessions()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

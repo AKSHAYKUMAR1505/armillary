@@ -730,7 +730,7 @@ fn normalize_one(
                     .any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. }))
         })
         .count() as u32;
-    Ok(NormalizedSession {
+    let mut normalized = NormalizedSession {
         session: Session {
             id: session_id,
             agent_id: adapter.id.clone(),
@@ -757,7 +757,9 @@ fn normalize_one(
             native_parent_id,
         },
         messages,
-    })
+    };
+    crate::modules::drop_impossible_end(&mut normalized.session);
+    Ok(normalized)
 }
 /// The records that describe the session itself.
 fn headers<'a>(meta: &'a [Value], s: Option<&SessionMappingDef>) -> Vec<&'a Value> {

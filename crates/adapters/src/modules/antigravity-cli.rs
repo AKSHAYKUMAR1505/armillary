@@ -21,213 +21,130 @@ use std::collections::HashMap;
 use std::path::Path;
 use walkdir::WalkDir;
 
+/// What history.jsonl says about one conversation. It has a line for every prompt.
+#[derive(Clone, Default, Debug)]
+struct HistoryEntry {
+    workspace: Option<String>,
+    title: Option<String>,
+    at: Option<i64>,
+}
+
+/// One batch per conversation, so one that grows, or cannot be read, changes nothing for the others.
 pub fn process(
     adapter: &AdapterDef,
     source: &HistorySourceDef,
     context: &SourceContext,
     boundary: &ReadBoundary,
     root: &Path,
-) -> Result<ImportBatch, Box<dyn std::error::Error>> {
-    let mut sessions = Vec::new();
-    let mut primary_provenance: Option<SourceProvenance> = None;
-
-    // 1. Locate history.jsonl
-    let mut history_entries: HashMap<String, (Option<String>, Option<String>, Option<i64>)> = HashMap::new();
-
-    let history_path = root.join("history.jsonl");
-    if let Ok(history_bytes) = boundary.read(&history_path) {
-        let relative = history_path
-            .strip_prefix(root)?
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let file_identity = if context.store.canonical_root.starts_with("fixture://") {
-            format!("synthetic:{relative}")
-        } else {
-            history_bytes.file_identity.clone()
-        };
-
-        let prov = SourceProvenance {
-            store: context.store.clone(),
-            source_id: source.id.clone().unwrap_or_else(|| "antigravity-conversations".into()),
-            adapter_id: adapter.id.clone(),
-            adapter_version: adapter.adapter_version.clone(),
-            source_path: relative,
-            file_identity,
-            generation: context.generation,
-            checkpoint: Checkpoint {
-                revision: context.revision,
-                offset: history_bytes.bytes.len() as u64,
-                records: 0,
-                digest: crate::boundary::digest(&history_bytes.bytes),
-            },
-        };
-        primary_provenance = Some(prov);
-
-        if let Ok(content) = std::str::from_utf8(&history_bytes.bytes) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(conv_id) = v.get("conversationId").and_then(Value::as_str) {
-                        let workspace = v.get("workspace").and_then(Value::as_str).map(str::to_owned);
-                        let title = v.get("display").and_then(Value::as_str).map(str::to_owned);
-                        let at = v.get("timestamp").and_then(Value::as_str).and_then(|s| {
-                            DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp_millis())
-                        });
-                        history_entries.insert(conv_id.to_string(), (workspace, title, at));
-                    }
-                }
-            }
+) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
+    // 1. history.jsonl: the first prompt of a conversation has its start and gives it its title
+    let mut history: HashMap<String, HistoryEntry> = HashMap::new();
+    if let Ok(history_bytes) = boundary.read(&root.join("history.jsonl")) {
+        for line in String::from_utf8_lossy(&history_bytes.bytes).lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let Some(id) = v.get("conversationId").and_then(Value::as_str) else {
+                continue;
+            };
+            let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+            let at = text("timestamp")
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                .map(|t| t.timestamp_millis());
+            let entry = history.entry(id.to_string()).or_default();
+            entry.workspace = entry.workspace.take().or_else(|| text("workspace"));
+            entry.title = entry.title.take().or_else(|| text("display"));
+            entry.at = entry.at.or(at);
         }
     }
 
-    // 2. Discover transcript files in brain/<uuid>/.system_generated/logs/transcript.jsonl
+    // 2. Transcripts: brain/<uuid>/.system_generated/logs/transcript.jsonl
+    let mut batches = Vec::new();
     for entry in WalkDir::new(root).follow_links(false).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if entry.file_type().is_dir() || is_credential_file(path) {
             continue;
         }
+        // A conversation can have both files; they are the same conversation.
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name != "transcript.jsonl"
+            && !(name == "transcript_full.jsonl" && !path.with_file_name("transcript.jsonl").exists())
+        {
+            continue;
+        }
+        let Some(uuid) = path.ancestors().nth(3).and_then(Path::file_name).and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let relative = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+        let Ok(source_bytes) = boundary.read(path) else {
+            continue;
+        };
+        let about = history.get(uuid).cloned().unwrap_or_default();
 
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-
-        if file_name == "transcript.jsonl" || file_name == "transcript_full.jsonl" {
-            // Find uuid in brain/<uuid>/
-            let parent_logs = path.parent();
-            let system_gen = parent_logs.and_then(|p| p.parent());
-            let uuid_dir = system_gen.and_then(|p| p.parent());
-            let uuid = uuid_dir.and_then(|p| p.file_name()).and_then(|s| s.to_str());
-
-            if let Some(uuid_str) = uuid {
-                let relative = path
-                    .strip_prefix(root)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-
-                let source_bytes = match boundary.read(path) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-
-                let file_identity = if context.store.canonical_root.starts_with("fixture://") {
-                    format!("synthetic:{relative}")
-                } else {
-                    source_bytes.file_identity.clone()
-                };
-
-                let prov = SourceProvenance {
-                    store: context.store.clone(),
-                    source_id: source.id.clone().unwrap_or_else(|| "antigravity-conversations".into()),
-                    adapter_id: adapter.id.clone(),
-                    adapter_version: adapter.adapter_version.clone(),
-                    source_path: relative,
-                    file_identity,
-                    generation: context.generation,
-                    checkpoint: Checkpoint {
-                        revision: context.revision,
-                        offset: source_bytes.bytes.len() as u64,
-                        records: 0,
-                        digest: crate::boundary::digest(&source_bytes.bytes),
-                    },
-                };
-
-                let (workspace, title, history_time) = history_entries
-                    .get(uuid_str)
-                    .cloned()
-                    .unwrap_or((None, None, None));
-
-                // Check SQLite database if available: conversations/<uuid>.db
-                let db_path = root.join("conversations").join(format!("{}.db", uuid_str));
-                let mut db_model: Option<String> = None;
-                let mut db_tokens_in: Option<u64> = None;
-                let mut db_tokens_out: Option<u64> = None;
-
-                if db_path.exists() {
-                    // Read trajectory_meta for model
-                    if let Ok(rows) = read_sqlite(boundary, &db_path, "SELECT model FROM trajectory_meta LIMIT 1") {
-                        if let Some(first) = rows.first() {
-                            db_model = first.get("model").and_then(Value::as_str).map(str::to_owned);
-                        }
-                    }
-                    // Read gen_metadata for tokens
-                    if let Ok(rows) = read_sqlite(boundary, &db_path, "SELECT prompt_tokens, output_tokens FROM gen_metadata LIMIT 1") {
-                        if let Some(first) = rows.first() {
-                            db_tokens_in = first.get("prompt_tokens").and_then(Value::as_u64);
-                            db_tokens_out = first.get("output_tokens").and_then(Value::as_u64);
-                        }
-                    }
-                }
-
-                if let Ok(transcript_content) = std::str::from_utf8(&source_bytes.bytes) {
-                    if let Some(sess) = parse_antigravity_session(
-                        adapter,
-                        &prov,
-                        uuid_str,
-                        workspace,
-                        title,
-                        history_time,
-                        transcript_content,
-                        db_model,
-                        db_tokens_in,
-                        db_tokens_out,
-                    ) {
-                        sessions.push(sess);
-                    }
-                }
-
-                if primary_provenance.is_none() {
-                    primary_provenance = Some(prov);
-                }
+        // The SQLite database of the conversation, if there is one: conversations/<uuid>.db
+        let mut model: Option<String> = None;
+        let mut tokens_in: Option<u64> = None;
+        let mut tokens_out: Option<u64> = None;
+        let db_path = root.join("conversations").join(format!("{uuid}.db"));
+        if db_path.exists() {
+            if let Ok(rows) = read_sqlite(boundary, &db_path, "SELECT model FROM trajectory_meta LIMIT 1") {
+                model = rows.first().and_then(|r| r.get("model")).and_then(Value::as_str).map(str::to_owned);
+            }
+            if let Ok(rows) =
+                read_sqlite(boundary, &db_path, "SELECT prompt_tokens, output_tokens FROM gen_metadata LIMIT 1")
+            {
+                tokens_in = rows.first().and_then(|r| r.get("prompt_tokens")).and_then(Value::as_u64);
+                tokens_out = rows.first().and_then(|r| r.get("output_tokens")).and_then(Value::as_u64);
             }
         }
+
+        // What the other files say about the conversation is in the digest too, so a change there is a
+        // new revision. The extent is the transcript's: a log that only grows.
+        let mut digest = crate::boundary::digest(&source_bytes.bytes);
+        let others = format!("{about:?}{model:?}{tokens_in:?}{tokens_out:?}");
+        super::shared::fold_digest(&mut digest, &crate::boundary::digest(others.as_bytes()));
+        let provenance = SourceProvenance {
+            store: context.store.clone(),
+            source_id: source.id.clone().unwrap_or_else(|| "antigravity-conversations".into()),
+            adapter_id: adapter.id.clone(),
+            adapter_version: adapter.adapter_version.clone(),
+            file_identity: if context.store.canonical_root.starts_with("fixture://") {
+                format!("synthetic:{relative}")
+            } else {
+                source_bytes.file_identity.clone()
+            },
+            source_path: relative,
+            generation: context.generation,
+            checkpoint: Checkpoint {
+                revision: context.revision,
+                offset: source_bytes.bytes.len() as u64,
+                records: 0,
+                digest,
+            },
+        };
+        let session = parse_antigravity_session(
+            adapter,
+            &provenance,
+            uuid,
+            about.workspace,
+            about.title,
+            about.at,
+            &String::from_utf8_lossy(&source_bytes.bytes),
+            model,
+            tokens_in,
+            tokens_out,
+        );
+        batches.push(ImportBatch {
+            source: provenance,
+            mode: ImportMode::Snapshot,
+            read_status: ReadStatus::Complete,
+            sessions: session.into_iter().collect(),
+            diagnostics: vec![],
+            live_updates: vec![],
+        });
     }
-
-    sessions.sort_by(|a, b| a.session.id.cmp(&b.session.id));
-
-    let batch_provenance = primary_provenance.unwrap_or_else(|| SourceProvenance {
-        store: context.store.clone(),
-        source_id: source.id.clone().unwrap_or_else(|| "antigravity-conversations".into()),
-        adapter_id: adapter.id.clone(),
-        adapter_version: adapter.adapter_version.clone(),
-        source_path: "history.jsonl".into(),
-        file_identity: format!("synthetic:history.jsonl"),
-        generation: context.generation,
-        checkpoint: Checkpoint {
-            revision: context.revision,
-            offset: 0,
-            records: 0,
-            digest: String::new(),
-        },
-    });
-
-    // The archive accepts one source per batch: every session carries the batch provenance. The
-    // session id is built from the native conversation id, so it does not change.
-    for s in &mut sessions {
-        s.session.provenance = batch_provenance.clone();
-        for m in &mut s.messages {
-            m.id = normalized_message_id(
-                &s.session.id,
-                m.native_id.as_deref(),
-                &batch_provenance.key(),
-                batch_provenance.generation,
-                m.seq,
-            );
-        }
-    }
-
-    Ok(ImportBatch {
-        source: batch_provenance,
-        mode: ImportMode::Snapshot,
-        read_status: ReadStatus::Complete,
-        sessions,
-        diagnostics: vec![],
-        live_updates: vec![],
-    })
+    batches.sort_by(|a, b| a.source.source_path.cmp(&b.source.source_path));
+    Ok(batches)
 }
 
 fn parse_antigravity_session(

@@ -13,6 +13,10 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **iFlow and Qoder tokens are counted once.** A reply that is written as several lines counted once per line, as it did in Claude Code before 0.1.2.
 - **One history that cannot be stored does not stop the others.** When the archive refused one session, the import of that agent ended there, and all its later sessions were missing without a word. They are imported now, and the refused one is listed.
 - **A moved or copied history keeps working.** After a history folder was copied, the import of Amp, Claude Code, Codex, iFlow and Qoder stopped at every run. After a move, the new messages of a session were refused for good in the agents whose messages have no id. The session is now kept from the file that has the most of it.
+- **A half-written file takes nothing away.** When an agent was read while it wrote, a Kimi Code session could lose its messages until the file was whole again, and a Roo Code or Kilo Code task got the messages of another file and was refused from then on. Sessions now stay as they were.
+- **Antigravity CLI sessions grow.** New messages of a conversation were not imported as long as Antigravity's list of prompts stayed the same, and its title and start came from the last prompt instead of the first. Each conversation is now read on its own.
+- **Kimi Code tool calls keep their order,** and a session with several of them in a row is no longer refused at the second import.
+- **A clock that was set back does not refuse a session.** An end before the start is left out instead.
 
 ## What changed since 0.1.1
 

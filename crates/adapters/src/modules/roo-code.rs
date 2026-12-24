@@ -95,7 +95,8 @@ fn parse_roo_task_dir(
     let mut primary_file = None;
 
     if history_item_path.exists() && !is_credential_file(history_item_path) {
-        if let Some((item, offset, digest)) = read_json_file(boundary, history_item_path) {
+        {
+            let (item, offset, digest) = read_json_file(boundary, history_item_path)?;
             primary_offset = offset;
             primary_digest = digest;
             primary_file = Some(history_item_path);
@@ -124,7 +125,8 @@ fn parse_roo_task_dir(
     let mut messages = Vec::new();
 
     if api_path.exists() && !is_credential_file(api_path) {
-        if let Some((api_val, _, digest)) = read_json_file(boundary, api_path) {
+        {
+            let (api_val, _, digest) = read_json_file(boundary, api_path)?;
             // Every file is rewritten whole, so only the digest takes this one in (see fold_digest).
             fold_digest(&mut primary_digest, &digest);
             if primary_file.is_none() {
@@ -193,7 +195,8 @@ fn parse_roo_task_dir(
     }
 
     if ui_path.exists() && !is_credential_file(ui_path) {
-        if let Some((ui_val, _, digest)) = read_json_file(boundary, ui_path) {
+        {
+            let (ui_val, _, digest) = read_json_file(boundary, ui_path)?;
             // Every file is rewritten whole, so only the digest takes this one in (see fold_digest).
             fold_digest(&mut primary_digest, &digest);
             if primary_file.is_none() {
