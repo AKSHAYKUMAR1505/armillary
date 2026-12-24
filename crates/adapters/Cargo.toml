@@ -3,6 +3,7 @@ name = "orrery-adapters"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+rust-version = "1.89"
 
 [dependencies]
 armillary-model = { path = "../model" }

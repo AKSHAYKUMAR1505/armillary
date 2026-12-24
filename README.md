@@ -63,7 +63,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 ## Requirements
 
 - macOS (the only supported platform in 0.1; Windows history reads fail closed by design, and Linux is untested).
-- To build from source: a recent stable Rust toolchain (with `cargo` on your PATH, from [rustup.rs](https://rustup.rs)), Node.js 22.12 or newer with npm, and the Xcode command line tools.
+- To build from source: Rust 1.95 or newer (with `cargo` on your PATH, from [rustup.rs](https://rustup.rs)), Node.js 22.12 or newer with npm, and the Xcode command line tools.
 
 ## Install
 
