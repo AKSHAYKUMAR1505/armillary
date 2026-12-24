@@ -252,7 +252,7 @@ impl Archive {
             )
             .optional()?;
         let mut new_generation = false;
-        let mut same_bytes = false;
+        let mut newer_reading = false;
         if let Some((payload, tombstoned)) = &prior {
             let old: SourceProvenance = serde_json::from_str(payload)?;
             let p = &batch.source;
@@ -285,9 +285,7 @@ impl Archive {
                 });
             }
             new_generation = p.generation > old.generation;
-            same_bytes = !new_generation
-                && p.adapter_version != old.adapter_version
-                && p.checkpoint.digest == old.checkpoint.digest;
+            newer_reading = !new_generation && p.adapter_version != old.adapter_version;
             if !new_generation
                 && (p.file_identity != old.file_identity
                     || p.checkpoint.offset < old.checkpoint.offset
@@ -303,7 +301,7 @@ impl Archive {
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
         }
-        if same_bytes && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
+        if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
             drop_misread_sessions(&tx, &key, batch)?;
         }
         // Sessions whose replaced file still holds every message accepted from the file before it.
@@ -1101,10 +1099,10 @@ fn renumbered_only(
     }
     Ok(renumbered)
 }
-/// A newer importer reads the same bytes again. A session it does not find in them was never there: the
-/// older importer took a part of another one for it. Absence says so only here, where nothing changed but
-/// the reading, and only for a session that was read from these bytes and is kept from this file alone. One
-/// that the agent deleted before is from earlier bytes, and stays.
+/// A newer importer reads a file again. A session that the older one found in the same bytes, and that is
+/// not in them now, was never there: a part of another one was taken for it. One that the agent deleted
+/// before is from earlier bytes, and stays. When the file grew, only a session without an id of its own
+/// goes, if the file now names the one session it has. All of it only when no other file has the session.
 fn drop_misread_sessions(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<()> {
     let mut held = tx.prepare("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
     let held: Vec<String> = held.query_map(params![key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1114,9 +1112,11 @@ fn drop_misread_sessions(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -
             params![id, key],
             |r| r.get(0),
         )?;
-        let from_these_bytes = stored_session(tx, id)?
-            .is_some_and(|s| s.provenance.checkpoint.digest == batch.source.checkpoint.digest);
-        if elsewhere || !from_these_bytes {
+        let named_now = matches!(&batch.sessions[..], [only] if only.session.native_id.is_some());
+        let misread = stored_session(tx, id)?.is_some_and(|s| {
+            s.provenance.checkpoint.digest == batch.source.checkpoint.digest || (s.native_id.is_none() && named_now)
+        });
+        if elsewhere || !misread {
             continue;
         }
         clear_index(tx, id)?;
