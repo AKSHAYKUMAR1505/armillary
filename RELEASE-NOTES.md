@@ -4,6 +4,11 @@ Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.2, bundle identifier
 
 macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
 
+## Changed after 0.1.2 (not released yet)
+
+- **A replaced history file with the same messages is imported again.** When a history file was replaced by a new file, by a backup or by an agent that saves a new file and renames it, sessions of Aider, Antigravity CLI, Factory Droid, Gemini CLI, GitHub Copilot CLI, Kimi Code CLI, Open Interpreter and Qwen Code stopped being imported for good, also when nothing in them had changed.
+- **Forked Codex sessions are imported.** Codex copies the history of the first session into the file of a fork, with the header of the first session. Such a file was refused as "multiple native sessions". It is imported now, under the fork's own id.
+
 ## What changed since 0.1.1
 
 - **Claude Code tokens are counted once.** Claude Code writes one reply as several lines and repeats the reply's token count on each of them. 0.1.1 added up every line, so totals were too high. A reply now counts once. Totals already in your archive are corrected on the next import, for transcripts that are still on disk.

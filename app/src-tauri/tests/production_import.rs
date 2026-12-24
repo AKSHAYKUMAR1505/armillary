@@ -727,3 +727,69 @@ fn test_real_layout_simulated_windows_discovery() {
 }
 
 
+
+/// Puts a new file with the same content in the place of every file under `dir`, as an agent does that
+/// saves a new file and renames it, or a backup that is brought back.
+fn replace_every_file(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            replace_every_file(&path);
+        } else {
+            let new = path.with_extension("replacing");
+            fs::write(&new, fs::read(&path).unwrap()).unwrap();
+            fs::rename(&new, &path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_replaced_history_file_is_imported_again_for_every_adapter() {
+    let os = TargetOs::current();
+    let mut refused = Vec::new();
+    for (adapter_id, _, expected_messages) in ALL_22_HISTORY_ADAPTERS {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        stage_adapter_real_layout(&home, adapter_id, os);
+        let env = MockEnvironment::new(os, home.to_str().unwrap());
+        let targets = discover_targets(&env, &SystemFileSystem);
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        importer.run_with_env(&targets, Some(adapter_id), &env, &|_| {}).unwrap();
+        let usage = |a: &Archive| {
+            let page = a.sessions_query(&SessionFilter::default()).unwrap();
+            page.items.into_iter().map(|s| (s.id, s.usage.input_tokens, s.usage.output_tokens)).collect::<Vec<_>>()
+        };
+        let before = usage(&archive);
+
+        replace_every_file(&home);
+        let again = importer.run_with_env(&targets, Some(adapter_id), &env, &|_| {}).unwrap();
+        let problems = archive.recent_diagnostics(20).unwrap();
+        if again.messages as usize != *expected_messages || !problems.is_empty() || usage(&archive) != before {
+            refused.push(format!("{adapter_id}: {} messages, {problems:?}", again.messages));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+#[test]
+fn a_codex_session_and_its_fork_are_both_imported() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let dir = home.join(".codex/sessions/2026/10/12");
+    fs::create_dir_all(&dir).unwrap();
+    let header = |id: &str| format!(r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"/work/app"}}}}"#);
+    let said = |id: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"id":"{id}","type":"user_message","content":"{id}"}}}}}}"#);
+    fs::write(dir.join("rollout-source.jsonl"), [header("source"), said("i1")].join("\n") + "\n").unwrap();
+    // Codex writes the fork's own header first, then a copy of the source's history with its header.
+    fs::write(dir.join("rollout-fork.jsonl"), [header("fork"), header("source"), said("i1"), said("i2")].join("\n") + "\n").unwrap();
+    let env = MockEnvironment::new(TargetOs::current(), home.to_str().unwrap());
+    let targets = discover_targets(&env, &SystemFileSystem);
+    let archive = Arc::new(Archive::in_memory().unwrap());
+    Importer::new(archive.clone()).run_with_env(&targets, Some("codex-cli"), &env, &|_| {}).unwrap();
+    assert!(archive.recent_diagnostics(20).unwrap().is_empty());
+    let mut found: Vec<_> = archive.sessions_query(&SessionFilter::default()).unwrap().items.iter()
+        .map(|s| (s.native_id.clone().unwrap(), archive.session_messages(&s.id).unwrap().len())).collect();
+    found.sort();
+    assert_eq!(found, [("fork".to_string(), 2), ("source".to_string(), 1)]);
+}

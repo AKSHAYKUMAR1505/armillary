@@ -296,6 +296,15 @@ impl Archive {
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
         }
+        // Sessions whose replaced file still holds every message accepted from the file before it.
+        let mut carried_on = BTreeSet::new();
+        if matches!(batch.mode, ImportMode::Snapshot) {
+            for normalized in &batch.sessions {
+                if renumbered_only(&tx, &key, batch.source.generation, normalized)? {
+                    carried_on.insert(normalized.session.id.clone());
+                }
+            }
+        }
         // Refuse rebased or conflicting event sequences before any write. A
         // message at an already-accepted (session, seq) with a different id
         // cannot be stored; rows a same-generation snapshot replaces are exempt.
@@ -315,6 +324,7 @@ impl Archive {
                         continue;
                     };
                     if id == message.id
+                        || (owner == key && carried_on.contains(&normalized.session.id))
                         || (replaces_own && owner == key && generation == batch.source.generation as i64)
                     {
                         continue;
@@ -355,7 +365,13 @@ impl Archive {
                 let previous: Session = serde_json::from_str(&previous)?;
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
-                if new_generation || (from.key() == key && from.generation < batch.source.generation) {
+                if carried_on.contains(&session.id) {
+                    // The new file counts everything the one before it did, under its own ids.
+                    if let Some(earlier) = EarlierUsage::load(&tx, &key, &session.id)? {
+                        session.usage = earlier.with(&session)?;
+                    }
+                    keep_earlier(previous, &mut session);
+                } else if new_generation || (from.key() == key && from.generation < batch.source.generation) {
                     let earlier = EarlierUsage::of(&previous);
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
@@ -380,6 +396,13 @@ impl Archive {
                 tx.execute(
                     "DELETE FROM messages WHERE source_key=?1 AND session_id=?2 AND source_generation=?3",
                     params![key, session.id, batch.source.generation as i64],
+                )?;
+            }
+            if carried_on.contains(&session.id) {
+                // The same messages come back below, with the ids they have in the new file.
+                tx.execute(
+                    "DELETE FROM messages WHERE source_key=?1 AND session_id=?2",
+                    params![key, session.id],
                 )?;
             }
             for message in &normalized.messages {
@@ -990,6 +1013,35 @@ fn keep_earlier(previous: Session, session: &mut Session) {
     session.installation_id = session.installation_id.take().or(previous.installation_id);
     session.parent_id = session.parent_id.take().or(previous.parent_id);
     session.native_parent_id = session.native_parent_id.take().or(previous.native_parent_id);
+}
+/// Whether a file that took the place of an earlier one (a new generation) goes on where that one was: it
+/// still holds every message accepted from it, unchanged and at its place, and only the ids differ. Those
+/// of messages without a native id name the generation, so they change whenever a file is replaced: by an
+/// agent that saves a new file and renames it, or by a copy that a backup brought back.
+fn renumbered_only(
+    tx: &Transaction<'_>,
+    key: &str,
+    generation: u64,
+    normalized: &NormalizedSession,
+) -> Result<bool> {
+    let mut accepted = tx.prepare(
+        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation<?3",
+    )?;
+    let accepted: Vec<Message> =
+        decode_rows(&mut accepted, params![normalized.session.id, key, generation as i64])?;
+    let new: HashMap<u32, &Message> = normalized.messages.iter().map(|m| (m.seq, m)).collect();
+    let mut renumbered = false;
+    for mut old in accepted {
+        let Some(now) = new.get(&old.seq) else {
+            return Ok(false);
+        };
+        renumbered |= old.id != now.id;
+        old.id.clone_from(&now.id);
+        if old != **now {
+            return Ok(false);
+        }
+    }
+    Ok(renumbered)
 }
 fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     for n in &b.sessions {

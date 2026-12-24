@@ -153,6 +153,8 @@ Replay does not apply live mutations. A complete snapshot replaces content only 
 its own source and sessions explicitly included. Missing sessions or missing files
 on a scan do not delete archive history. A new generation retains earlier events;
 rebased or conflicting event sequences are rejected rather than silently rewritten.
+A replaced file that still holds every accepted message, unchanged and at its place, is
+not one of those: it goes on, and messages without a native ID take their new IDs.
 Append and rotation preserve earlier known optional metadata and completion evidence.
 
 Source checkpoint, session metadata, message rows, every FTS block row and batch live

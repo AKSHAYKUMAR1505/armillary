@@ -54,6 +54,9 @@ windows = ["%USERPROFILE%\\.codex\\sessions\\**\\rollout-*.jsonl"]
 [history_sources.mapping.session]
 meta_filter_pointer = "/type"
 meta_filter_value = "session_meta"
+# The file of a forked session starts with its own header; the copied history brings the header of the
+# session it was forked from. Codex uses the first one too (load_rollout_items in codex-rs/rollout).
+first_header_only = true
 id = "/payload/id"
 project_root = "/payload/cwd"
 timestamp = "/payload/timestamp"

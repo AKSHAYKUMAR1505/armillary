@@ -552,6 +552,7 @@ fn normalize_one(
                 )
             })
         })
+        .take(if s.and_then(|s| s.first_header_only) == Some(true) { 1 } else { usize::MAX })
         .collect();
     let get = |p: Option<&String>| metadata.iter().find_map(|v| pointer(v, p));
     let native_id = string(get(s.and_then(|s| s.id.as_ref())));

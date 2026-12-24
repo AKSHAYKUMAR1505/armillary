@@ -201,6 +201,22 @@ fn latest_cumulative_usage_wins() {
     );
 }
 #[test]
+fn a_forked_codex_session_is_imported_under_its_own_id() {
+    let d = tempdir().unwrap();
+    fs::create_dir_all(d.path().join("sessions")).unwrap();
+    fs::write(d.path().join("sessions/rollout-fork.jsonl"), concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"fork\",\"cwd\":\"/work/fork\"}}\n",
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"source\",\"cwd\":\"/work/source\",\"model\":\"m\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"id\":\"i1\",\"type\":\"user_message\",\"content\":\"hello\"}}}\n"
+    )).unwrap();
+    let a = get_builtin_adapter("codex-cli").unwrap();
+    let s = AdapterEngine::process_fixture_dir(&a, d.path()).unwrap();
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].session.native_id.as_deref(), Some("fork"));
+    assert_eq!(s[0].session.project_root.as_deref(), Some("/work/fork"));
+    assert_eq!(s[0].messages.len(), 1);
+}
+#[test]
 fn one_prompt_does_not_prove_completion() {
     let d = tempdir().unwrap();
     fs::write(
