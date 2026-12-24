@@ -5,12 +5,13 @@ use crate::{
     schema,
 };
 pub use armillary_model::stable_session_id;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 /// Private-use sentinels that wrap a hit inside an FTS snippet. Source text can legitimately
@@ -139,7 +140,7 @@ impl Archive {
     }
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", true)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        use_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > schema::LATEST_VERSION {
@@ -834,6 +835,22 @@ impl Archive {
         tx.commit()?;
         conn.execute_batch("VACUUM; PRAGMA optimize;")?;
         Ok(())
+    }
+}
+/// A new file changes to WAL once, and needs to be alone for that. SQLite does not wait by itself when another
+/// copy of the app does the same at that moment.
+fn use_wal(conn: &Connection) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && started.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return Ok(done?),
+        }
     }
 }
 /// A transaction that will write. It waits for another copy of the app before it reads: one that reads first

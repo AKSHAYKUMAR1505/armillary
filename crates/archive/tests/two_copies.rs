@@ -30,3 +30,20 @@ fn two_copies_import_at_the_same_time() {
         assert_eq!(page.total, 200);
     }
 }
+
+#[test]
+fn copies_that_start_together_open_a_new_archive() {
+    for round in 0..150 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    Archive::open(&path).unwrap_or_else(|e| panic!("round {round}: {e}"));
+                });
+            }
+        });
+    }
+}
