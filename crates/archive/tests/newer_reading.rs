@@ -38,3 +38,18 @@ fn a_file_that_changed_keeps_the_sessions_it_had() {
     assert!(archive.import_batch(&new).unwrap().applied);
     assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 1);
 }
+
+#[test]
+fn a_newer_reading_keeps_a_session_that_the_agent_deleted_before() {
+    let archive = archive();
+    archive.import_batch(&batch(2, 1, "p")).unwrap();
+    let mut deleted = batch(3, 2, "p");
+    deleted.sessions.clear();
+    archive.import_batch(&deleted).unwrap();
+    let mut new = deleted.clone();
+    new.source.adapter_version = "2".into();
+    new.source.checkpoint.revision = 3;
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 1);
+    assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 1);
+}

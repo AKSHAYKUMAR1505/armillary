@@ -303,7 +303,7 @@ impl Archive {
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
         }
-        if same_bytes && matches!(batch.mode, ImportMode::Snapshot) {
+        if same_bytes && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
             drop_misread_sessions(&tx, &key, batch)?;
         }
         // Sessions whose replaced file still holds every message accepted from the file before it.
@@ -1103,7 +1103,8 @@ fn renumbered_only(
 }
 /// A newer importer reads the same bytes again. A session it does not find in them was never there: the
 /// older importer took a part of another one for it. Absence says so only here, where nothing changed but
-/// the reading, and only for a session that is kept from this file alone.
+/// the reading, and only for a session that was read from these bytes and is kept from this file alone. One
+/// that the agent deleted before is from earlier bytes, and stays.
 fn drop_misread_sessions(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<()> {
     let mut held = tx.prepare("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
     let held: Vec<String> = held.query_map(params![key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1113,7 +1114,9 @@ fn drop_misread_sessions(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -
             params![id, key],
             |r| r.get(0),
         )?;
-        if elsewhere {
+        let from_these_bytes = stored_session(tx, id)?
+            .is_some_and(|s| s.provenance.checkpoint.digest == batch.source.checkpoint.digest);
+        if elsewhere || !from_these_bytes {
             continue;
         }
         clear_index(tx, id)?;
