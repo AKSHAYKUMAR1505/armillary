@@ -183,3 +183,47 @@ fn claude_code_thinking_and_image_blocks_do_not_fail_the_transcript() {
     let all = format!("{blocks:?}");
     assert!(!all.contains("CANARY") && !all.contains("plan the change"), "{all}");
 }
+
+#[test]
+fn claude_code_document_blocks_keep_references_without_pdf_data() {
+    let adapter = get_builtin_adapter("claude-code").expect("builtin claude-code");
+    let line = json!({
+        "type": "user", "uuid": "u1", "sessionId": "adp-sess-1",
+        "timestamp": "2026-10-12T14:10:00.000Z",
+        "message": {"role": "user", "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xPDFCANARY"}},
+            {"type": "document", "source": {"type": "url", "url": "https://example.com/report.pdf", "media_type": "application/pdf"}},
+            {"type": "text", "text": "Summarize these documents."},
+        ]}
+    });
+    let dir = tempdir().unwrap();
+    let proj = dir.path().join("projects/app");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("s.jsonl"), line.to_string() + "\n").unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&adapter, dir.path()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let blocks: Vec<&ContentBlock> = sessions[0]
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .collect();
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    for (block, expected_reference) in blocks[..2]
+        .iter()
+        .zip(["inline document", "https://example.com/report.pdf"])
+    {
+        assert!(
+            matches!(
+                block,
+                ContentBlock::Attachment { reference, mime_type: Some(m), label: Some(label) }
+                    if reference == expected_reference && m == "application/pdf" && label == "document"
+            ),
+            "{block:?}"
+        );
+    }
+    assert!(
+        matches!(blocks[2], ContentBlock::Text { text } if text == "Summarize these documents.")
+    );
+    let serialized = serde_json::to_string(&sessions).unwrap();
+    assert!(!serialized.contains("JVBERi0xPDFCANARY"), "{serialized}");
+}
