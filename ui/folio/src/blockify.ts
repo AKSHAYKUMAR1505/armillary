@@ -82,8 +82,20 @@ function truncate(text: string, max = 80): string {
   let out = "";
   for (const word of words) {
     const candidate = out === "" ? word : `${out} ${word}`;
-    if (candidate.length > max) break;
-    out = candidate;
+    if (candidate.length <= max) {
+      out = candidate;
+      continue;
+    }
+    // Cut words that cannot fit even on their own (e.g. long URLs/tokens) instead of dropping them.
+    if (out === "" || word.length > max) {
+      const room = out === "" ? max : max - out.length - 1;
+      if (room > 0) {
+        // never end on half an emoji
+        const piece = word.slice(0, room).replace(/[\uD800-\uDBFF]$/, "");
+        out = out === "" ? piece : `${out} ${piece}`;
+      }
+    }
+    break;
   }
   return out.trim();
 }
@@ -109,10 +121,14 @@ function promptParts(message: Message): { title: string; bodyText: string } {
   const lines = message.text.split("\n");
   const firstIndex = lines.findIndex((line) => line.trim() !== "");
   const firstLine = (lines[firstIndex] ?? "").trim();
-  const title = truncate(plainText(firstLine));
-  // the heading shows the title; the body keeps whatever the heading did not cover
-  const coversLine = title.length >= plainText(firstLine).length;
-  const leftover = coversLine ? "" : plainText(firstLine).slice(title.length).trim();
+  // the same spacing as in the heading, so that positions in both match
+  const line = plainText(firstLine).replace(/\s+/g, " ").trim();
+  const title = truncate(line);
+  // the heading shows the title; the body keeps whatever the heading did not cover, from the cut word onward
+  const coversLine = title.length >= line.length;
+  const insideWord = !coversLine && line[title.length] !== " ";
+  const from = insideWord ? line.lastIndexOf(" ", title.length - 1) + 1 : title.length;
+  const leftover = coversLine ? "" : line.slice(from).trim();
   const rest = lines.slice(firstIndex + 1).join("\n").replace(/^\n+/, "");
   const bodyText = leftover ? `${leftover}\n\n${rest}`.trim() : rest;
   return { title, bodyText };
