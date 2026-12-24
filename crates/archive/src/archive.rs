@@ -301,9 +301,6 @@ impl Archive {
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
         }
-        if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
-            drop_misread_sessions(&tx, &key, batch)?;
-        }
         // Sessions whose replaced file still holds every message accepted from the file before it.
         let mut carried_on = BTreeSet::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
@@ -374,6 +371,10 @@ impl Archive {
                 }
             }
         }
+        // Only now, because a refused batch must not take anything away.
+        if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
+            drop_misread_sessions(&tx, &key, batch)?;
+        }
         tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
         for normalized in &batch.sessions {
             if held_elsewhere.contains(&normalized.session.id) {
@@ -397,7 +398,11 @@ impl Archive {
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
                 if moved_here.contains(&session.id) {
-                    // This file has all of it, the usage too. The rows come back below under its ids.
+                    // This file has every message. The rows come back below under its ids. Tokens that only the
+                    // other file counted stay with the session.
+                    let earlier = EarlierUsage::missing_from(&previous, &session);
+                    session.usage = earlier.with(&session)?;
+                    replaced = Some(earlier);
                     tx.execute("DELETE FROM messages WHERE session_id=?1", params![session.id])?;
                     keep_earlier(previous, &mut session);
                 } else if carried_on.contains(&session.id) {
@@ -1019,6 +1024,22 @@ impl EarlierUsage {
             observations: previous.usage.observations.clone(),
         }
     }
+    /// The counts of `previous`, read from another file, that `session` does not have. An event that the
+    /// agent gave no id is named after its file, so the same count at the same time is the same event.
+    fn missing_from(previous: &Session, session: &Session) -> Self {
+        let mut earlier = Self::of(previous);
+        let mut new = session.usage.observations.clone();
+        let ids = |list: &[UsageObservation]| list.iter().map(|o| o.event_id.clone()).collect::<BTreeSet<_>>();
+        let (old_ids, new_ids) = (ids(&earlier.observations), ids(&new));
+        earlier.observations.retain(|o| !new_ids.contains(&o.event_id));
+        new.retain(|o| !old_ids.contains(&o.event_id));
+        earlier.observations.retain(|o| {
+            let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
+            let same = new.iter().position(|n| count(n) == count(o));
+            same.map(|i| new.swap_remove(i)).is_none()
+        });
+        earlier
+    }
     fn load(tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<Option<Self>> {
         let payload: Option<String> = tx
             .query_row(
@@ -1102,7 +1123,8 @@ fn renumbered_only(
 /// A newer importer reads a file again. A session that the older one found in the same bytes, and that is
 /// not in them now, was never there: a part of another one was taken for it. One that the agent deleted
 /// before is from earlier bytes, and stays. When the file grew, only a session without an id of its own
-/// goes, if the file now names the one session it has. All of it only when no other file has the session.
+/// goes, if the file now names the one session it has. All of it only when no other file has the session,
+/// and when a session of this batch has every message of it: nothing that was archived is lost.
 fn drop_misread_sessions(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<()> {
     let mut held = tx.prepare("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
     let held: Vec<String> = held.query_map(params![key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1119,12 +1141,33 @@ fn drop_misread_sessions(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -
         if elsewhere || !misread {
             continue;
         }
+        let accepted = load_messages(tx, id)?;
+        if !batch.sessions.iter().any(|n| holds_all(&n.messages, &accepted)) {
+            continue;
+        }
         clear_index(tx, id)?;
         tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
         tx.execute("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", params![id])?;
     }
     Ok(())
+}
+/// Whether every one of `old` is in `new`, in the same order. The two importers may have given a message
+/// another id or another time, so what counts is who wrote it and what it says.
+fn holds_all(new: &[Message], old: &[Message]) -> bool {
+    let content = |m: &Message| {
+        let mut m = without_ids(m);
+        m.session_id.clear();
+        m.native_id = None;
+        m.at = None;
+        m.seq = 0;
+        m
+    };
+    let mut new = new.iter();
+    old.iter().all(|o| {
+        let wanted = content(o);
+        new.any(|n| content(n) == wanted)
+    })
 }
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
@@ -1153,17 +1196,17 @@ fn against_other_file(
 /// Whether two files hold the same message. The ids of a message, and of a tool call, that the agent gave
 /// no id name the file they were read from.
 fn same_message(a: &Message, b: &Message) -> bool {
-    let named = |m: &Message| {
-        let mut m = m.clone();
-        m.id.clear();
-        for block in &mut m.blocks {
-            if let ContentBlock::ToolCall { call_id, .. } | ContentBlock::ToolResult { call_id, .. } = block {
-                call_id.clear();
-            }
+    without_ids(a) == without_ids(b)
+}
+fn without_ids(m: &Message) -> Message {
+    let mut m = m.clone();
+    m.id.clear();
+    for block in &mut m.blocks {
+        if let ContentBlock::ToolCall { call_id, .. } | ContentBlock::ToolResult { call_id, .. } = block {
+            call_id.clear();
         }
-        m
-    };
-    named(a) == named(b)
+    }
+    m
 }
 fn stored_session(tx: &Transaction<'_>, id: &str) -> Result<Option<Session>> {
     let payload: Option<String> = tx
@@ -1181,14 +1224,14 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
             continue;
         }
         let mut replayed = n.session.clone();
+        let earlier = EarlierUsage::load(tx, &b.source.key(), &n.session.id)?;
         if matches!(b.mode, ImportMode::Append { .. }) {
             // Adding the same part once more changes nothing.
             append_to(current.clone(), &mut replayed)?;
             replayed.turns = current.turns;
-        } else if b.source.generation > 1 {
-            // What was accepted for a replaced file includes what the file before it held. Archives of
-            // schema 3 and older did not keep that usage apart, so there the accepted one stands in for it.
-            let earlier = EarlierUsage::load(tx, &b.source.key(), &n.session.id)?;
+        } else if b.source.generation > 1 || earlier.is_some() {
+            // What was accepted for a replaced or copied file includes what the file before it held. Archives
+            // of schema 3 and older did not keep that usage apart, so there the accepted one stands in for it.
             replayed.usage = earlier.unwrap_or_else(|| EarlierUsage::of(&current)).with(&replayed)?;
             keep_earlier(current.clone(), &mut replayed);
             replayed.turns = current.turns;

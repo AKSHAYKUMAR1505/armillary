@@ -157,6 +157,15 @@ A replaced file that still holds every accepted message, unchanged and at its pl
 not one of those: it goes on, and messages without a native ID take their new IDs.
 Append and rotation preserve earlier known optional metadata and completion evidence.
 
+Two readings may put a session in the place of another one, and neither may lose content:
+- A newer importer version reads a file again. A session it no longer finds is dropped when
+  it came from the same bytes, or had no native ID and the file now names its only session.
+  Both only when no other source has the session and one session of the batch holds every
+  message of it, in order. Otherwise it stays.
+- Another file of the same store has every message of a session, in place, and more. The
+  session moves to that file. Usage events that only the earlier file had stay counted.
+A refused batch drops nothing.
+
 Source checkpoint, session metadata, message rows, every FTS block row and batch live
 actions change in ONE SQLite transaction. A write failure rolls them all back.
 Source diagnostics survive a rejected import; they are read with `diagnostics(key)`.

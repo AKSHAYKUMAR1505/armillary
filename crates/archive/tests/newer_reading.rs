@@ -91,3 +91,36 @@ fn a_session_without_a_name_stays_when_its_file_was_replaced() {
     assert!(archive.import_batch(&new).unwrap().applied);
     assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 2);
 }
+
+/// The file was rewritten in place, and the newer importer names the one session it has now. The old
+/// messages are nowhere else, so the session without a name stays.
+#[test]
+fn a_session_without_a_name_stays_when_the_named_one_does_not_have_its_messages() {
+    let archive = archive();
+    archive.import_batch(&nameless(batch(2, 1, "p"))).unwrap();
+    let mut new = batch(5, 2, "p");
+    new.source.adapter_version = "2".into();
+    new.sessions[0].session.provenance = new.source.clone();
+    for m in &mut new.sessions[0].messages {
+        m.blocks = vec![ContentBlock::Text { text: format!("rewritten{}", m.seq) }];
+    }
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 2);
+    assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 1);
+    assert_eq!(archive.search("rewritten5", &Default::default()).unwrap().len(), 1);
+}
+
+/// The same bytes, but the newer importer leaves a message out: the older reading is the only one that has it.
+#[test]
+fn a_newer_reading_that_finds_less_takes_nothing_away() {
+    let archive = archive();
+    let old = nameless(batch(3, 1, "p"));
+    archive.import_batch(&old).unwrap();
+    let mut new = batch(3, 2, "p");
+    new.source.adapter_version = "2".into();
+    new.source.checkpoint.digest = old.source.checkpoint.digest.clone();
+    new.sessions[0].session.provenance = new.source.clone();
+    new.sessions[0].messages.remove(1);
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(archive.search("canary2", &Default::default()).unwrap().len(), 1);
+}
