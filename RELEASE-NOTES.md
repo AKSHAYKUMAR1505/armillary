@@ -20,6 +20,8 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **Two copies of Armillary can run at once.** When both imported, one could stop with "database is locked", and two first starts at the same moment could fail with "table agents already exists". They wait for each other now.
 - **OpenCode 2 and complete OpenCode tools.** OpenCode 2 keeps its sessions in new tables, and Armillary went on reading the old ones, which no longer change. Tool calls of both versions came in as "unknown" without input or result; they have all three now.
 - **Goose sessions have times and tools.** Goose stores its times without a time zone, so a session had no start and its messages no time. Tool calls and their results were empty messages.
+- **Qwen Code sessions have their messages.** Qwen Code writes messages in the format of the Gemini API, which was not read, so its sessions came in empty.
+- **Aider sessions start at the right time.** Aider writes the local time of the computer. It was read as UTC, so a session was some hours off and could be on the wrong day.
 
 ## What changed since 0.1.1
 
@@ -53,7 +55,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **PDF attachments.** A Claude Code session that has a PDF attached is not imported yet.
 - **Rewritten transcripts.** If a line of the new file holds a different message than before, because a message moved or another one took its place, Armillary keeps what it had for that session and does not import the new file. 0.1.1 did the same.
 - **Verified on sample data.** The built app was run end to end on a synthetic home folder (an invented developer and five invented projects). It has had little exercise against real agent folders.
-- **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Qwen's real message format is not expressible; Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time. Full list: `demo/dataset/README.md`.
+- **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time. Full list: `demo/dataset/README.md`.
 - **"Needs you"** appears only from an agent's own waiting signal; otherwise a session shows as working, idle or unknown.
 - **Windows and Linux are not supported in 0.1.** Windows history reads fail closed by design.
 - **Switchboard is read-only.** Copying a server or rule between agents (with a diff preview and backup) is planned for 0.2. Chorus and Relay are not built.

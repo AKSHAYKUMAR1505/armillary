@@ -118,3 +118,27 @@ fn copilot_events_keep_their_fields_in_data() {
         if name == "view" && files == &["/work/app/login.rs".to_string()])));
     assert!(blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { output, .. } if output == "fn login() {}")));
 }
+
+/// QwenLM/qwen-code, packages/core/src/services/chatRecordingService.ts (`ChatRecord`, main, read 2026-12-24):
+/// `message` is a Content object of the Gemini API, with `parts`; a tool's result is a record of its own.
+#[test]
+fn qwen_messages_are_in_parts() {
+    let session = read(
+        "qwen-code",
+        "tmp/abc/chats/s1.jsonl",
+        r#"{"uuid":"u1","parentUuid":null,"sessionId":"s1","timestamp":"2026-12-24T15:00:01.000Z","type":"user","cwd":"/work/app","version":"0.9.0","message":{"role":"user","parts":[{"text":"fix the login"}]}}
+{"uuid":"u2","parentUuid":"u1","sessionId":"s1","timestamp":"2026-12-24T15:00:02.000Z","type":"assistant","cwd":"/work/app","version":"0.9.0","model":"qwen3-coder","message":{"role":"model","parts":[{"text":"hm","thought":true},{"functionCall":{"id":"t1","name":"read_file","args":{"absolute_path":"/work/app/a.rs"}}}]},"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20}}
+{"uuid":"u3","parentUuid":"u2","sessionId":"s1","timestamp":"2026-12-24T15:00:03.000Z","type":"tool_result","cwd":"/work/app","version":"0.9.0","message":{"role":"user","parts":[{"functionResponse":{"id":"t1","name":"read_file","response":{"output":"fn login() {}"}}}]}}
+{"uuid":"u4","parentUuid":"u3","sessionId":"s1","timestamp":"2026-12-24T15:00:04.000Z","type":"system","subtype":"ui_telemetry","cwd":"/work/app","version":"0.9.0","systemPayload":{}}
+{"uuid":"u5","parentUuid":"u4","sessionId":"s1","timestamp":"2026-12-24T15:00:05.000Z","type":"assistant","cwd":"/work/app","version":"0.9.0","model":"qwen3-coder","message":{"role":"model","parts":[{"text":"The login is fixed."}]}}
+"#,
+    );
+    assert_eq!(texts(&session), said());
+    assert_eq!(session.session.model.as_deref(), Some("qwen3-coder"));
+    let roles: Vec<_> = session.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+    assert!(matches!(&session.messages[1].blocks[..], [ContentBlock::ToolCall { call_id, name, files, .. }]
+        if call_id == "t1" && name == "read_file" && files == &["/work/app/a.rs".to_string()]));
+    assert!(matches!(&session.messages[2].blocks[..], [ContentBlock::ToolResult { call_id, output, .. }]
+        if call_id == "t1" && output == &json!({"output": "fn login() {}"})));
+}

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 from .model import (DEV_CWD_BASE, det_uuid, estimate_usage, iso, project_cwd, schedule,
@@ -879,7 +880,8 @@ def render_aider_session(s):
     then the block. /run output never reaches the file (commands.cmd_run), only the command does."""
     tm = schedule(s)
     usage = estimate_usage(s)
-    started = iso(tm.start_ms, False).replace("T", " ").replace("Z", "")
+    # aider writes the local time of the computer, and Armillary reads it as that.
+    started = datetime.fromtimestamp(tm.start_ms // 1000).strftime("%Y-%m-%d %H:%M:%S")
     out = [f"# aider chat started at {started}", ""]
     if s.model:
         out += ["> Aider v0.86.2  ", f"> Main model: {s.model} with diff edit format  ", ""]

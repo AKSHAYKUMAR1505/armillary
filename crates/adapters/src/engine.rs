@@ -867,6 +867,10 @@ fn content_blocks(
                     blocks.push(ContentBlock::Text { text: text.into() });
                     continue;
                 }
+                if let Some(half) = (transform == Some("gemini_parts")).then(|| gemini_tool(v)).flatten() {
+                    blocks.push(half);
+                    continue;
+                }
                 if let Some(part) = gemini_part(v) {
                     blocks.extend(part);
                     continue;
@@ -935,8 +939,24 @@ fn content_blocks(
         )),
     }
 }
+/// The halves of a tool call in the parts of a Gemini API message, for an agent that keeps them only there.
+fn gemini_tool(v: &Value) -> Option<ContentBlock> {
+    let half = v.get("functionCall").or_else(|| v.get("functionResponse"))?;
+    let name = string(half.get("name"))?;
+    let native_id = string(half.get("id"));
+    let call_id = native_id.clone().unwrap_or_else(|| name.clone());
+    if v.get("functionResponse").is_some() {
+        let output = half.get("response").cloned().unwrap_or(Value::Null);
+        let is_error = output.get("error").map(|_| true);
+        return Some(ContentBlock::ToolResult { call_id, output, is_error });
+    }
+    let input = half.get("args").cloned().unwrap_or(Value::Null);
+    let files = ["file_path", "absolute_path", "path"].iter().find_map(|key| string(input.get(key)));
+    Some(ContentBlock::ToolCall { call_id, native_id, name, input, files: files.into_iter().collect() })
+}
 /// A part of a Gemini message that is not text. It has no `type`, only one field with its content:
-/// https://ai.google.dev/api/caching#Part. The two halves of a tool call are in the reply's `toolCalls` too.
+/// https://ai.google.dev/api/caching#Part. Gemini CLI has the halves of a tool call in `toolCalls` too, so
+/// here they are left out.
 fn gemini_part(v: &Value) -> Option<Option<ContentBlock>> {
     if v.get("type").is_none() && v.get("thought") == Some(&Value::Bool(true)) {
         return Some(None);

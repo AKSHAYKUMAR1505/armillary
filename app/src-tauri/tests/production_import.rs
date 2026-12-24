@@ -1083,3 +1083,24 @@ fn a_clock_that_goes_back_does_not_refuse_a_session() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// aider/io.py writes `datetime.now()`, the time on the wall of the computer, without a zone.
+#[test]
+fn aider_sessions_start_at_the_local_time_of_the_computer() {
+    let lab = Lab::empty("aider");
+    let times = ["2026-07-01 09:30:00", "2026-12-24 09:30:00"];
+    let chat: Vec<String> = times.iter().map(|t| format!("# aider chat started at {t}\n\n#### hello\n")).collect();
+    lab.write(".aider/.aider.chat.history.md", &chat.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(lab.import(), [""; 0]);
+    let page = lab.archive.sessions_query(&SessionFilter::default()).unwrap();
+    let mut started: Vec<_> = page.items.iter().map(|s| s.started_at.unwrap()).collect();
+    started.sort();
+    // The same two times, as this computer's own `date` puts them.
+    let expected: Vec<i64> = times.iter()
+        .map(|t| {
+            let out = std::process::Command::new("date").args(["-j", "-f", "%Y-%m-%d %H:%M:%S", t, "+%s"]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().parse::<i64>().unwrap() * 1000
+        })
+        .collect();
+    assert_eq!(started, expected);
+}

@@ -322,7 +322,7 @@ impl AdapterDef {
                             }
                         }
                         if let Some(t) = &m.text_transform {
-                            if !["string", "content_array", "string_or_content", "json"]
+                            if !["string", "content_array", "string_or_content", "json", "gemini_parts"]
                                 .contains(&t.as_str())
                             {
                                 return Err(bad(format!("text_transform={t}")));

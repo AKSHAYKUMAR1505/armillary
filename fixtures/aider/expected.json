@@ -14,7 +14,7 @@
         },
         "source_id": "aider-chat-history",
         "adapter_id": "aider",
-        "adapter_version": "1.1.0",
+        "adapter_version": "1.2.0",
         "source_path": "etl-sandbox/.aider.chat.history.md",
         "file_identity": "synthetic:etl-sandbox/.aider.chat.history.md",
         "generation": 1,
@@ -22,7 +22,7 @@
           "revision": 1,
           "offset": 1498,
           "records": 13,
-          "digest": "5bcf2824bec1b1979c3ee2ea08641c6ed16837ce0dfc17c893869b35b8d23e44"
+          "digest": "3ceabcd134e5d4713bcb215b0eeee34859e5bf8ce86f06cbdad33412518701bd"
         }
       },
       "project_root": null,
@@ -217,7 +217,7 @@
         },
         "source_id": "aider-chat-history",
         "adapter_id": "aider",
-        "adapter_version": "1.1.0",
+        "adapter_version": "1.2.0",
         "source_path": "etl-sandbox/.aider.chat.history.md",
         "file_identity": "synthetic:etl-sandbox/.aider.chat.history.md",
         "generation": 1,
@@ -225,7 +225,7 @@
           "revision": 1,
           "offset": 1498,
           "records": 13,
-          "digest": "5bcf2824bec1b1979c3ee2ea08641c6ed16837ce0dfc17c893869b35b8d23e44"
+          "digest": "3ceabcd134e5d4713bcb215b0eeee34859e5bf8ce86f06cbdad33412518701bd"
         }
       },
       "project_root": null,

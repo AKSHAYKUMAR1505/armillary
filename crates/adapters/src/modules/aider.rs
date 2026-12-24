@@ -31,7 +31,7 @@ use crate::model::{
     Usage, UsageObservation, UsageSemantics,
 };
 use crate::readers::jsonl::ReaderError;
-use chrono::NaiveDateTime;
+use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use serde_json::json;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -109,6 +109,9 @@ pub fn parse_batches(
         }
         let sessions = parse_history(adapter, &provenance, content);
         provenance.checkpoint.records = sessions.iter().map(|s| s.messages.len() as u64).sum();
+        // The same file has other times once the computer is in another time zone.
+        let starts = format!("{:?}", sessions.iter().map(|s| s.session.started_at).collect::<Vec<_>>());
+        super::shared::fold_digest(&mut provenance.checkpoint.digest, &crate::boundary::digest(starts.as_bytes()));
         let sessions = sessions
             .into_iter()
             .map(|mut s| {
@@ -158,11 +161,26 @@ fn parse_history(
     sessions
 }
 
-fn parse_timestamp(date_str: &str) -> Option<i64> {
-    // Aider writes local wall-clock time without a zone; it is read as UTC (unknown offset).
-    NaiveDateTime::parse_from_str(date_str.trim(), "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .map(|dt| dt.and_utc().timestamp_millis())
+/// Aider writes the wall-clock time of the computer and no zone. The computer that reads the history is the
+/// one that wrote it, or the best guess. A fixture is not from a computer, so its times are UTC.
+fn parse_timestamp(date_str: &str, provenance: &SourceProvenance) -> Option<i64> {
+    let time = NaiveDateTime::parse_from_str(date_str.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    if provenance.store.canonical_root.starts_with("fixture://") {
+        return Some(time.and_utc().timestamp_millis());
+    }
+    Some(wall_clock_millis(&Local, time))
+}
+
+/// The hour that comes twice when summer time ends is taken as the first of the two. The hour that is left
+/// out in spring cannot have been written by a clock that was right; it is read as if the clock had not
+/// been changed yet.
+fn wall_clock_millis<Z: TimeZone>(zone: &Z, time: NaiveDateTime) -> i64 {
+    let hour = chrono::Duration::hours(1);
+    if let Some(found) = zone.from_local_datetime(&time).earliest() {
+        return found.timestamp_millis();
+    }
+    let before = zone.from_local_datetime(&(time - hour)).earliest().map(|t| t.timestamp_millis());
+    before.map_or_else(|| Utc.from_utc_datetime(&time).timestamp_millis(), |t| t + hour.num_milliseconds())
 }
 
 /// "8.1k" -> 8100, "640" -> 640, "12k" -> 12000 (aider's format_tokens rounds above 1000).
@@ -297,7 +315,7 @@ fn build_session(
     seen: &mut Vec<String>,
 ) -> Option<NormalizedSession> {
     let date_part = date_part.trim();
-    let started_at = parse_timestamp(date_part);
+    let started_at = parse_timestamp(date_part, provenance);
     // A session is identified by its file and start time: two repositories can start a session in
     // the same second, and one file can restart within a second.
     let mut native_id = format!("{}#{}", provenance.source_path, date_part);
@@ -501,4 +519,57 @@ fn parse_assistant_blocks(text: &str, source_key: &str, seq: u32) -> Vec<Content
     }
     flush_prose(&mut prose, &mut blocks);
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{FixedOffset, LocalResult, NaiveDate};
+
+    /// Berlin in 2026: summer time from 29 March, 01:00 UTC, to 25 October, 01:00 UTC.
+    #[derive(Clone)]
+    struct Berlin;
+    impl Berlin {
+        fn hours(time: &NaiveDateTime) -> i32 {
+            let day = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap().and_hms_opt(1, 0, 0).unwrap();
+            if (day(3, 29)..day(10, 25)).contains(time) { 2 } else { 1 }
+        }
+    }
+    impl TimeZone for Berlin {
+        type Offset = FixedOffset;
+        fn from_offset(_: &FixedOffset) -> Self {
+            Berlin
+        }
+        fn offset_from_local_date(&self, _: &NaiveDate) -> LocalResult<FixedOffset> {
+            LocalResult::None
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<FixedOffset> {
+            let fits = |h: i32| Berlin::hours(&(*local - chrono::Duration::hours(h.into()))) == h;
+            let east = |h: i32| FixedOffset::east_opt(h * 3600).unwrap();
+            match (fits(2), fits(1)) {
+                (true, true) => LocalResult::Ambiguous(east(2), east(1)),
+                (true, false) => LocalResult::Single(east(2)),
+                (false, true) => LocalResult::Single(east(1)),
+                (false, false) => LocalResult::None,
+            }
+        }
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+            FixedOffset::east_opt(3600).unwrap()
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            FixedOffset::east_opt(Berlin::hours(utc) * 3600).unwrap()
+        }
+    }
+
+    #[test]
+    fn wall_clock_times_follow_summer_time() {
+        let utc = |s: &str| {
+            let time = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
+            Utc.timestamp_millis_opt(wall_clock_millis(&Berlin, time)).unwrap().format("%Y-%m-%d %H:%M:%S").to_string()
+        };
+        assert_eq!(utc("2026-01-10 09:30:00"), "2026-01-10 08:30:00");
+        assert_eq!(utc("2026-07-01 00:30:00"), "2026-06-30 22:30:00");
+        assert_eq!(utc("2026-10-25 02:30:00"), "2026-10-25 00:30:00", "this time comes twice");
+        assert_eq!(utc("2026-03-29 02:30:00"), "2026-03-29 01:30:00", "this time does not exist");
+    }
 }
