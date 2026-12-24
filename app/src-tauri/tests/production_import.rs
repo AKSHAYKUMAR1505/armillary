@@ -1104,3 +1104,56 @@ fn aider_sessions_start_at_the_local_time_of_the_computer() {
         .collect();
     assert_eq!(started, expected);
 }
+
+/// Claude Code 2.0 wrote a subagent's transcript beside the session's: agent-<id>.jsonl, with the id of the
+/// session in `sessionId`. The name can sort before the one of the session, which was refused then.
+#[test]
+fn a_claude_subagent_does_not_take_the_place_of_its_session() {
+    let lab = Lab::empty("claude-code");
+    let line = |id: &str| CLAUDE_USER.replace("SESSION", "f0").replace("ID", id);
+    let side = line("a1").replacen('{', r#"{"isSidechain":true,"agentId":"7c1","#, 1);
+    lab.write(".claude/projects/app/agent-7c1.jsonl", &[&side]);
+    lab.write(".claude/projects/app/f0.jsonl", &[&line("1"), &line("2")]);
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        let counts: Vec<_> = lab.sessions().into_iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(counts, [("7c1".to_string(), 1), ("f0".to_string(), 2)]);
+    }
+    let page = lab.archive.sessions_query(&SessionFilter::default()).unwrap();
+    let find = |id: &str| page.items.iter().find(|s| s.native_id.as_deref() == Some(id)).unwrap();
+    assert_eq!(find("7c1").parent_id.as_ref(), Some(&find("f0").id));
+}
+
+/// A database that is damaged can still give some of its rows, and they are not the whole history.
+#[test]
+fn a_damaged_database_takes_nothing_from_its_sessions() {
+    let mut wrong = Vec::new();
+    for agent in ["crush", "cursor-cli", "goose", "hermes-agent-cli", "opencode"] {
+        let lab = Lab::staged(agent);
+        assert_eq!(lab.import(), [""; 0], "{agent}");
+        let before = lab.sessions();
+        let name = match agent {
+            "crush" => "crush.db",
+            "cursor-cli" => "store.db",
+            "goose" => ".sqlite",
+            "hermes-agent-cli" => "state.db",
+            _ => "opencode.db",
+        };
+        let path = history_file(&lab, name);
+        let whole = fs::read(&path).unwrap();
+        // The first page says where the tables are. The pages after it are lost.
+        let mut damaged = whole.clone();
+        damaged[4096..].fill(0);
+        fs::write(&path, damaged).unwrap();
+        let problems = lab.import();
+        if problems.is_empty() || lab.sessions() != before {
+            wrong.push(format!("{agent}: {before:?} became {:?}, {problems:?}", lab.sessions()));
+        }
+        fs::write(&path, &whole).unwrap();
+        let problems = lab.import();
+        if !problems.is_empty() || lab.sessions() != before {
+            wrong.push(format!("{agent}, whole again: {:?}, {problems:?}", lab.sessions()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

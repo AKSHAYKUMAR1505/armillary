@@ -1,0 +1,40 @@
+//! A newer importer can find that a file is about another session than the older one took it for.
+
+mod common;
+
+use common::*;
+use orrery_archive::*;
+
+#[test]
+fn a_newer_reading_of_the_same_file_drops_the_session_it_does_not_find() {
+    let archive = archive();
+    let old = batch(2, 1, "p");
+    archive.import_batch(&old).unwrap();
+    let mut new = old.clone();
+    new.source.adapter_version = "2".into();
+    new.source.checkpoint.revision = 2;
+    let session = &mut new.sessions[0];
+    session.session.provenance = new.source.clone();
+    session.session.native_id = Some("other".into());
+    session.session.id = stable_session_id(&new.source.store.id, "other");
+    for m in &mut session.messages {
+        m.session_id = session.session.id.clone();
+        m.id = stable_message_id(&m.session_id, m.native_id.as_deref().unwrap());
+    }
+    assert!(archive.import_batch(&new).unwrap().applied);
+    let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+    assert_eq!(page.items.iter().map(|s| s.native_id.as_deref()).collect::<Vec<_>>(), [Some("other")]);
+    assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_file_that_changed_keeps_the_sessions_it_had() {
+    let archive = archive();
+    let old = batch(2, 1, "p");
+    archive.import_batch(&old).unwrap();
+    let mut new = batch(3, 2, "p");
+    new.source.adapter_version = "2".into();
+    new.sessions.clear();
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 1);
+}

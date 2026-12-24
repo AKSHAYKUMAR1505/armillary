@@ -93,6 +93,10 @@ pub struct SessionMappingDef {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub model: Option<String>,
+    /// Where a record says that it is from a subagent, and the subagent's own id. Its transcript is a session
+    /// of its own, whose parent is the one that `id` names.
+    pub subagent_pointer: Option<String>,
+    pub subagent_id: Option<String>,
     /// Read `model` from the first record of this type, for an agent whose header does not name it.
     pub model_match_type: Option<String>,
     pub status: Option<String>,

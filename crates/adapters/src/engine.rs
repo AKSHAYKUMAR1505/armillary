@@ -554,6 +554,15 @@ fn normalize_one(
             }
         }
     }
+    let subagent = s.and_then(|s| {
+        let first = metadata.iter().find(|v| pointer(v, s.id.as_ref()).is_some())?;
+        let is_one = pointer(first, s.subagent_pointer.as_ref()) == Some(&Value::Bool(true));
+        is_one.then(|| string(pointer(first, s.subagent_id.as_ref()))).flatten()
+    });
+    let (native_id, main_session) = match subagent {
+        Some(id) => (Some(id), native_id),
+        None => (native_id, None),
+    };
     let session_id = normalized_session_id(
         &provenance.store.id,
         native_id.as_deref(),
@@ -580,7 +589,7 @@ fn normalize_one(
         } else {
             None
         };
-    let native_parent_id = string(get(s.and_then(|s| s.parent_id.as_ref())));
+    let native_parent_id = main_session.or_else(|| string(get(s.and_then(|s| s.parent_id.as_ref()))));
     let mut messages: Vec<Message> = vec![];
     let mut places = HashMap::new();
     let mut observations = vec![];

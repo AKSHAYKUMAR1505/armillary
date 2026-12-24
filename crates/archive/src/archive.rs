@@ -251,6 +251,7 @@ impl Archive {
             )
             .optional()?;
         let mut new_generation = false;
+        let mut same_bytes = false;
         if let Some((payload, tombstoned)) = &prior {
             let old: SourceProvenance = serde_json::from_str(payload)?;
             let p = &batch.source;
@@ -283,6 +284,9 @@ impl Archive {
                 });
             }
             new_generation = p.generation > old.generation;
+            same_bytes = !new_generation
+                && p.adapter_version != old.adapter_version
+                && p.checkpoint.digest == old.checkpoint.digest;
             if !new_generation
                 && (p.file_identity != old.file_identity
                     || p.checkpoint.offset < old.checkpoint.offset
@@ -297,6 +301,9 @@ impl Archive {
             }
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
+        }
+        if same_bytes && matches!(batch.mode, ImportMode::Snapshot) {
+            drop_misread_sessions(&tx, &key, batch)?;
         }
         // Sessions whose replaced file still holds every message accepted from the file before it.
         let mut carried_on = BTreeSet::new();
@@ -1076,6 +1083,28 @@ fn renumbered_only(
         }
     }
     Ok(renumbered)
+}
+/// A newer importer reads the same bytes again. A session it does not find in them was never there: the
+/// older importer took a part of another one for it. Absence says so only here, where nothing changed but
+/// the reading, and only for a session that is kept from this file alone.
+fn drop_misread_sessions(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<()> {
+    let mut held = tx.prepare("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
+    let held: Vec<String> = held.query_map(params![key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for id in held.iter().filter(|id| batch.sessions.iter().all(|n| n.session.id != **id)) {
+        let elsewhere: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2)",
+            params![id, key],
+            |r| r.get(0),
+        )?;
+        if elsewhere {
+            continue;
+        }
+        clear_index(tx, id)?;
+        tx.execute("DELETE FROM messages WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", params![id])?;
+    }
+    Ok(())
 }
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {

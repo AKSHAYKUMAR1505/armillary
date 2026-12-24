@@ -115,6 +115,7 @@ pub fn open_sqlite_snapshot(
         .map_err(|e| ReaderError::Parse(format!("SQLite snapshot: {e}")))?;
         conn.pragma_update(None, "query_only", true)
             .map_err(|e| ReaderError::Parse(e.to_string()))?;
+        check_tables(&conn).map_err(|e| ReaderError::Parse(format!("SQLite database is damaged: {e}")))?;
 
         let main = captured[0].as_ref().unwrap();
         let mut checksum_bytes = vec![];
@@ -138,6 +139,24 @@ pub fn open_sqlite_snapshot(
     Err(ReaderError::Changed(
         "SQLite source changed during snapshot; retry".into(),
     ))
+}
+
+/// A damaged database can still give a part of its rows, which must not pass for the whole history. Virtual
+/// tables are left out: they can need a module that only their app has.
+fn check_tables(conn: &Connection) -> Result<(), String> {
+    let find = || -> rusqlite::Result<Vec<String>> {
+        let mut tables = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND rootpage>0")?;
+        let names = tables.query_map([], |r| r.get(0))?.collect();
+        names
+    };
+    for table in find().map_err(|e| e.to_string())? {
+        let sql = format!("PRAGMA quick_check('{}')", table.replace('\'', "''"));
+        let found: String = conn.query_row(&sql, [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if found != "ok" {
+            return Err(format!("table {table} cannot be read"));
+        }
+    }
+    Ok(())
 }
 
 /// Only the private snapshot is opened by SQLite. Source DB, WAL and SHM are

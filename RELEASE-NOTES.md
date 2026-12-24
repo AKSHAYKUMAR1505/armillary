@@ -22,6 +22,8 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **Goose sessions have times and tools.** Goose stores its times without a time zone, so a session had no start and its messages no time. Tool calls and their results were empty messages.
 - **Qwen Code sessions have their messages.** Qwen Code writes messages in the format of the Gemini API, which was not read, so its sessions came in empty.
 - **Aider sessions start at the right time.** Aider writes the local time of the computer. It was read as UTC, so a session was some hours off and could be on the wrong day.
+- **A Claude Code subagent does not take the place of its session.** Claude Code 2.0 kept the transcript of a subagent beside the one of its session and under the same id. The one that sorted first was imported and the other refused, which could be the real session. A subagent is a session of its own now, below the one that started it. Sessions that were taken for each other are put right at the next import.
+- **A damaged database is reported.** The history database of Crush, Cursor CLI, Goose, Hermes Agent CLI or OpenCode could be damaged, and the import said nothing.
 
 ## What changed since 0.1.1
 

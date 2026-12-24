@@ -162,8 +162,10 @@ fn parse_chat_dir(
         let opened = open_sqlite_snapshot(boundary, dp);
         if let Err(e) = &opened {
             // R2-RC-4: an unreadable or changing store (or its WAL) fails this chat loudly
-            // instead of importing the main file alone and reporting success.
-            let rel = dp.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+            // instead of importing the main file alone and reporting success. A damaged store is reported
+            // under the file the chat is imported under, so that goes away once it can be read again.
+            let damaged = matches!(e, crate::readers::jsonl::ReaderError::Parse(_));
+            let rel = primary_file.filter(|_| damaged).unwrap_or(dp).strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
             return Some((super::shared::failed_file_batch(adapter, source, context, &rel, e), None));
         }
         if let Ok(safe_db) = opened {
