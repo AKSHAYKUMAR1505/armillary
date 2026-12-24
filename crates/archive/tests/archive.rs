@@ -381,6 +381,45 @@ fn fallback_batch(seqs: &[u32], generation: u64, revision: u64) -> ImportBatch {
     b
 }
 
+/// An agent that saves by writing a new file and renaming it, or a copy brought back by a backup, gives
+/// the same transcript a new file identity. Its messages have not changed, so it goes on where it was.
+#[test]
+fn a_replaced_file_with_the_same_messages_goes_on() {
+    let a = archive();
+    let mut gen1 = fallback_batch(&[1, 2, 3], 1, 1);
+    let usage = |generation: u64, n: u32| {
+        let key = gen1.source.key();
+        let id = &gen1.sessions[0].session.id;
+        Usage::from_observations(
+            (1..=n)
+                .map(|record| UsageObservation {
+                    event_id: normalized_usage_id(id, None, &key, generation, record),
+                    semantics: UsageSemantics::Delta,
+                    input_tokens: Some(10),
+                    output_tokens: Some(1),
+                    at: None,
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let (first, second) = (usage(1, 3), usage(2, 4));
+    gen1.sessions[0].session.usage = first;
+    a.import_batch(&gen1).unwrap();
+    let mut gen2 = fallback_batch(&[1, 2, 3, 4], 2, 1);
+    gen2.sessions[0].session.usage = second;
+
+    let outcome = a.import_batch(&gen2).unwrap();
+    assert!(outcome.applied, "{outcome:?}");
+    let session_id = &gen2.sessions[0].session.id;
+    assert_eq!(a.session_messages(session_id).unwrap(), gen2.sessions[0].messages);
+    assert_eq!(a.search("canary2", &SearchFilter::default()).unwrap().len(), 1);
+    assert_eq!(a.get_session(session_id).unwrap().unwrap().usage.input_tokens, Some(40), "each count once");
+    assert_eq!(a.diagnostics(&gen2.source.key()).unwrap(), vec![]);
+    // The same file once more changes nothing and is not an error.
+    assert_eq!(a.import_batch(&gen2).unwrap().reason.as_deref(), Some("replay"));
+}
+
 #[test]
 fn new_generation_with_conflicting_fallback_ids_is_refused_cleanly() {
     let a = archive();
@@ -394,8 +433,9 @@ fn new_generation_with_conflicting_fallback_ids_is_refused_cleanly() {
     let search_before = a.search("canary2", &SearchFilter::default()).unwrap();
     assert_eq!(search_before.len(), 1);
 
-    // Same records, new generation: every fallback id changes but the seqs repeat.
-    let gen2 = fallback_batch(&[1, 2, 3], 2, 1);
+    // Another message at the first seq, new generation: every fallback id changes but the seqs repeat.
+    let mut gen2 = fallback_batch(&[1, 2, 3], 2, 1);
+    gen2.sessions[0].messages[0].role = "tool".into();
     assert_ne!(gen2.sessions[0].messages[0].id, gen1.sessions[0].messages[0].id);
     let outcome = a
         .import_batch(&gen2)
