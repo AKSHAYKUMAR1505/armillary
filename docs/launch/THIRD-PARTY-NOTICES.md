@@ -6,6 +6,8 @@ Armillary itself is released under the MIT licence (see the LICENSE file in the 
 
 Generated on 2026-11-02 from the files on the build machine, with no network access and nothing installed.
 
+Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed.
+
 - Rust crates come from `cargo tree --offline --locked -e normal --target aarch64-apple-darwin --features tauri/custom-protocol` on `app/src-tauri` (the same manifest, target and feature `tools/build-release.sh` builds the app with), resolved against `app/src-tauri/Cargo.lock`. Each crate's licence files were read from the local cargo cache. Build-only and test-only crates are left out because they are not part of the app. Crates that only run while compiling (procedural macros) are listed anyway, to be safe.
 - JavaScript packages come from the committed `package-lock.json`, followed from the runtime `dependencies` of the app and of the `design` and `ui` workspace packages. Development tools (Vite, TypeScript, test runners) are not shipped and not listed. The app's `vite.config.ts` merges every copy of React into the single root copy, so only that copy is listed. Licence files were read from the installed `node_modules`.
 - Font licences come from the licence files in `design/fonts` (checksums in `design/FONTS.md`).
@@ -235,7 +237,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014, Kang Seonghoon.
 
-### cookie 0.18.2 (Rust crate)
+### cookie 0.18.3 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -605,7 +607,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2017 The foreign-types Developers
 
-### form_urlencoded 1.2.2 (Rust crate)
+### form_urlencoded 1.2.3 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -870,7 +872,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) The Rust Project Developers
 
-### libsqlite3-sys 0.38.2 (Rust crate)
+### libsqlite3-sys 0.40.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1274,7 +1276,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Copyright notices from its licence files:
   - Copyright (c) 2014 The Rust Project Developers
 
-### rusqlite 0.40.2 (Rust crate)
+### rusqlite 0.43.0 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1289,7 +1291,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/rust-lang/rustc-hash
 - No copyright line in its licence files. The package lists its authors as The Rust Project Developers.
 
-### rustix 1.1.5 (Rust crate)
+### rustix 1.1.6 (Rust crate)
 
 - Declared licence: `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`
 - Used under: MIT
@@ -1648,7 +1650,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/dtolnay/thiserror
 - No copyright line in its licence files. The package lists its authors as David Tolnay.
 
-### thiserror 2.0.12 (Rust crate)
+### thiserror 2.0.21 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -1662,7 +1664,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Source: https://github.com/dtolnay/thiserror
 - No copyright line in its licence files. The package lists its authors as David Tolnay.
 
-### thiserror-impl 2.0.12 (Rust crate)
+### thiserror-impl 2.0.21 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -1702,7 +1704,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright © 2020-2024 Unicode, Inc.
 - Full licence text: [text cde87abe221f](#text-cde87abe221f)
 
-### tokio 1.53.2 (Rust crate)
+### tokio 1.53.3 (Rust crate)
 
 - Declared licence: `MIT`
 - Used under: MIT
@@ -1804,7 +1806,7 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
   - Copyright © 1991-2023 Unicode, Inc.
 - Full licence texts: [text 85ad950cce87](#text-85ad950cce87), [text 30fefc3a7d6a](#text-30fefc3a7d6a), [text 361d79129578](#text-361d79129578)
 
-### url 2.5.8 (Rust crate)
+### url 2.5.9 (Rust crate)
 
 - Declared licence: `MIT OR Apache-2.0`
 - Used under: MIT
@@ -3902,7 +3904,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 ### Text fde2a68c47d2
 
-<a id="text-fde2a68c47d2"></a>Used by: rustix 1.1.5 (COPYRIGHT)
+<a id="text-fde2a68c47d2"></a>Used by: rustix 1.1.6 (COPYRIGHT)
 
 ```text
 Short version for non-lawyers:
