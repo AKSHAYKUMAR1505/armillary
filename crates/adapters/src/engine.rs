@@ -9,7 +9,7 @@ use crate::readers::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -541,19 +541,7 @@ fn normalize_one(
     records: &[Value],
 ) -> Result<NormalizedSession, ReaderError> {
     let s = mapping.session.as_ref();
-    let metadata: Vec<_> = meta
-        .iter()
-        .filter(|v| {
-            s.is_none_or(|s| {
-                filter(
-                    v,
-                    s.meta_filter_pointer.as_ref(),
-                    s.meta_filter_value.as_ref(),
-                )
-            })
-        })
-        .take(if s.and_then(|s| s.first_header_only) == Some(true) { 1 } else { usize::MAX })
-        .collect();
+    let metadata = headers(meta, s);
     let get = |p: Option<&String>| metadata.iter().find_map(|v| pointer(v, p));
     let native_id = string(get(s.and_then(|s| s.id.as_ref())));
     // A file declaring multiple native sessions needs an explicit grouping module.
@@ -566,6 +554,15 @@ fn normalize_one(
             }
         }
     }
+    let subagent = s.and_then(|s| {
+        let first = metadata.iter().find(|v| pointer(v, s.id.as_ref()).is_some())?;
+        let is_one = pointer(first, s.subagent_pointer.as_ref()) == Some(&Value::Bool(true));
+        is_one.then(|| string(pointer(first, s.subagent_id.as_ref()))).flatten()
+    });
+    let (native_id, main_session) = match subagent {
+        Some(id) => (Some(id), native_id),
+        None => (native_id, None),
+    };
     let session_id = normalized_session_id(
         &provenance.store.id,
         native_id.as_deref(),
@@ -592,8 +589,9 @@ fn normalize_one(
         } else {
             None
         };
-    let native_parent_id = string(get(s.and_then(|s| s.parent_id.as_ref())));
-    let mut messages = vec![];
+    let native_parent_id = main_session.or_else(|| string(get(s.and_then(|s| s.parent_id.as_ref()))));
+    let mut messages: Vec<Message> = vec![];
+    let mut places = HashMap::new();
     let mut observations = vec![];
     let mut mapped_usage = BTreeMap::new();
     if let Some(s) = s {
@@ -614,18 +612,15 @@ fn normalize_one(
         if index >= MAX_SOURCE_RECORDS {
             return Err(ReaderError::Limit("too many records".into()));
         }
-        let m = r.and_then(|r| r.messages.as_ref());
-        let tc = r.and_then(|r| r.tool_calls.as_ref());
-        let native_event = string(m.and_then(|m| pointer(record, m.native_id_pointer.as_ref())));
-        let key = native_event
-            .clone()
-            .unwrap_or_else(|| format!("{}:record:{}", provenance.key(), index + 1));
-        let at = time(
-            m.and_then(|m| pointer(record, m.timestamp_pointer.as_ref()))
-                .or_else(|| record.get("timestamp"))
-                .or_else(|| record.pointer("/payload/timestamp")),
-            m.and_then(|m| m.timestamp_format.as_deref()),
+        let first = read_shape(
+            record,
+            r,
+            r.and_then(|r| r.messages.as_ref()),
+            r.and_then(|r| r.tool_calls.as_ref()),
+            provenance,
+            index,
         )?;
+        let (native_event, at) = (first.native_event.clone(), first.at);
         if started_at.is_none() {
             started_at = at;
         }
@@ -646,69 +641,50 @@ fn normalize_one(
             ended_at = at;
             status = "done".into();
         }
-        let tool_mapping = tc.filter(|tc| record_matches(record, r, tc.match_type.as_ref()));
-        let message_mapping = m.filter(|m| record_matches(record, r, m.match_type.as_ref()));
-        let role = message_mapping.and_then(|m| {
-            string(pointer(record, m.role_pointer.as_ref())).or_else(|| {
-                let t = pointer(record, m.item_type_pointer.as_ref())?.as_str()?;
-                m.role_map.as_ref()?.get(t).cloned()
-            })
-        });
-        let mut blocks = vec![];
-        if let Some(m) = message_mapping.filter(|_| role.is_some()) {
-            let primary = pointer(record, m.text_pointer.as_ref());
-            let text = primary
-                .filter(|v| !v.is_null() && v.as_str() != Some(""))
-                .or_else(|| pointer(record, m.fallback_text_pointer.as_ref()));
-            if let Some(text) = text {
-                blocks.extend(content_blocks(
-                    text,
-                    m.text_transform.as_deref(),
-                    tool_mapping,
-                    &key,
-                )?);
+        let mut shape = first;
+        for other in r.iter().flat_map(|r| &r.alternatives) {
+            if !shape.blocks.is_empty() {
+                break;
             }
+            shape = read_shape(record, r, other.messages.as_ref(), other.tool_calls.as_ref(), provenance, index)?;
         }
-        if let Some(tc) = tool_mapping {
-            if tc.content_array_pointer != message_mapping.and_then(|m| m.text_pointer.clone())
-                || role.is_none()
-            {
-                if let Some(Value::Array(a)) = pointer(record, tc.content_array_pointer.as_ref()) {
-                    for (i, item) in a.iter().enumerate() {
-                        if let Some(b) = tool_block(item, tc, &format!("{key}:block:{i}"), true)? {
-                            push_tool(&mut blocks, b, item, tc);
-                        }
-                    }
-                }
-            }
-            if tc.item_type_pointer.is_some() {
-                if let Some(b) = tool_block(record, tc, &key, false)? {
-                    push_tool(&mut blocks, b, record, tc);
-                }
-            }
-        }
-        if !blocks.is_empty() {
-            messages.push(Message {
+        if !shape.blocks.is_empty() {
+            let message = Message {
                 id: normalized_message_id(
                     &session_id,
-                    native_event.as_deref(),
+                    shape.native_event.as_deref(),
                     &provenance.key(),
                     provenance.generation,
                     (index + 1) as u32,
                 ),
                 session_id: session_id.clone(),
-                native_id: native_event.clone(),
+                native_id: shape.native_event,
                 seq: (index + 1) as u32,
-                role: role.unwrap_or_else(|| {
-                    if matches!(blocks[0], ContentBlock::ToolResult { .. }) {
+                role: shape.role.unwrap_or_else(|| {
+                    if matches!(shape.blocks[0], ContentBlock::ToolResult { .. }) {
                         "tool".into()
                     } else {
                         "assistant".into()
                     }
                 }),
-                at,
-                blocks,
+                at: shape.at,
+                blocks: shape.blocks,
+            };
+            // A message that is in the file again stays where it began. Two different messages with one
+            // id are still refused, unless the agent is known to save each change of a message.
+            let last_wins = r.and_then(|r| r.messages.as_ref()).is_some_and(|m| m.last_version_wins);
+            let earlier = message.native_id.clone().and_then(|id| match places.entry(id) {
+                Entry::Occupied(place) => Some(*place.get()),
+                Entry::Vacant(place) => {
+                    place.insert(messages.len());
+                    None
+                }
             });
+            match earlier.and_then(|i| messages.get_mut(i)) {
+                Some(kept) if last_wins => kept.blocks = message.blocks,
+                Some(kept) if kept.role == message.role && kept.blocks == message.blocks => {}
+                _ => messages.push(message),
+            }
         }
         if let Some(u) = r.and_then(|r| r.usage.as_ref()).filter(|u| {
             record_matches(record, r, u.match_type.as_ref())
@@ -763,7 +739,7 @@ fn normalize_one(
                     .any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. }))
         })
         .count() as u32;
-    Ok(NormalizedSession {
+    let mut normalized = NormalizedSession {
         session: Session {
             id: session_id,
             agent_id: adapter.id.clone(),
@@ -774,7 +750,12 @@ fn normalize_one(
             title: string(get(s.and_then(|s| s.title.as_ref()))),
             started_at,
             ended_at,
-            model: string(get(s.and_then(|s| s.model.as_ref()))),
+            model: string(get(s.and_then(|s| s.model.as_ref()))).or_else(|| {
+                let (s, r) = (s?, r?);
+                let kind = s.model_match_type.as_ref()?;
+                let named = records.iter().filter(|v| record_matches(v, Some(r), Some(kind)));
+                named.into_iter().find_map(|v| string(pointer(v, s.model.as_ref())))
+            }),
             status,
             completion,
             turns,
@@ -785,7 +766,92 @@ fn normalize_one(
             native_parent_id,
         },
         messages,
-    })
+    };
+    crate::modules::drop_impossible_end(&mut normalized.session);
+    Ok(normalized)
+}
+/// The records that describe the session itself.
+fn headers<'a>(meta: &'a [Value], s: Option<&SessionMappingDef>) -> Vec<&'a Value> {
+    meta.iter()
+        .filter(|v| {
+            s.is_none_or(|s| {
+                filter(
+                    v,
+                    s.meta_filter_pointer.as_ref(),
+                    s.meta_filter_value.as_ref(),
+                )
+            })
+        })
+        .take(if s.and_then(|s| s.first_header_only) == Some(true) { 1 } else { usize::MAX })
+        .collect()
+}
+/// One record read through one message and tool mapping. No blocks: the mapping does not describe it.
+struct Shape {
+    native_event: Option<String>,
+    at: Option<i64>,
+    role: Option<String>,
+    blocks: Vec<ContentBlock>,
+}
+fn read_shape(
+    record: &Value,
+    r: Option<&RecordsMappingDef>,
+    m: Option<&MessagesMappingDef>,
+    tc: Option<&ToolCallsMappingDef>,
+    provenance: &SourceProvenance,
+    index: usize,
+) -> Result<Shape, ReaderError> {
+    let native_event = string(m.and_then(|m| pointer(record, m.native_id_pointer.as_ref())));
+    let key = native_event
+        .clone()
+        .unwrap_or_else(|| format!("{}:record:{}", provenance.key(), index + 1));
+    let at = time(
+        m.and_then(|m| pointer(record, m.timestamp_pointer.as_ref()))
+            .or_else(|| record.get("timestamp"))
+            .or_else(|| record.pointer("/payload/timestamp")),
+        m.and_then(|m| m.timestamp_format.as_deref()),
+    )?;
+    let tool_mapping = tc.filter(|tc| record_matches(record, r, tc.match_type.as_ref()));
+    let message_mapping = m.filter(|m| record_matches(record, r, m.match_type.as_ref()));
+    let role = message_mapping.and_then(|m| {
+        string(pointer(record, m.role_pointer.as_ref())).or_else(|| {
+            let t = pointer(record, m.item_type_pointer.as_ref())?.as_str()?;
+            m.role_map.as_ref()?.get(t).cloned()
+        })
+    });
+    let mut blocks = vec![];
+    if let Some(m) = message_mapping.filter(|_| role.is_some()) {
+        let primary = pointer(record, m.text_pointer.as_ref());
+        let text = primary
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            .or_else(|| pointer(record, m.fallback_text_pointer.as_ref()));
+        if let Some(text) = text {
+            blocks.extend(content_blocks(
+                text,
+                m.text_transform.as_deref(),
+                tool_mapping,
+                &key,
+            )?);
+        }
+    }
+    if let Some(tc) = tool_mapping {
+        if tc.content_array_pointer != message_mapping.and_then(|m| m.text_pointer.clone())
+            || role.is_none()
+        {
+            if let Some(Value::Array(a)) = pointer(record, tc.content_array_pointer.as_ref()) {
+                for (i, item) in a.iter().enumerate() {
+                    if let Some(b) = tool_block(item, tc, &format!("{key}:block:{i}"), true)? {
+                        push_tool(&mut blocks, b, item, tc);
+                    }
+                }
+            }
+        }
+        if tc.item_type_pointer.is_some() {
+            if let Some(b) = tool_block(record, tc, &key, false)? {
+                push_tool(&mut blocks, b, record, tc);
+            }
+        }
+    }
+    Ok(Shape { native_event, at, role, blocks })
 }
 fn content_blocks(
     v: &Value,
@@ -810,9 +876,18 @@ fn content_blocks(
                     blocks.push(ContentBlock::Text { text: text.into() });
                     continue;
                 }
+                if let Some(half) = (transform == Some("gemini_parts")).then(|| gemini_tool(v)).flatten() {
+                    blocks.push(half);
+                    continue;
+                }
+                if let Some(part) = gemini_part(v) {
+                    blocks.extend(part);
+                    continue;
+                }
                 let kind = v.get("type").and_then(Value::as_str).unwrap_or("text");
                 match kind {
-                    "text" | "input_text" | "output_text" => {
+                    // Codex names it "Text" in the items of an assistant message.
+                    "text" | "Text" | "input_text" | "output_text" => {
                         if let Some(text) = v.get("text").and_then(Value::as_str) {
                             blocks.push(ContentBlock::Text { text: text.into() });
                         } else {
@@ -833,9 +908,11 @@ fn content_blocks(
                     // only encrypted data: neither becomes a transcript block.
                     "thinking" | "redacted_thinking" => {}
                     // Images and documents keep references only; inline base64 data is never stored.
-                    "image" | "document" => blocks.push(ContentBlock::Attachment {
+                    // A Codex user attaches the kinds after "document", mostly by path.
+                    "image" | "document" | "local_image" | "audio" | "local_audio" | "skill" | "mention" => blocks.push(ContentBlock::Attachment {
                         reference: v
                             .pointer("/source/url")
+                            .or_else(|| v.get("path"))
                             .and_then(Value::as_str)
                             .unwrap_or(if kind == "image" {
                                 "inline image"
@@ -870,6 +947,44 @@ fn content_blocks(
             "mapped text shape does not match text_transform".into(),
         )),
     }
+}
+/// The halves of a tool call in the parts of a Gemini API message, for an agent that keeps them only there.
+fn gemini_tool(v: &Value) -> Option<ContentBlock> {
+    let half = v.get("functionCall").or_else(|| v.get("functionResponse"))?;
+    let name = string(half.get("name"))?;
+    let native_id = string(half.get("id"));
+    let call_id = native_id.clone().unwrap_or_else(|| name.clone());
+    if v.get("functionResponse").is_some() {
+        let output = half.get("response").cloned().unwrap_or(Value::Null);
+        let is_error = output.get("error").map(|_| true);
+        return Some(ContentBlock::ToolResult { call_id, output, is_error });
+    }
+    let input = half.get("args").cloned().unwrap_or(Value::Null);
+    let files = ["file_path", "absolute_path", "path"].iter().find_map(|key| string(input.get(key)));
+    Some(ContentBlock::ToolCall { call_id, native_id, name, input, files: files.into_iter().collect() })
+}
+/// A part of a Gemini message that is not text. It has no `type`, only one field with its content:
+/// https://ai.google.dev/api/caching#Part. Gemini CLI has the halves of a tool call in `toolCalls` too, so
+/// here they are left out.
+fn gemini_part(v: &Value) -> Option<Option<ContentBlock>> {
+    if v.get("type").is_none() && v.get("thought") == Some(&Value::Bool(true)) {
+        return Some(None);
+    }
+    if v.get("type").is_some() || v.get("text").is_some() {
+        return None;
+    }
+    if v.get("functionCall").is_some() || v.get("functionResponse").is_some() {
+        return Some(None);
+    }
+    let file = v.get("inlineData").or_else(|| v.get("fileData"))?;
+    let mime_type = file.get("mimeType").and_then(Value::as_str);
+    let kind = if mime_type.is_some_and(|m| m.starts_with("image/")) { "image" } else { "document" };
+    let reference = file.get("fileUri").and_then(Value::as_str);
+    Some(Some(ContentBlock::Attachment {
+        reference: reference.map_or_else(|| format!("inline {kind}"), str::to_owned),
+        mime_type: mime_type.map(str::to_owned),
+        label: Some(kind.into()),
+    }))
 }
 fn tool_block(
     v: &Value,

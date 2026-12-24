@@ -15,23 +15,88 @@ use crate::modules::{extract_files_from_value, table_columns, table_exists};
 use crate::readers::jsonl::ReaderError;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
+/// OpenCode 2 has tables of its own. The ones of version 1 stay in the database after the update. OpenCode does
+/// not copy everything into the new ones: a summary loses its message, and an old tool result loses its text. So
+/// a session that is in both keeps its messages of version 1, and the new tables add what came after them: new
+/// messages, and those that version 2 changed after the update.
 pub fn read_from_snapshot(
+    adapter: &AdapterDef,
+    source: &HistorySourceDef,
+    provenance: &SourceProvenance,
+    conn: &Connection,
+) -> Result<Vec<NormalizedSession>, ReaderError> {
+    let mut sessions = Vec::new();
+    if table_exists(conn, "session_v2") {
+        sessions = read_tables(adapter, source, provenance, conn, "session_v2")?;
+    }
+    if let Some(table) = ["session", "sessions"].into_iter().find(|t| table_exists(conn, t)) {
+        let changed = if sessions.is_empty() { HashSet::new() } else { changed_messages(conn)? };
+        for old in read_tables(adapter, source, provenance, conn, table)? {
+            match sessions.iter_mut().find(|new| new.session.id == old.session.id) {
+                Some(new) => add_newer_messages(new, old, &changed),
+                None => sessions.push(old),
+            }
+        }
+    }
+    Ok(sessions)
+}
+
+/// The ids of the messages that were written in version 2 later than everything the session has in the tables of
+/// version 1. The update copies the old times, so these are the ones that changed or came after it.
+fn changed_messages(conn: &Connection) -> Result<HashSet<String>, ReaderError> {
+    let has = |table: &str, columns: &[&str]| {
+        let found = table_columns(conn, table);
+        columns.iter().all(|c| found.contains(*c))
+    };
+    if !has("session_message", &["id", "session_id", "time_updated"]) || !has("message", &["session_id", "time_updated"]) {
+        return Ok(HashSet::new());
+    }
+    let mut old = "SELECT session_id, time_updated FROM message".to_string();
+    if has("part", &["session_id", "time_updated"]) {
+        old.push_str(" UNION ALL SELECT session_id, time_updated FROM part");
+    }
+    let failed = |e: rusqlite::Error| ReaderError::Parse(e.to_string());
+    let mut rows = conn.prepare(&format!(
+        "SELECT m.id FROM session_message m
+         JOIN (SELECT session_id, max(time_updated) AS last FROM ({old}) GROUP BY session_id) o ON o.session_id = m.session_id
+         WHERE m.time_updated > o.last"
+    )).map_err(failed)?;
+    let ids = rows.query_map([], |row| row.get(0)).map_err(failed)?;
+    ids.collect::<Result<_, _>>().map_err(failed)
+}
+
+fn add_newer_messages(new: &mut NormalizedSession, old: NormalizedSession, changed: &HashSet<String>) {
+    let places: HashMap<String, usize> = old.messages.iter().enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
+    for message in std::mem::replace(&mut new.messages, old.messages) {
+        match places.get(&message.id) {
+            None => new.messages.push(message),
+            Some(place) if message.native_id.as_ref().is_some_and(|id| changed.contains(id)) => new.messages[*place] = message,
+            Some(_) => {}
+        }
+    }
+    for (index, message) in new.messages.iter_mut().enumerate() {
+        message.seq = index as u32 + 1;
+    }
+    new.session.turns = count_turns(&new.messages);
+}
+
+/// The messages in which the user wrote something.
+fn count_turns(messages: &[Message]) -> u32 {
+    let wrote = |m: &&Message| {
+        m.role == "user" && m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. }))
+    };
+    messages.iter().filter(wrote).count() as u32
+}
+
+fn read_tables(
     adapter: &AdapterDef,
     _source: &HistorySourceDef,
     provenance: &SourceProvenance,
     conn: &Connection,
+    session_table: &str,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
-    let session_table = if table_exists(conn, "session") {
-        "session"
-    } else if table_exists(conn, "sessions") {
-        "sessions"
-    } else if table_exists(conn, "session_v2") {
-        "session_v2"
-    } else {
-        return Ok(Vec::new());
-    };
-
     let session_cols = table_columns(conn, session_table);
     if !session_cols.contains("id") {
         return Ok(Vec::new());
@@ -164,7 +229,10 @@ pub fn read_from_snapshot(
         })
         .map_err(|e| ReaderError::Parse(e.to_string()))?;
 
-    let message_table = if table_exists(conn, "message") {
+    let is_v2 = session_table == "session_v2" && table_exists(conn, "session_message");
+    let message_table = if is_v2 {
+        None
+    } else if table_exists(conn, "message") {
         Some("message")
     } else if table_exists(conn, "messages") {
         Some("messages")
@@ -223,6 +291,9 @@ pub fn read_from_snapshot(
         });
 
         let mut messages = Vec::new();
+        if is_v2 {
+            messages = read_v2_messages(conn, &raw_id, &session_id, provenance);
+        }
 
         if let Some(msg_tbl) = message_table {
             let msg_cols = table_columns(conn, msg_tbl);
@@ -327,6 +398,8 @@ pub fn read_from_snapshot(
                                                         text: t.to_string(),
                                                     });
                                                 }
+                                            } else if p_type == "tool" && p_val.get("tool").is_some() {
+                                                blocks.extend(tool_blocks(&p_val, "callID", "tool"));
                                             } else if p_type == "tool" || p_type == "tool_call" {
                                                 let call_obj =
                                                     p_val.get("call").unwrap_or(&p_val);
@@ -442,15 +515,7 @@ pub fn read_from_snapshot(
             }
         }
 
-        let turns = messages
-            .iter()
-            .filter(|m| {
-                m.role == "user"
-                    && m.blocks.iter().any(|b| {
-                        matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
-                    })
-            })
-            .count() as u32;
+        let turns = count_turns(&messages);
 
         let mut observations = Vec::new();
         if tokens_in.is_some() || tokens_out.is_some() {
@@ -494,6 +559,127 @@ pub fn read_from_snapshot(
     }
 
     Ok(sessions)
+}
+
+/// A tool of an assistant message: the call, and its result once it is done. Both versions of OpenCode keep
+/// the input and the result in `state`; the names of the other two fields differ.
+fn tool_blocks(tool: &Value, id: &str, name: &str) -> Vec<ContentBlock> {
+    let text = |key: &str| tool.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let state = tool.get("state").unwrap_or(&Value::Null);
+    let input = state.get("input").cloned().unwrap_or(Value::Null);
+    let mut files = Vec::new();
+    extract_files_from_value(&input, &mut files);
+    let call_id = text(id);
+    if call_id.is_empty() {
+        return vec![];
+    }
+    let mut blocks = vec![ContentBlock::ToolCall {
+        call_id: call_id.clone(),
+        native_id: Some(call_id.clone()),
+        name: text(name),
+        input,
+        files,
+    }];
+    let output = match state.get("status").and_then(Value::as_str) {
+        Some("completed") => state.get("output").cloned().or_else(|| state.get("content").map(plain)),
+        Some("error") => state.pointer("/error/message").or_else(|| state.get("error")).cloned(),
+        _ => None,
+    };
+    if let Some(output) = output {
+        let is_error = Some(state.get("status").and_then(Value::as_str) == Some("error"));
+        blocks.push(ContentBlock::ToolResult { call_id, output, is_error });
+    }
+    blocks
+}
+
+/// The content of a result as its text when it is only text. Files keep their place in the list.
+fn plain(content: &Value) -> Value {
+    let texts: Option<Vec<&str>> =
+        content.as_array().and_then(|parts| parts.iter().map(|p| p.get("text").and_then(Value::as_str)).collect());
+    texts.map_or_else(|| content.clone(), |texts| Value::String(texts.join("\n")))
+}
+
+/// The messages of an OpenCode 2 session (packages/schema/src/session-message.ts). What a person did not
+/// see as a message (a changed model, a notice to the model, the end of a turn) is left out.
+fn read_v2_messages(
+    conn: &Connection,
+    raw_id: &str,
+    session_id: &str,
+    provenance: &SourceProvenance,
+) -> Vec<Message> {
+    // Newer databases have the content of an assistant message in a table of its own, older ones in `content`.
+    let mut parts = if table_exists(conn, "session_part") {
+        conn.prepare("SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal").ok()
+    } else {
+        None
+    };
+    let Ok(mut rows) = conn
+        .prepare("SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq")
+    else {
+        return vec![];
+    };
+    let Ok(rows) = rows.query_map([raw_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3).ok()))
+    }) else {
+        return vec![];
+    };
+    let mut messages: Vec<Message> = Vec::new();
+    for (id, kind, data, at) in rows.flatten() {
+        let Ok(data) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        let text = |v: &Value| v.get("text").and_then(Value::as_str).map(str::to_owned);
+        let mut blocks: Vec<ContentBlock> = Vec::new();
+        match kind.as_str() {
+            "user" => {
+                blocks.extend(text(&data).filter(|t| !t.is_empty()).map(|text| ContentBlock::Text { text }));
+                for file in data.get("files").and_then(Value::as_array).into_iter().flatten() {
+                    let field = |key: &str| file.get(key).and_then(Value::as_str).map(str::to_owned);
+                    // The file itself is never stored, also not when it is in the address.
+                    let place = field("uri").filter(|u| !u.starts_with("data:"));
+                    blocks.push(ContentBlock::Attachment {
+                        reference: field("name").or(place).unwrap_or_else(|| "inline file".into()),
+                        mime_type: field("mime"),
+                        label: Some("file".into()),
+                    });
+                }
+            }
+            "assistant" => {
+                let mut content: Vec<Value> =
+                    data.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+                if let Some(Ok(found)) = parts.as_mut().map(|p| p.query_map([&id], |r| r.get::<_, String>(0))) {
+                    content.extend(found.flatten().filter_map(|p| serde_json::from_str(&p).ok()));
+                }
+                for part in &content {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text") => blocks.extend(text(part).map(|text| ContentBlock::Text { text })),
+                        Some("tool") => blocks.extend(tool_blocks(part, "id", "name")),
+                        _ => {}
+                    }
+                }
+            }
+            // The summary that takes the place of the earlier messages in the model's context.
+            "compaction" if data.get("status").and_then(Value::as_str) == Some("completed") => {
+                let summary = data.get("summary").and_then(Value::as_str).filter(|t| !t.is_empty());
+                blocks.extend(summary.map(|text| ContentBlock::Text { text: text.into() }));
+            }
+            _ => {}
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        let seq = messages.len() as u32 + 1;
+        messages.push(Message {
+            id: normalized_message_id(session_id, Some(&id), &provenance.key(), provenance.generation, seq),
+            session_id: session_id.to_string(),
+            native_id: Some(id),
+            seq,
+            role: if kind == "compaction" { "assistant".into() } else { kind },
+            at: at.map(normalize_ms),
+            blocks,
+        });
+    }
+    messages
 }
 
 fn normalize_ms(ts: i64) -> i64 {

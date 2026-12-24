@@ -14,15 +14,15 @@
         },
         "source_id": "antigravity-conversations",
         "adapter_id": "antigravity-cli",
-        "adapter_version": "1.0.0",
-        "source_path": "history.jsonl",
-        "file_identity": "synthetic:history.jsonl",
+        "adapter_version": "1.1.0",
+        "source_path": "brain/f8e7d6c5-b4a3-4210-9876-543210fedcba/.system_generated/logs/transcript.jsonl",
+        "file_identity": "synthetic:brain/f8e7d6c5-b4a3-4210-9876-543210fedcba/.system_generated/logs/transcript.jsonl",
         "generation": 1,
         "checkpoint": {
           "revision": 1,
-          "offset": 180,
+          "offset": 457,
           "records": 0,
-          "digest": "616e0795a92ad66c98c5d0a22ae06338ddb739e1958112e4b6a1191f2719f0d2"
+          "digest": "da4613db663ddeaf9e9847d3519bc555cd76e693138742e2d318d7631d7dcbb2"
         }
       },
       "project_root": "/Users/developer/code/ml-pipeline",
@@ -49,7 +49,7 @@
     },
     "messages": [
       {
-        "id": "2219c39d5d5c43341d8d2268c43496bec33b208099658c7376105fb6371e2b19",
+        "id": "ce34a3fcb3f4d05706597ee7d94e3188654bfc1cba821ed8d4b9f6fbf1d23b35",
         "session_id": "10759ca95b97c438b31f589435d9738b9e29a83c5be847c21ea5fdb34241d31c",
         "native_id": null,
         "seq": 1,
@@ -63,7 +63,7 @@
         ]
       },
       {
-        "id": "37e521fc89d4d0095e5c90d85c673fb65ac7fe5d8e5f9ad552a3849da1a723d8",
+        "id": "1e403250e99e732e6b9277cf03a089e55b13d994b08f9298624b2d6258d6c738",
         "session_id": "10759ca95b97c438b31f589435d9738b9e29a83c5be847c21ea5fdb34241d31c",
         "native_id": null,
         "seq": 2,

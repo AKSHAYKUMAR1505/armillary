@@ -14,7 +14,7 @@
         },
         "source_id": "qwen-chats",
         "adapter_id": "qwen-code",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": "tmp/prj_qwen_1/chats/session-001.jsonl",
         "file_identity": "synthetic:tmp/prj_qwen_1/chats/session-001.jsonl",
         "generation": 1,

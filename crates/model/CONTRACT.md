@@ -96,7 +96,12 @@ reply, usage event or item completion with the session ending.
 
 Every UsageObservation states `cumulative`, `delta` or `unknown` and has an event ID.
 Repeated identical event IDs are deduplicated. Conflicting repeats are rejected.
-Cumulative totals take the latest known value per metric. Delta observations sum
+Cumulative totals take the last known value per metric. Inside one file the order of its
+records counts, not their times, because a clock can be set back. Of two files, one that
+holds the last count of the other and more after it is the later one, also when it wrote that
+total at another time. Otherwise the file
+that ends with the higher running total is, and for equal ones the file with the latest time.
+Counts with no time are the older ones. Delta observations sum
 with overflow checking. Explicit zero is retained. Unobserved metrics remain null.
 Unknown semantics and mixed cumulative/delta streams retain the observations but
 leave totals unknown rather than invent an aggregation. Append imports merge usage
@@ -108,7 +113,8 @@ of the last record. When a file is replaced (a new generation), its own count of
 holds replaces the accepted one; after an importer version change none of the earlier
 counts are carried over, because the event IDs may differ. The archive keeps the usage from
 before the replacement in `earlier_usage` and repeats this merge for every later snapshot of the
-new file. So an event only the old file held stays counted, and an event the agent rewrote inside
+new file. A session has one such row; a later replacement, move or deletion puts the whole
+usage of the session in its place. So an event only the old file held stays counted, and an event the agent rewrote inside
 the new file is counted once. If the importer goes back to the version the kept counts came from,
 they count again. A snapshot replay of the replaced file is compared with the session after this
 merge. A replay of an append, for any file, is added to the accepted session the way the import adds
@@ -154,8 +160,21 @@ its own source and sessions explicitly included. Missing sessions or missing fil
 on a scan do not delete archive history. A new generation retains earlier events;
 rebased or conflicting event sequences are rejected rather than silently rewritten.
 A replaced file that still holds every accepted message, unchanged and at its place, is
-not one of those: it goes on, and messages without a native ID take their new IDs.
+not one of those: it goes on, and messages without a native ID take their new IDs. It can
+still lack counts that are records of their own; those stay counted.
 Append and rotation preserve earlier known optional metadata and completion evidence.
+
+Two readings may put a session in the place of another one, and neither may lose content:
+- A newer importer version reads a file again. A session it no longer finds is dropped when
+  it came from the same bytes, or had no native ID and the file now names its only session.
+  Both only when no other source has the session and one session of the batch holds every
+  message of it, in order. That session takes over its token counts. Otherwise it stays.
+- Another file of the same store has every message of a session, in place, and more. The
+  session moves to that file. Usage events that only the earlier file had stay counted; when
+  another importer version read them, only those at a time the new file has no count for.
+When neither file has all of the other and no two messages want the same place, the session
+has the messages and the usage events of both, by the same rule.
+A refused batch drops nothing.
 
 Source checkpoint, session metadata, message rows, every FTS block row and batch live
 actions change in ONE SQLite transaction. A write failure rolls them all back.
@@ -168,11 +187,18 @@ The archive's public ingestion API is `import_batch`, not the removed v1
 `confirm_source_deleted` requires `ConfirmedSourceDeletion`, the exact latest accepted
 SourceProvenance and `confirmed_source_deletion` evidence. A failed enumeration or
 one missing-path observation is insufficient. The caller must confirm deletion
-through its scoped watcher/stat policy. The operation removes that source's messages
-and FTS rows atomically; a session is removed only if no source still owns it. A
-source tombstone rejects older queued imports. Reappearance needs a new generation.
-Logical deletion is immediate; SQLite free-page remnants require compaction and the
-application's private retention policy. Source data is never modified.
+through its scoped watcher/stat policy. A source tombstone rejects older queued imports.
+Reappearance needs a new generation. Logical deletion is immediate; SQLite free-page
+remnants require compaction and the application's private retention policy. Source data
+is never modified.
+A session that another live source still has stays whole. Its message rows are not given
+to any one surviving source, because the archive does not know which messages that source
+holds. They stay marked as read from the deleted source, where no later snapshot of one
+surviving source can remove them, and they go away only when the last live source of the
+session is confirmed deleted. Usage counts accepted from the deleted source follow the
+session in the same way, each event once, also when two sources name it differently. A newer importer version can still correct a wrong count downwards.
+When the deleted source was the last live source of a session, the session, its messages
+and its search rows are removed atomically.
 
 Live state includes `unknown`, `working`, `waiting`, `idle`, `done`, observed time,
 optional state start, evidence, confidence, process identity including start time,

@@ -14,13 +14,13 @@
         },
         "source_id": "kimi-sessions",
         "adapter_id": "kimi-code-cli",
-        "adapter_version": "1.0.0",
+        "adapter_version": "1.1.0",
         "source_path": "sessions/wd_my-api_1a2b3c4d5e6f/ses_7f3d9ab4-51c2-4e8a-9b6d-2c1f0a9d8e73/state.json",
         "file_identity": "synthetic:sessions/wd_my-api_1a2b3c4d5e6f/ses_7f3d9ab4-51c2-4e8a-9b6d-2c1f0a9d8e73/state.json",
         "generation": 1,
         "checkpoint": {
           "revision": 1,
-          "offset": 719,
+          "offset": 1466,
           "records": 0,
           "digest": "8adcf3929ee7b1248aaa2d5e770a4036b6b095378f45854c9081dda594df66da"
         }

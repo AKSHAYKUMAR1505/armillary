@@ -64,5 +64,5 @@ fn gemini_tool_calls_read_args_result_and_file_path() {
 
 #[test]
 fn gemini_mapping_change_bumps_the_adapter_version() {
-    assert_eq!(get_builtin_adapter("gemini-cli").unwrap().adapter_version, "0.2.0-unverified");
+    assert_eq!(get_builtin_adapter("gemini-cli").unwrap().adapter_version, "0.3.0-unverified");
 }

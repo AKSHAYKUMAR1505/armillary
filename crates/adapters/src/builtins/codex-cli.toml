@@ -3,7 +3,7 @@ name = "OpenAI Codex CLI"
 vendor = "OpenAI"
 family = "OpenAI"
 kind = "cli"
-adapter_version = "1.0.0"
+adapter_version = "1.1.0"
 store_namespace = "codex-history"
 homepage = "https://chatgpt.com/codex"
 docs_url = "https://github.com/openai/codex"
@@ -61,6 +61,7 @@ id = "/payload/id"
 project_root = "/payload/cwd"
 timestamp = "/payload/timestamp"
 model = "/payload/model"
+model_match_type = "turn_context"
 completion_filter_pointer = "/payload/type"
 completion_filter_value = "session_completed"
 
@@ -80,6 +81,8 @@ timestamp_format = "iso8601"
 [history_sources.mapping.records.messages.role_map]
 user_message = "user"
 agent_message = "assistant"
+UserMessage = "user"
+AgentMessage = "assistant"
 
 [history_sources.mapping.records.tool_calls]
 call_id_pointer = "/payload/item/id"
@@ -97,3 +100,38 @@ usage_filter_pointer = "/payload/type"
 usage_filter_value = "token_count"
 tokens_in_pointer = "/payload/info/total_token_usage/input_tokens"
 tokens_out_pointer = "/payload/info/total_token_usage/output_tokens"
+
+# What Codex writes unless a thread uses the newer paginated history: the message is in the event itself,
+# and a tool call and its output are response items (persisted_rollout_item in codex-rs/rollout/src/policy.rs).
+[[history_sources.mapping.records.alternatives]]
+
+[history_sources.mapping.records.alternatives.messages]
+match_type = "event_msg"
+item_type_pointer = "/payload/type"
+text_pointer = "/payload/message"
+text_transform = "string"
+
+[history_sources.mapping.records.alternatives.messages.role_map]
+user_message = "user"
+agent_message = "assistant"
+
+[history_sources.mapping.records.alternatives.tool_calls]
+match_type = "response_item"
+item_type_pointer = "/payload/type"
+tool_types = ["function_call"]
+call_id_pointer = "/payload/call_id"
+name_pointer = "/payload/name"
+input_pointer = "/payload/arguments"
+result_types = ["function_call_output", "custom_tool_call_output"]
+result_call_id_pointer = "/payload/call_id"
+result_output_pointer = "/payload/output"
+
+[[history_sources.mapping.records.alternatives]]
+
+[history_sources.mapping.records.alternatives.tool_calls]
+match_type = "response_item"
+item_type_pointer = "/payload/type"
+tool_types = ["custom_tool_call"]
+call_id_pointer = "/payload/call_id"
+name_pointer = "/payload/name"
+input_pointer = "/payload/input"

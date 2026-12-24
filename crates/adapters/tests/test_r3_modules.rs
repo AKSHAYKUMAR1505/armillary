@@ -508,11 +508,14 @@ fn test_modules_malformed_and_truncated_never_panic() {
     fs::write(cursor_corrupt_dir.join("store.db"), b"not a sqlite database file at all").unwrap();
     fs::write(cursor_corrupt_dir.join("meta.json"), "{\"agentId\":").unwrap();
 
-    for mod_name in &["cline", "roo-code", "kilo-code", "continue", "cursor-cli"] {
+    for mod_name in &["cline", "roo-code", "kilo-code", "continue"] {
         let adapter = make_adapter(mod_name, mod_name);
         let res = AdapterEngine::process_fixture_dir(&adapter, root);
         assert!(res.is_ok(), "Module {} should not panic or fail on corrupt inputs", mod_name);
     }
+    // A database that is damaged is reported, as one that cannot be opened is.
+    let cursor = AdapterEngine::process_fixture_dir(&make_adapter("cursor-cli", "cursor-cli"), root);
+    assert!(cursor.unwrap_err().to_string().contains("SQLite database is damaged"));
 }
 
 #[test]

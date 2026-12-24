@@ -201,20 +201,6 @@ pub fn is_root_module(name: &str) -> bool {
 
 use crate::model::{ImportBatch, ReadStatus};
 
-pub fn process_module(
-    module: &str,
-    adapter: &AdapterDef,
-    source: &HistorySourceDef,
-    context: &SourceContext,
-    boundary: &ReadBoundary,
-    root: &Path,
-) -> Result<ImportBatch, Box<dyn std::error::Error>> {
-    match module {
-        "antigravity-cli" | "antigravity_cli" => antigravity_cli::process(adapter, source, context, boundary, root),
-        _ => Err(format!("Unknown adapter module '{}'", module).into()),
-    }
-}
-
 pub mod shared;
 
 #[path = "cline.rs"]
@@ -400,8 +386,19 @@ pub fn dispatch_module_batches(
     // Refusals belong to this source only (fixture_batches shares one boundary across sources).
     let _ = boundary.take_read_refusals();
     let mut batches = dispatch_module_batches_unchecked(module_name, adapter, source, context, boundary, root)?;
+    for n in batches.iter_mut().flat_map(|b| &mut b.sessions) {
+        drop_impossible_end(&mut n.session);
+    }
     report_size_refusals(adapter, source, context, boundary, root, &mut batches);
     Ok(batches)
+}
+
+/// The clock can be set back while a session runs. An end before the start says nothing about the session,
+/// and the archive refuses it, so only that time is left out.
+pub fn drop_impossible_end(session: &mut crate::model::Session) {
+    if matches!((session.started_at, session.ended_at), (Some(start), Some(end)) if end < start) {
+        session.ended_at = None;
+    }
 }
 
 /// P2-1 (r2 fix round 1): many modules skip a file they cannot read. A file refused for size is
@@ -464,9 +461,7 @@ fn dispatch_module_batches_unchecked(
 
         // R2 modules
         "kimi-code-cli" | "kimi_code_cli" => kimi_code_cli::process(adapter, source, context, boundary, root),
-        "antigravity-cli" | "antigravity_cli" => {
-            Ok(vec![process_module(module_name, adapter, source, context, boundary, root)?])
-        }
+        "antigravity-cli" | "antigravity_cli" => antigravity_cli::process(adapter, source, context, boundary, root),
 
         // R3 modules
         "cline" => cline::parse_batches(adapter, source, context, boundary, root),

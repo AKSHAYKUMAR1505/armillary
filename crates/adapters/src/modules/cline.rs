@@ -181,7 +181,8 @@ fn parse_cli_session(
     let mut tokens_out: u64 = 0;
     let mut record_count = 1;
 
-    if let Some((msg_val, _, msg_digest)) = read_json_file(boundary, messages_path) {
+    {
+        let (msg_val, _, msg_digest) = read_json_file(boundary, messages_path)?;
         fold_digest(&mut digest, &msg_digest);
         if let Some(msg_arr) = msg_val.get("messages").and_then(|v| v.as_array()) {
             record_count += msg_arr.len() as u64;
@@ -340,7 +341,8 @@ fn parse_task_dir(
     let mut primary_file = None;
 
     if meta_path.exists() && !is_credential_file(meta_path) {
-        if let Some((meta_val, offset, digest)) = read_json_file(boundary, meta_path) {
+        {
+            let (meta_val, offset, digest) = read_json_file(boundary, meta_path)?;
             primary_offset = offset;
             fold_digest(&mut primary_digest, &digest);
             primary_file = Some(meta_path);
@@ -369,7 +371,8 @@ fn parse_task_dir(
 
     // Prefer api_conversation_history.json
     if api_path.exists() && !is_credential_file(api_path) {
-        if let Some((api_val, _, digest)) = read_json_file(boundary, api_path) {
+        {
+            let (api_val, _, digest) = read_json_file(boundary, api_path)?;
             fold_digest(&mut primary_digest, &digest);
             if primary_file.is_none() {
                 primary_file = Some(api_path);
@@ -437,7 +440,8 @@ fn parse_task_dir(
     }
 
     if ui_path.exists() && !is_credential_file(ui_path) {
-        if let Some((ui_val, _, digest)) = read_json_file(boundary, ui_path) {
+        {
+            let (ui_val, _, digest) = read_json_file(boundary, ui_path)?;
             fold_digest(&mut primary_digest, &digest);
             if primary_file.is_none() {
                 primary_file = Some(ui_path);

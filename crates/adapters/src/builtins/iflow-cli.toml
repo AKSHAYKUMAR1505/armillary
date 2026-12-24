@@ -13,7 +13,7 @@ name = "iFlow CLI"
 vendor = "iFlow (Alibaba)"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "0.1.0-unverified"
+adapter_version = "0.2.0-unverified"
 coverage = "history"
 homepage = "https://iflow.cn/iflow"
 docs_url = "https://github.com/iflow-ai/iflow-cli"
@@ -85,5 +85,7 @@ files_pointer = "/input/file_path"
 
 [history_sources.mapping.records.usage]
 semantics = "delta"
+# As in Claude Code: the lines of one reply have the same message id and each repeats its usage.
+event_id_pointer = "/message/id"
 tokens_in_pointer = "/message/usage/input_tokens"
 tokens_out_pointer = "/message/usage/output_tokens"

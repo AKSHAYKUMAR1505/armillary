@@ -14,15 +14,15 @@
         },
         "source_id": "copilot-events",
         "adapter_id": "github-copilot-cli",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": "session-state/sess-12345/events.jsonl",
         "file_identity": "synthetic:session-state/sess-12345/events.jsonl",
         "generation": 1,
         "checkpoint": {
           "revision": 1,
-          "offset": 760,
-          "records": 5,
-          "digest": "ba5ff18c03d5bcada6b5f84c7c262b47570afcd31a79f3d8638358f08616c6cd"
+          "offset": 1094,
+          "records": 6,
+          "digest": "805fac72f104e43a185282cd4253abdf34454fd4295a8becab7014fd421f9c59"
         }
       },
       "project_root": "/Users/developer/code/copilot-project",
@@ -39,7 +39,7 @@
         "output_tokens": 250,
         "observations": [
           {
-            "event_id": "d01189a0d11247b4d7405781515827f026a865a29b7ae352de32b5f2d5b4f5e8",
+            "event_id": "7b3f00bc636fb15fd2bce09f9b551ca56ff0a5a777faaa8e525bc33a14e16af2",
             "semantics": "delta",
             "input_tokens": 1500,
             "output_tokens": 250,
@@ -75,10 +75,13 @@
         "blocks": [
           {
             "type": "tool_call",
-            "call_id": "evt-003",
-            "native_id": "evt-003",
+            "call_id": "call-001",
+            "native_id": "call-001",
             "name": "grep_search",
-            "input": "grep -rn 'auth' src/",
+            "input": {
+              "command": "grep -rn 'auth' src/",
+              "path": "src/auth.ts"
+            },
             "files": [
               "src/auth.ts"
             ]
@@ -90,6 +93,22 @@
         "session_id": "689b9e3f6d8526de3882a03f4db804a97b11913d4f2c3485f88b74c13a20c1a6",
         "native_id": null,
         "seq": 4,
+        "role": "tool",
+        "at": 1791813612000,
+        "blocks": [
+          {
+            "type": "tool_result",
+            "call_id": "call-001",
+            "output": "src/auth.ts:12: fn auth()",
+            "is_error": null
+          }
+        ]
+      },
+      {
+        "id": "8f62d82a676553d45c7af78fc91bce3aa1d70e101586393028ec8f74d50abf00",
+        "session_id": "689b9e3f6d8526de3882a03f4db804a97b11913d4f2c3485f88b74c13a20c1a6",
+        "native_id": null,
+        "seq": 5,
         "role": "assistant",
         "at": 1791813620000,
         "blocks": [

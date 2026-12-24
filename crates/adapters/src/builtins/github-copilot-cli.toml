@@ -9,6 +9,7 @@ name = "GitHub Copilot CLI"
 vendor = "GitHub"
 family = "GitHub/Microsoft"
 kind = "cli"
+adapter_version = "0.2.0-unverified"
 homepage = "https://github.com/features/copilot"
 docs_url = "https://docs.github.com/en/copilot"
 
@@ -59,21 +60,21 @@ macos = ["~/.copilot/session-state/*/events.jsonl"]
 linux = ["~/.copilot/session-state/*/events.jsonl"]
 windows = ["%USERPROFILE%\\.copilot\\session-state\\*\\events.jsonl"]
 
+# Every event has its fields in "data" (github/copilot-sdk, nodejs/src/generated/session-events.ts).
 [history_sources.mapping.session]
 meta_filter_pointer = "/type"
 meta_filter_value = "session.start"
-id = "/payload/sessionId"
-project_root = "/payload/cwd"
+id = "/data/sessionId"
+project_root = "/data/context/cwd"
 timestamp = "/timestamp"
-model = "/payload/model"
+model = "/data/selectedModel"
 
 [history_sources.mapping.records]
 type_pointer = "/type"
 
 [history_sources.mapping.records.messages]
 item_type_pointer = "/type"
-text_pointer = "/payload/text"
-fallback_text_pointer = "/payload/content"
+text_pointer = "/data/content"
 timestamp_pointer = "/timestamp"
 timestamp_format = "iso8601"
 
@@ -84,13 +85,17 @@ timestamp_format = "iso8601"
 [history_sources.mapping.records.tool_calls]
 item_type_pointer = "/type"
 tool_types = ["tool.execution_start"]
-name_pointer = "/payload/toolName"
-input_pointer = "/payload/command"
-files_pointer = "/payload/path"
+call_id_pointer = "/data/toolCallId"
+name_pointer = "/data/toolName"
+input_pointer = "/data/arguments"
+files_pointer = "/data/arguments/path"
+result_types = ["tool.execution_complete"]
+result_call_id_pointer = "/data/toolCallId"
+result_output_pointer = "/data/result/content"
 
 [history_sources.mapping.records.usage]
 semantics = "delta"
 usage_filter_pointer = "/type"
 usage_filter_value = "assistant.usage"
-tokens_in_pointer = "/payload/inputTokens"
-tokens_out_pointer = "/payload/outputTokens"
+tokens_in_pointer = "/data/inputTokens"
+tokens_out_pointer = "/data/outputTokens"

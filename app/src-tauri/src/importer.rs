@@ -16,7 +16,7 @@ use orrery_adapters::detection::detect_agent;
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::env::{Environment, FileSystem};
 use orrery_adapters::AdapterDef;
-use orrery_archive::Archive;
+use orrery_archive::{Archive, ArchiveError};
 
 /// Built-in adapter definitions shipped with the app.
 pub const BUILTIN_ADAPTER_TOMLS: &[(&str, &str)] = &[
@@ -988,7 +988,16 @@ impl Importer {
                         // loses its skip notice, and a still-too-large one keeps a single notice.
                         seen.push(key.clone());
                         self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
-                        let outcome = self.archive.import_batch(&batch).map_err(|e| e.to_string())?;
+                        let outcome = match self.archive.import_batch(&batch) {
+                            Ok(outcome) => outcome,
+                            // The archive kept what it had and stored the reason. The other sessions of the
+                            // agent still come in; only a fault of the archive itself ends the run.
+                            Err(ArchiveError::Invalid(reason)) => {
+                                observe(progress_for(agent_known, agent_imported, Some(reason)));
+                                continue;
+                            }
+                            Err(e) => return Err(e.to_string()),
+                        };
 
                         if outcome.applied || outcome.reason.as_deref() == Some("replay") {
                             total_sessions += batch_sessions;

@@ -14,7 +14,7 @@ docs_url = "https://geminicli.com/docs/"
 
 # Still "unverified" as a whole (session cwd/model and the user message shape have not been checked
 # against real files); 0.2.0 only corrects the tool call fields below (RV-ADP).
-adapter_version = "0.2.0-unverified"
+adapter_version = "0.3.0-unverified"
 
 [detection]
 binaries = ["gemini"]
@@ -66,11 +66,15 @@ id = "/sessionId"
 project_root = "/cwd"
 timestamp = "/startTime"
 model = "/model"
+model_match_type = "gemini"
 
 [history_sources.mapping.records]
 type_pointer = "/type"
 
 [history_sources.mapping.records.messages]
+# A changed message is appended again under its id (packages/core/src/services/chatRecordingService.ts).
+native_id_pointer = "/id"
+last_version_wins = true
 item_type_pointer = "/type"
 text_pointer = "/content"
 timestamp_pointer = "/timestamp"
@@ -91,5 +95,6 @@ files_pointers = ["/args/file_path"]
 
 [history_sources.mapping.records.usage]
 semantics = "delta"
+event_id_pointer = "/id"
 tokens_in_pointer = "/tokens/input"
 tokens_out_pointer = "/tokens/output"

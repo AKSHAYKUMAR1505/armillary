@@ -9,6 +9,7 @@ name = "Qwen Code"
 vendor = "Alibaba"
 family = "Chinese labs"
 kind = "cli"
+adapter_version = "0.2.0-unverified"
 homepage = "https://qwenlm.github.io/qwen-code-docs/"
 docs_url = "https://qwenlm.github.io/qwen-code-docs/"
 
@@ -74,10 +75,18 @@ model = "/model"
 type_pointer = "/type"
 
 [history_sources.mapping.records.messages]
-role_pointer = "/message/role"
-text_pointer = "/message/content"
+item_type_pointer = "/type"
+# A message is a Content object of the Gemini API (packages/core/src/services/chatRecordingService.ts).
+text_pointer = "/message/parts"
+text_transform = "gemini_parts"
+fallback_text_pointer = "/message/content"
 timestamp_pointer = "/timestamp"
 timestamp_format = "iso8601"
+
+[history_sources.mapping.records.messages.role_map]
+user = "user"
+assistant = "assistant"
+tool_result = "tool"
 
 [history_sources.mapping.records.tool_calls]
 content_array_pointer = "/toolCalls"
