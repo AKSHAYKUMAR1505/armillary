@@ -7,6 +7,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 ## Changed after 0.1.2 (not released yet)
 
 - **A replaced history file with the same messages is imported again.** When a history file was replaced by a new file, by a backup or by an agent that saves a new file and renames it, sessions of Aider, Antigravity CLI, Factory Droid, Gemini CLI, GitHub Copilot CLI, Kimi Code CLI, Open Interpreter and Qwen Code stopped being imported for good, also when nothing in them had changed.
+- **Forked Codex sessions are imported.** Codex copies the history of the first session into the file of a fork, with the header of the first session. Such a file was refused as "multiple native sessions". It is imported now, under the fork's own id.
 
 ## What changed since 0.1.1
 

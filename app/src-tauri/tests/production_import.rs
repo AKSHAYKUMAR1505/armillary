@@ -771,3 +771,25 @@ fn a_replaced_history_file_is_imported_again_for_every_adapter() {
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
+
+#[test]
+fn a_codex_session_and_its_fork_are_both_imported() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let dir = home.join(".codex/sessions/2026/10/12");
+    fs::create_dir_all(&dir).unwrap();
+    let header = |id: &str| format!(r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"/work/app"}}}}"#);
+    let said = |id: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"id":"{id}","type":"user_message","content":"{id}"}}}}}}"#);
+    fs::write(dir.join("rollout-source.jsonl"), [header("source"), said("i1")].join("\n") + "\n").unwrap();
+    // Codex writes the fork's own header first, then a copy of the source's history with its header.
+    fs::write(dir.join("rollout-fork.jsonl"), [header("fork"), header("source"), said("i1"), said("i2")].join("\n") + "\n").unwrap();
+    let env = MockEnvironment::new(TargetOs::current(), home.to_str().unwrap());
+    let targets = discover_targets(&env, &SystemFileSystem);
+    let archive = Arc::new(Archive::in_memory().unwrap());
+    Importer::new(archive.clone()).run_with_env(&targets, Some("codex-cli"), &env, &|_| {}).unwrap();
+    assert!(archive.recent_diagnostics(20).unwrap().is_empty());
+    let mut found: Vec<_> = archive.sessions_query(&SessionFilter::default()).unwrap().items.iter()
+        .map(|s| (s.native_id.clone().unwrap(), archive.session_messages(&s.id).unwrap().len())).collect();
+    found.sort();
+    assert_eq!(found, [("fork".to_string(), 2), ("source".to_string(), 1)]);
+}

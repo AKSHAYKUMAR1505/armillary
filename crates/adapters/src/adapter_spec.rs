@@ -84,6 +84,9 @@ pub struct SessionMappingDef {
     pub id: Option<String>,
     pub meta_filter_pointer: Option<String>,
     pub meta_filter_value: Option<String>,
+    /// Only the first header names the file. Later ones are copies, in a fork those of the session it was
+    /// forked from.
+    pub first_header_only: Option<bool>,
     pub project_root: Option<String>,
     pub title: Option<String>,
     pub timestamp: Option<String>,
