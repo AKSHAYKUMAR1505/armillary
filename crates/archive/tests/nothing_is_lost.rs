@@ -465,3 +465,140 @@ fn the_session_that_was_taken_for_another_leaves_its_tokens() {
     archive.import_batch(&next).unwrap();
     assert_eq!(input_tokens(&archive), 100);
 }
+
+/// Counts without ids of their own: (tokens, milliseconds after the start).
+fn counts_at(b: &mut ImportBatch, semantics: UsageSemantics, list: &[(u64, i64)]) {
+    let source = b.source.clone();
+    let session = &mut b.sessions[0].session;
+    let observations = list.iter().enumerate().map(|(i, (n, at))| UsageObservation {
+        event_id: normalized_usage_id(&session.id, None, &source.key(), source.generation, i as u32 + 1),
+        semantics,
+        input_tokens: Some(*n),
+        output_tokens: Some(1),
+        at: Some(1_700_000_000_000 + at),
+    });
+    session.usage = Usage::from_observations(observations.collect()).unwrap();
+}
+
+fn without_message_ids(b: &mut ImportBatch) {
+    let source = b.source.clone();
+    for m in &mut b.sessions[0].messages {
+        m.native_id = None;
+        m.id = normalized_message_id(&m.session_id, None, &source.key(), source.generation, m.seq);
+    }
+}
+
+/// The older importer counted each reply three times. Its file was replaced once, so its counts were kept
+/// apart. They must not come back when the session goes on in another folder.
+#[test]
+fn counts_of_an_older_importer_do_not_come_back_with_a_moved_file() {
+    use UsageSemantics::Delta;
+    let archive = archive();
+    for (n, generation) in [(3, 1), (4, 2)] {
+        let mut old = read_from(batch(n, 1, "p"), "a.jsonl", generation, 1);
+        counts_at(&mut old, Delta, &[(50, 1), (50, 1), (50, 1)]);
+        archive.import_batch(&old).unwrap();
+    }
+    let mut new = newer_importer(read_from(batch(4, 1, "p"), "a.jsonl", 2, 2));
+    counts_at(&mut new, Delta, &[(50, 1)]);
+    archive.import_batch(&new).unwrap();
+    assert_eq!(input_tokens(&archive), 50);
+    for (n, revision) in [(5, 1), (6, 2)] {
+        let mut moved = newer_importer(read_from(batch(n, 1, "p"), "b.jsonl", 1, revision));
+        counts_at(&mut moved, Delta, &[(50, 1)]);
+        assert!(archive.import_batch(&moved).unwrap().applied);
+        assert_eq!(input_tokens(&archive), 50, "revision {revision}");
+        assert!(!archive.import_batch(&moved).unwrap().applied, "the same read again changes nothing");
+    }
+}
+
+/// The clock is set back between two running totals. The order in the file says which one is the last.
+#[test]
+fn a_clock_that_was_set_back_does_not_bring_back_an_older_total() {
+    use UsageSemantics::Cumulative;
+    for path in ["a.jsonl", "b.jsonl"] {
+        let archive = archive();
+        let mut a = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+        counts_at(&mut a, Cumulative, &[(100, 9_000), (250, 10)]);
+        archive.import_batch(&a).unwrap();
+        // The file is replaced or moved, first without its last total, then with a newer one.
+        let generation = if path == "a.jsonl" { 2 } else { 1 };
+        let mut b = read_from(batch(4, 1, "p"), path, generation, 1);
+        counts_at(&mut b, Cumulative, &[(100, 9_000)]);
+        assert!(archive.import_batch(&b).unwrap().applied);
+        assert_eq!(input_tokens(&archive), 250, "{path}");
+        let mut b = read_from(batch(5, 1, "p"), path, generation, 2);
+        counts_at(&mut b, Cumulative, &[(100, 9_000), (250, 10), (400, 20)]);
+        assert!(archive.import_batch(&b).unwrap().applied);
+        assert_eq!(input_tokens(&archive), 400, "{path}");
+        assert!(!archive.import_batch(&b).unwrap().applied, "the same read again changes nothing");
+    }
+}
+
+/// Codex writes a count as a record of its own. A backup can have every message and not the last count.
+#[test]
+fn a_replaced_file_with_the_same_messages_and_fewer_counts_keeps_the_tokens() {
+    use UsageSemantics::{Cumulative, Delta};
+    for (semantics, total) in [(Delta, 160), (Cumulative, 100)] {
+        let archive = archive();
+        let mut a = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+        without_message_ids(&mut a);
+        counts_at(&mut a, semantics, &[(60, 1), (100, 2)]);
+        archive.import_batch(&a).unwrap();
+        let mut b = read_from(batch(3, 1, "p"), "a.jsonl", 2, 1);
+        without_message_ids(&mut b);
+        counts_at(&mut b, semantics, &[(60, 1)]);
+        assert!(archive.import_batch(&b).unwrap().applied);
+        assert_eq!(input_tokens(&archive), total, "{semantics:?}");
+        assert!(!archive.import_batch(&b).unwrap().applied, "the same read again changes nothing");
+        // The session goes on in the file that was brought back.
+        let mut b = read_from(batch(4, 1, "p"), "a.jsonl", 2, 2);
+        without_message_ids(&mut b);
+        counts_at(&mut b, semantics, &[(60, 1), (200, 3)]);
+        assert!(archive.import_batch(&b).unwrap().applied);
+        assert_eq!(input_tokens(&archive), if semantics == Delta { 360 } else { 200 });
+    }
+}
+
+/// A count without an id is named after its file. Two copies that are deleted one after the other name the
+/// same count twice.
+#[test]
+fn two_deleted_copies_do_not_count_an_event_twice() {
+    use UsageSemantics::Delta;
+    for paths in [["a", "b", "c"], ["a", "c", "b"], ["b", "a", "c"], ["b", "c", "a"], ["c", "a", "b"], ["c", "b", "a"]] {
+        let archive = archive();
+        let read = |path: &str, n: u32, revision: u64, list: &[(u64, i64)]| {
+            let mut b = read_from(batch(n, 1, "p"), path, 1, revision);
+            counts_at(&mut b, Delta, list);
+            assert!(archive.import_batch(&b).unwrap().applied);
+            b
+        };
+        let first = read(paths[0], 3, 1, &[(10, 1), (20, 2)]);
+        let second = read(paths[1], 3, 1, &[(10, 1), (20, 2)]);
+        delete(&archive, &second);
+        read(paths[2], 4, 1, &[(10, 1), (20, 2), (5, 3)]);
+        delete(&archive, &first);
+        assert_eq!(input_tokens(&archive), 35, "{paths:?}");
+        read(paths[2], 5, 2, &[(10, 1), (20, 2), (5, 3), (1, 4)]);
+        assert_eq!(input_tokens(&archive), 36, "{paths:?}");
+    }
+}
+
+/// Two files have different messages of one session, and no two of them at one place.
+#[test]
+fn a_file_with_other_messages_of_a_session_does_not_take_its_tokens() {
+    use UsageSemantics::Delta;
+    let archive = archive();
+    let mut a = read_from(batch(4, 1, "p"), "a.jsonl", 1, 1);
+    without_message_ids(&mut a);
+    a.sessions[0].messages.remove(0);
+    counts_at(&mut a, Delta, &[(60, 1), (100, 2)]);
+    archive.import_batch(&a).unwrap();
+    let mut b = read_from(batch(1, 1, "p"), "b.jsonl", 1, 1);
+    without_message_ids(&mut b);
+    counts_at(&mut b, Delta, &[(5, 9)]);
+    assert!(archive.import_batch(&b).unwrap().applied);
+    assert_eq!((canary(&archive, 1), canary(&archive, 4)), (1, 1));
+    assert_eq!(input_tokens(&archive), 165);
+    assert!(!archive.import_batch(&b).unwrap().applied, "the same read again changes nothing");
+}

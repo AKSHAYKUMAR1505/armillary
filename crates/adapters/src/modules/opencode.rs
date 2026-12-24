@@ -15,9 +15,11 @@ use crate::modules::{extract_files_from_value, table_columns, table_exists};
 use crate::readers::jsonl::ReaderError;
 use rusqlite::Connection;
 use serde_json::Value;
+use std::collections::HashSet;
 
-/// OpenCode 2 has tables of its own. The ones of version 1 stay in the database after the update, so a
-/// session that is in both is read from the new ones, unless its messages were not taken over.
+/// OpenCode 2 has tables of its own. The ones of version 1 stay in the database after the update. OpenCode does
+/// not copy everything into the new ones: a summary loses its message, and an old tool result loses its text. So
+/// a session that is in both keeps its messages of version 1, and the new tables add what came after them.
 pub fn read_from_snapshot(
     adapter: &AdapterDef,
     source: &HistorySourceDef,
@@ -31,13 +33,30 @@ pub fn read_from_snapshot(
     if let Some(table) = ["session", "sessions"].into_iter().find(|t| table_exists(conn, t)) {
         for old in read_tables(adapter, source, provenance, conn, table)? {
             match sessions.iter_mut().find(|new| new.session.id == old.session.id) {
-                Some(new) if new.messages.is_empty() => *new = old,
-                Some(_) => {}
+                Some(new) => add_newer_messages(new, old),
                 None => sessions.push(old),
             }
         }
     }
     Ok(sessions)
+}
+
+fn add_newer_messages(new: &mut NormalizedSession, old: NormalizedSession) {
+    let known: HashSet<String> = old.messages.iter().map(|m| m.id.clone()).collect();
+    let newer = std::mem::replace(&mut new.messages, old.messages);
+    new.messages.extend(newer.into_iter().filter(|m| !known.contains(&m.id)));
+    for (index, message) in new.messages.iter_mut().enumerate() {
+        message.seq = index as u32 + 1;
+    }
+    new.session.turns = count_turns(&new.messages);
+}
+
+/// The messages in which the user wrote something.
+fn count_turns(messages: &[Message]) -> u32 {
+    let wrote = |m: &&Message| {
+        m.role == "user" && m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. }))
+    };
+    messages.iter().filter(wrote).count() as u32
 }
 
 fn read_tables(
@@ -465,15 +484,7 @@ fn read_tables(
             }
         }
 
-        let turns = messages
-            .iter()
-            .filter(|m| {
-                m.role == "user"
-                    && m.blocks.iter().any(|b| {
-                        matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
-                    })
-            })
-            .count() as u32;
+        let turns = count_turns(&messages);
 
         let mut observations = Vec::new();
         if tokens_in.is_some() || tokens_out.is_some() {
@@ -616,6 +627,11 @@ fn read_v2_messages(
                     }
                 }
             }
+            // The summary that takes the place of the earlier messages in the model's context.
+            "compaction" if data.get("status").and_then(Value::as_str) == Some("completed") => {
+                let summary = data.get("summary").and_then(Value::as_str).filter(|t| !t.is_empty());
+                blocks.extend(summary.map(|text| ContentBlock::Text { text: text.into() }));
+            }
             _ => {}
         }
         if blocks.is_empty() {
@@ -627,7 +643,7 @@ fn read_v2_messages(
             session_id: session_id.to_string(),
             native_id: Some(id),
             seq,
-            role: kind,
+            role: if kind == "compaction" { "assistant".into() } else { kind },
             at: at.map(normalize_ms),
             blocks,
         });

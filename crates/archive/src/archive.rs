@@ -407,10 +407,17 @@ impl Archive {
                     tx.execute("DELETE FROM messages WHERE session_id=?1", params![session.id])?;
                     keep_earlier(previous, &mut session);
                 } else if carried_on.contains(&session.id) {
-                    // The new file counts everything the one before it did, under its own ids.
-                    if let Some(earlier) = EarlierUsage::load(&tx, &key, &session.id)? {
-                        session.usage = earlier.with(&session)?;
-                    }
+                    // The new file has the messages, but not always the counts: Codex writes them as records of
+                    // their own, and a backup can end before the last one. After an importer change the kept
+                    // counts are not used, as for any other replaced file.
+                    let same_importer = from.adapter_version == batch.source.adapter_version;
+                    let earlier = if same_importer {
+                        EarlierUsage::missing_from(&previous, &session)
+                    } else {
+                        EarlierUsage::of(&previous)
+                    };
+                    session.usage = earlier.with(&session)?;
+                    replaced = Some(earlier);
                     keep_earlier(previous, &mut session);
                 } else if new_generation || (from.key() == key && from.generation < batch.source.generation) {
                     let earlier = EarlierUsage::of(&previous);
@@ -419,6 +426,12 @@ impl Archive {
                     keep_earlier(previous, &mut session);
                 } else if matches!(batch.mode, ImportMode::Append { .. }) {
                     append_to(previous, &mut session)?;
+                } else if from.key() != key {
+                    // Neither file has all of the other, so the counts of both belong to the session.
+                    let earlier = EarlierUsage::missing_from(&previous, &session);
+                    session.usage = earlier.with(&session)?;
+                    replaced = Some(earlier);
+                    keep_earlier(previous, &mut session);
                 } else if let Some(earlier) = EarlierUsage::load(&tx, &key, &session.id)? {
                     session.usage = earlier.with(&session)?;
                 }
@@ -430,7 +443,7 @@ impl Archive {
                     None => EarlierUsage::load(&tx, &key, &session.id)?,
                 };
                 let mut all = dropped;
-                if let Some(kept) = kept {
+                if let Some(kept) = kept.filter(|k| k.adapter_version == all.adapter_version) {
                     let known: BTreeSet<_> = kept.observations.iter().map(|o| o.event_id.clone()).collect();
                     all.observations.retain(|o| !known.contains(&o.event_id));
                     all.observations.splice(0..0, kept.observations);
@@ -568,35 +581,10 @@ impl Archive {
             let Some(session) = stored_session(&tx, id)? else {
                 continue;
             };
-            // The accepted counts of the deleted file follow the session in the same way. What is already
-            // kept apart is not kept twice.
-            let kept = EarlierUsage::load(&tx, &key, &session.id)?;
-            let known: BTreeSet<_> = kept
-                .as_ref()
-                .map(|e| e.observations.iter().map(|o| o.event_id.clone()).collect())
-                .unwrap_or_default();
-            let payload: Option<String> = tx
-                .query_row(
-                    "SELECT payload FROM earlier_usage WHERE source_key=?1 AND session_id=?2",
-                    params![key, id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let mut earlier = match payload {
-                Some(payload) => serde_json::from_str::<EarlierUsage>(&payload)?,
-                None => EarlierUsage {
-                    adapter_version: deletion.source.adapter_version.clone(),
-                    observations: Vec::new(),
-                },
-            };
-            let mut in_row: BTreeSet<_> = earlier.observations.iter().map(|o| o.event_id.clone()).collect();
-            for observation in &session.usage.observations {
-                if !known.contains(&observation.event_id) && in_row.insert(observation.event_id.clone()) {
-                    earlier.observations.push(observation.clone());
-                }
-            }
-            if !earlier.observations.is_empty() {
-                earlier.save(&tx, &key, id)?;
+            // The accepted counts of the deleted file follow the session in the same way. The session's usage has
+            // every count once, also those that were kept apart before.
+            if !session.usage.observations.is_empty() {
+                EarlierUsage::of(&session).save(&tx, &key, id)?;
             }
         }
         tx.execute(
@@ -1085,9 +1073,10 @@ impl EarlierUsage {
             observations: previous.usage.observations.clone(),
         }
     }
-    /// The counts of `previous`, another reading of the same session, that `session` does not have. An event that
-    /// the agent gave no id is named after its file, so the same count at the same time is the same event. Another
-    /// importer version may count a reply differently, so from an older one only times that are new are taken.
+    /// The counts of `previous`, another reading of the same session, that `session` does not have. Running totals
+    /// all stay, because they show the order. An event that the agent gave no id is named after its file, so the
+    /// same count at the same time is the same event. Another importer version may count a reply differently, so
+    /// from an older one only times that are new are taken.
     fn missing_from(previous: &Session, session: &Session) -> Self {
         let mut earlier = Self::of(previous);
         let mut new = session.usage.observations.clone();
@@ -1095,6 +1084,10 @@ impl EarlierUsage {
         let (old_ids, new_ids) = (ids(&earlier.observations), ids(&new));
         let times: BTreeSet<_> = new.iter().map(|o| o.at).collect();
         let same_importer = earlier.adapter_version == session.provenance.adapter_version;
+        // They are not added up, so one that is in both does no harm.
+        if same_importer && earlier.observations.iter().all(|o| o.semantics == UsageSemantics::Cumulative) {
+            return earlier;
+        }
         earlier.observations.retain(|o| {
             !new_ids.contains(&o.event_id) && (same_importer || new.is_empty() || o.at.is_some() && !times.contains(&o.at))
         });
@@ -1108,32 +1101,24 @@ impl EarlierUsage {
         earlier.adapter_version.clone_from(&session.provenance.adapter_version);
         earlier
     }
-    /// Every part kept apart for the session. A row can belong to a source that was confirmed deleted:
-    /// its counts still belong to the session while another file has it.
+    /// The counts kept apart for the session. The row can belong to another file, also to one that was confirmed
+    /// deleted: its counts belong to the session while a file has it. An archive of schema 4 can have several
+    /// rows. They name the same events differently, so only one of them is used.
     fn load(tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<Option<Self>> {
-        let mut stmt = tx.prepare("SELECT source_key,payload FROM earlier_usage WHERE session_id=?1 ORDER BY source_key")?;
-        let rows = stmt
-            .query_map(params![session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut adapter_version = None;
-        let mut observations = Vec::new();
-        for (source, payload) in rows {
-            let earlier: Self = serde_json::from_str(&payload)?;
-            if adapter_version.is_none() || source == key {
-                adapter_version = Some(earlier.adapter_version.clone());
-            }
-            observations.extend(earlier.observations);
-        }
-        Ok(Some(Self {
-            adapter_version: adapter_version.unwrap_or_default(),
-            observations,
-        }))
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM earlier_usage WHERE session_id=?1 ORDER BY source_key<>?2,source_key LIMIT 1",
+                params![session_id, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
     }
+    /// Takes the place of every row of the session. What is saved comes from the session's own usage, which has
+    /// the counts of those rows already.
     fn save(&self, tx: &Transaction<'_>, key: &str, session_id: &str) -> Result<()> {
-        tx.execute("INSERT INTO earlier_usage(source_key,session_id,payload) VALUES(?1,?2,?3) ON CONFLICT(source_key,session_id) DO UPDATE SET payload=excluded.payload",params![key,session_id,serde_json::to_string(self)?])?;
+        tx.execute("DELETE FROM earlier_usage WHERE session_id=?1", params![session_id])?;
+        tx.execute("INSERT INTO earlier_usage(source_key,session_id,payload) VALUES(?1,?2,?3)",params![key,session_id,serde_json::to_string(self)?])?;
         Ok(())
     }
     /// The usage of `session`, as read from the new file, together with the earlier counts. The new
@@ -1155,17 +1140,18 @@ impl EarlierUsage {
                 earlier.push(o.clone());
             }
         }
-        let mut all: Vec<_> = earlier.into_iter().chain(new.iter().cloned()).collect();
-        // A cumulative count is the latest one, whichever file it is from. One without a time cannot be
-        // ordered, so it goes before every count whose time is known.
-        if all.iter().all(|o| o.semantics == UsageSemantics::Cumulative) {
-            all.sort_by(|a, b| match (a.at, b.at) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (Some(a), Some(b)) => a.cmp(&b),
-            });
-        }
+        // A running total is the last one that was written. The clock can be set back, so the order inside a file
+        // is never changed. If only one of the two readings has the end of the other, it goes on after it.
+        // Otherwise the one with the latest time is last. A count without a time is older than one with a time.
+        let same = |a: &UsageObservation, b: &UsageObservation| a.event_id == b.event_id || count(a) == count(b);
+        let has = |list: &[UsageObservation], last: Option<&UsageObservation>| {
+            last.is_some_and(|last| list.iter().any(|o| same(o, last)))
+        };
+        let latest = |list: &[UsageObservation]| list.iter().filter_map(|o| o.at).max();
+        let earlier_goes_on = !has(new, self.observations.last())
+            && (has(&self.observations, new.last()) || latest(&earlier) > latest(new));
+        let new = new.iter().cloned();
+        let all = if earlier_goes_on { new.chain(earlier).collect() } else { earlier.into_iter().chain(new).collect() };
         Usage::from_observations(all).map_err(ArchiveError::Invalid)
     }
 }

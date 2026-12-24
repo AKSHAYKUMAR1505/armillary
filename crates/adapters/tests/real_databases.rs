@@ -131,3 +131,47 @@ fn opencode_2_sessions_are_read_from_the_new_tables() {
     expected.push(("assistant".into(), Some(START + 3000), json!(["Done."])));
     assert_eq!(transcript(new), expected);
 }
+
+/// OpenCode 2 copies an old session into its own tables (packages/core/src/database/v1-migration.bun.ts, v2.6.7).
+/// A compaction and its summary become one record there, and a tool result that was cleared for the model
+/// loses its text. The old tables still have both.
+#[test]
+fn opencode_2_keeps_what_its_migration_leaves_out() {
+    let old = r#"
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_1', '/work/app', 'Old', 1798124400000, 1798124400000);
+        INSERT INTO message VALUES ('msg_1', 'ses_1', 1798124401000, 0, '{"role":"user"}'),
+            ('msg_2', 'ses_1', 1798124402000, 0, '{"role":"assistant","parentID":"msg_1"}'),
+            ('msg_3', 'ses_1', 1798124403000, 0, '{"role":"user"}'),
+            ('msg_4', 'ses_1', 1798124404000, 0, '{"role":"assistant","parentID":"msg_3","summary":true}');
+        INSERT INTO part VALUES ('prt_1', 'msg_1', 'ses_1', 1, 1, '{"type":"text","text":"read it"}'),
+            ('prt_2', 'msg_2', 'ses_1', 1, 1, '{"type":"tool","callID":"t1","tool":"read","state":{"status":"completed","input":{},"output":"the file","title":"","metadata":{},"time":{"start":1,"end":2,"compacted":3}}}'),
+            ('prt_3', 'msg_3', 'ses_1', 1, 1, '{"type":"compaction","auto":true}'),
+            ('prt_4', 'msg_4', 'ses_1', 1, 1, '{"type":"text","text":"first summary"}');
+    "#;
+    let before = read("opencode", "opencode.db", old).remove(0);
+    let sessions = read("opencode", "opencode.db", &format!(r#"{old}
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session_v2 VALUES ('ses_1', '/work/app', 'New', 1798124400000, 1798124400000);
+        INSERT INTO session_message VALUES
+            ('msg_1', 'ses_1', 'user', 0, 1798124401000, 0, '{{"text":"read it"}}'),
+            ('msg_2', 'ses_1', 'assistant', 1, 1798124402000, 0, '{{"content":[{{"type":"tool","id":"t1","name":"read","state":{{"status":"completed","input":{{}},"content":[{{"type":"text","text":"[Old tool result content cleared]"}}]}}}}]}}'),
+            ('msg_3', 'ses_1', 'compaction', 2, 1798124403000, 0, '{{"status":"completed","reason":"auto","summary":"first summary"}}'),
+            ('msg_5', 'ses_1', 'user', 3, 1798124405000, 0, '{{"text":"go on"}}'),
+            ('msg_6', 'ses_1', 'compaction', 4, 1798124406000, 0, '{{"status":"completed","reason":"manual","summary":"second summary"}}'),
+            ('msg_7', 'ses_1', 'compaction', 5, 1798124407000, 0, '{{"status":"running","reason":"auto","summary":"half a summ"}}');
+    "#));
+    assert_eq!(sessions.len(), 1);
+    let new = &sessions[0];
+    let mut expected = transcript(&before);
+    assert_eq!(expected.len(), 4);
+    expected.push(("user".into(), Some(START + 5000), json!(["go on"])));
+    expected.push(("assistant".into(), Some(START + 6000), json!(["second summary"])));
+    assert_eq!(transcript(new), expected);
+    assert_eq!(new.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(new.session.turns, before.session.turns + 1);
+    assert_eq!(new.session.title.as_deref(), Some("New"));
+}
