@@ -325,7 +325,7 @@ export function Folio(props: FolioProps) {
           <span className="folio-foot__figure">{session.turns}</span> turns
         </span>
         <span className="folio-foot__item">{session.agent_id}</span>
-        <span className="folio-foot__item">{formatDuration(session.started_at, session.ended_at)}</span>
+        <span className="folio-foot__item">{formatDuration(session.started_at, session.ended_at, session.status)}</span>
       </footer>
     </div>
   );

@@ -1,9 +1,29 @@
 import { describe, expect, it } from "vitest";
-import { exportHtml, exportMarkdown } from "../src/export";
+import { exportHtml, exportMarkdown, formatDuration } from "../src/export";
 import { mockSessions } from "../src/data/mockSessions";
 import { screen, renderFolio, user } from "./helpers";
 
 const { refactor, debugging, planning } = mockSessions;
+
+describe("session duration", () => {
+  it("shows unknown duration for a finished session with no end in the reader and both exports", () => {
+    const source = { ...refactor, session: { ...refactor.session, status: "done" as const, ended_at: null } };
+    renderFolio(source);
+    expect(screen.getByText("duration unknown")).toBeInTheDocument();
+    expect(exportHtml(source)).toContain("duration unknown");
+    expect(exportMarkdown(source)).toContain("duration unknown");
+  });
+
+  it("treats working and waiting sessions as open when the end is missing", () => {
+    expect(formatDuration(1000, null, "working")).toBe("still open");
+    expect(formatDuration(1000, null, "waiting")).toBe("still open");
+    expect(formatDuration(1000, null, "idle")).toBe("duration unknown");
+    expect(formatDuration(1000, null, "unknown")).toBe("duration unknown");
+    expect(formatDuration(1000, 1000, "done")).toBe("0 min");
+    expect(formatDuration(1000, 999, "done")).toBe("duration unknown");
+    expect(formatDuration(1000, 61000)).toBe("1 min");
+  });
+});
 
 describe("export to Markdown", () => {
   it("writes prompts as headings and replies as body text", () => {
