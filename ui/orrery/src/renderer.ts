@@ -1,3 +1,5 @@
+import { formatWaitingDuration, waitingLabelMetrics, WAITING_WORD, WAITING_WORD_FONT, WAITING_TIME_FONT, WAITING_WORD_SPACING, WAITING_LABEL_HEIGHT, WAITING_LABEL_GAP, type WaitingTextMeasure } from './waitingLabel';
+export { formatWaitingDuration as formatElapsed } from './waitingLabel';
 import { ObservatoryPalette } from './colors';
 import { drawAgentGlyph } from './glyphs';
 import { computeLabelLayout, getPlaqueRect } from './collision';
@@ -47,7 +49,7 @@ export const NEEDS_YOU_PULSE_MS = 1100;
 export const NEEDS_YOU_GLINT_MS = 560;
 const LABEL_FADE_MS = 220;
 /** Lining figures for elapsed time (Cormorant's old-style 1 reads as an i at this size). */
-const TIME_FONT = '600 12px "Instrument Sans", system-ui, sans-serif';
+const TIME_FONT = WAITING_TIME_FONT;
 
 const TAU = Math.PI * 2;
 
@@ -783,17 +785,18 @@ function drawMoon(moon: OrreryMoon, rc: RenderContext): void {
 
 // ---------- labels and tooltip ----------
 
-export function formatElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 10) return 'now';
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  return `${h}h ${m % 60}m`;
+function waitingTextMeasure(ctx: CanvasRenderingContext2D): WaitingTextMeasure {
+  return (text, font, spacing) => {
+    ctx.save();
+    ctx.font = font;
+    setSpacing(ctx, spacing);
+    const width = measure(ctx, text, font === WAITING_WORD_FONT ? 10 + spacing : 12);
+    ctx.restore();
+    return width;
+  };
 }
 
-/** "NEEDS YOU  2m": a plate with a vermilion bar, the time in Cormorant. Fades in as the swing lands. */
+/** "NEEDS YOU  2m": a plate with a vermilion bar and lining figures for the time. Fades in as the swing lands. */
 function drawNeedsYouLabel(label: WaitingLabelLayout, planet: OrreryPlanet, rc: RenderContext): void {
   const { ctx, palette } = rc;
   const since = sinceArrival(planet, rc);
@@ -801,20 +804,14 @@ function drawNeedsYouLabel(label: WaitingLabelLayout, planet: OrreryPlanet, rc: 
   const alpha = since === null ? (progress >= 1 ? 1 : 0) : Math.max(0, Math.min(1, since / LABEL_FADE_MS));
   if (alpha <= 0) return;
 
-  const word = 'NEEDS YOU';
-  const time = formatElapsed(planet.waitingElapsedMs ?? 0);
+  const word = WAITING_WORD;
+  const time = formatWaitingDuration(planet.waitingElapsedMs ?? 0);
+  const { wordW, timeW } = waitingLabelMetrics(time, waitingTextMeasure(ctx));
   ctx.save();
   ctx.globalAlpha = alpha;
-  ctx.font = '600 10px "Instrument Sans", system-ui, sans-serif';
-  setSpacing(ctx, 1.1);
-  const wordW = measure(ctx, word, 7.2);
-  setSpacing(ctx, 0);
-  ctx.font = TIME_FONT;
-  const timeW = measure(ctx, time, 7);
-  const padX = 9;
-  const gap = 8;
-  const w = Math.max(label.width, padX * 2 + 3 + wordW + gap + timeW);
-  const h = 22;
+  const gap = WAITING_LABEL_GAP;
+  const w = label.width;
+  const h = WAITING_LABEL_HEIGHT;
   const cx = label.x + label.width / 2;
   const x = Math.round(cx - w / 2);
   const y = Math.round(label.y + label.height / 2 - h / 2);
@@ -832,8 +829,8 @@ function drawNeedsYouLabel(label: WaitingLabelLayout, planet: OrreryPlanet, rc: 
 
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
-  ctx.font = '600 10px "Instrument Sans", system-ui, sans-serif';
-  setSpacing(ctx, 1.1);
+  ctx.font = WAITING_WORD_FONT;
+  setSpacing(ctx, WAITING_WORD_SPACING);
   ctx.fillStyle = palette.vermilionText;
   const contentW = wordW + gap + timeW;
   const tx = x + 3 + (w - 3 - contentW) / 2;
@@ -986,7 +983,7 @@ export function renderOrrery(rc: RenderContext): void {
   for (const sun of layout.suns) drawSun(sun, rc);
   for (const sun of layout.suns) drawSunName(sun, rc);
 
-  const labels = computeLabelLayout(layout.planets, layout.suns, { width, height });
+  const labels = computeLabelLayout(layout.planets, layout.suns, { width, height, measureWaitingText: waitingTextMeasure(ctx) });
   const planetById = new Map(layout.planets.map((p) => [p.id, p] as const));
   for (const label of labels) {
     const planet = planetById.get(label.planetId);

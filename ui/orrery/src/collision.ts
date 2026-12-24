@@ -1,8 +1,13 @@
+import { formatWaitingDuration, waitingLabelMetrics, WAITING_LABEL_HEIGHT, type WaitingTextMeasure } from './waitingLabel';
 import { OrreryPlanet, OrrerySun, WaitingLabelLayout } from './types';
+
+export { formatWaitingDuration } from './waitingLabel';
 
 export interface CollisionOptions {
   width: number;
   height: number;
+  /** Actual font metrics when laying out for a canvas; conservative estimates otherwise. */
+  measureWaitingText?: WaitingTextMeasure;
 }
 
 export interface Rect {
@@ -55,20 +60,6 @@ export function rectIntersectsCircle(
 }
 
 /**
- * Format a waiting duration (ms, from planet.waitingElapsedMs) into clean text
- * (NO em or en dashes!). Pure: it never reads a clock.
- */
-export function formatWaitingDuration(waitingElapsedMs: number): string {
-  const ms = Math.max(0, waitingElapsedMs || 0);
-  const seconds = Math.floor(ms / 1000);
-  if (seconds < 60) {
-    return `${Math.max(1, seconds)}s`;
-  }
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}m`;
-}
-
-/**
  * Computes collision-free positions for needs-you labels.
  * When a label collides with another label, a planet, or sun,
  * it is displaced and assigned a leader line in gilt hairline.
@@ -89,9 +80,8 @@ export function computeLabelLayout(
     const durationText = formatWaitingDuration(planet.waitingElapsedMs);
     const labelText = `Needs you (${durationText})`;
 
-    // Metric estimation matching Instrument Sans 11px
-    const badgeW = Math.max(92, Math.round(labelText.length * 6.6 + 14));
-    const badgeH = 19;
+    const badgeW = waitingLabelMetrics(durationText, options.measureWaitingText).width;
+    const badgeH = WAITING_LABEL_HEIGHT;
 
     // Check candidate positions in priority order
     // 0: default directly below

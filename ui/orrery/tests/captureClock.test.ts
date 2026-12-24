@@ -33,7 +33,7 @@ describe('capture determinism', () => {
     expect(CAPTURE_WALL_EPOCH_MS).toBe(1_760_000_000_000);
     const labels = labelsAt(1_800_000_000_000, 4);
     expect(labels).toContain('session-2:Needs you (49s)');
-    expect(labels).toContain('session-5:Needs you (1s)');
+    expect(labels).toContain('session-5:Needs you (now)');
   });
 
   it('the capture source never samples the real clock', () => {
