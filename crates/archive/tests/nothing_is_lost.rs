@@ -28,6 +28,22 @@ fn counts(b: &mut ImportBatch, tokens: &[u64], named: bool) {
     session.usage = Usage::from_observations(observations.collect()).unwrap();
 }
 
+fn cumulative(b: &mut ImportBatch, tokens: &[u64], named: bool) {
+    counts(b, tokens, named);
+    let session = &mut b.sessions[0].session;
+    let mut observations = session.usage.observations.clone();
+    for o in &mut observations {
+        o.semantics = UsageSemantics::Cumulative;
+    }
+    session.usage = Usage::from_observations(observations).unwrap();
+}
+
+fn newer_importer(mut b: ImportBatch) -> ImportBatch {
+    b.source.adapter_version = "2".into();
+    b.sessions[0].session.provenance = b.source.clone();
+    b
+}
+
 fn input_tokens(archive: &Archive) -> u64 {
     let page = archive.sessions_query(&SessionFilter::default()).unwrap();
     page.items.iter().map(|s| s.usage.input_tokens.unwrap_or(0)).sum()
@@ -120,4 +136,97 @@ fn no_accepted_message_is_lost_in_random_histories() {
             assert!(lost.is_empty(), "lost {lost:?}\n{}", log.join("\n"));
         }
     }
+}
+
+#[test]
+fn a_copy_that_is_deleted_leaves_the_session_to_the_other_file() {
+    let archive = archive();
+    let a = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+    let b = read_from(batch(4, 1, "p"), "b.jsonl", 1, 1);
+    archive.import_batch(&a).unwrap();
+    archive.import_batch(&b).unwrap();
+    let delete = |b: &ImportBatch| {
+        archive
+            .confirm_source_deleted(&ConfirmedSourceDeletion {
+                source: b.source.clone(),
+                evidence: evidence("confirmed_source_deletion"),
+            })
+            .unwrap();
+    };
+    delete(&b);
+    for n in 1..=3 {
+        assert_eq!(archive.search(&format!("canary{n}"), &Default::default()).unwrap().len(), 1, "canary{n}");
+    }
+    // The file that is left grows, and is read as before.
+    let grown = read_from(batch(5, 1, "p"), "a.jsonl", 1, 2);
+    assert!(archive.import_batch(&grown).unwrap().applied);
+    assert_eq!(archive.search("canary5", &Default::default()).unwrap().len(), 1);
+    assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 1);
+    // With the last file the session goes too.
+    delete(&grown);
+    assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 0);
+    assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 0);
+}
+
+#[test]
+fn a_copy_with_an_older_running_total_keeps_the_latest() {
+    for named in [true, false] {
+        for upgraded in [false, true] {
+            let archive = archive();
+            let mut a = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+            cumulative(&mut a, &[100, 200], named);
+            archive.import_batch(&a).unwrap();
+            let mut b = read_from(batch(4, 1, "p"), "b.jsonl", 1, 1);
+            if upgraded {
+                b = newer_importer(b);
+            }
+            cumulative(&mut b, &[100], named);
+            assert!(archive.import_batch(&b).unwrap().applied);
+            assert_eq!(input_tokens(&archive), 200, "named {named}, upgraded {upgraded}");
+            assert!(!archive.import_batch(&b).unwrap().applied, "the same read again changes nothing");
+        }
+    }
+}
+
+/// An older importer counted a reply three times, at one time. The newer one is right, also for a copy.
+#[test]
+fn a_newer_importer_still_corrects_what_was_counted_twice() {
+    let archive = archive();
+    let mut a = read_from(batch(3, 1, "p"), "a.jsonl", 1, 1);
+    counts(&mut a, &[50, 50, 50], false);
+    let session = &mut a.sessions[0].session;
+    let mut observations = session.usage.observations.clone();
+    for o in &mut observations {
+        o.at = Some(1_700_000_000_000);
+    }
+    session.usage = Usage::from_observations(observations).unwrap();
+    archive.import_batch(&a).unwrap();
+    let mut b = newer_importer(read_from(batch(4, 1, "p"), "b.jsonl", 1, 1));
+    counts(&mut b, &[50], false);
+    archive.import_batch(&b).unwrap();
+    assert_eq!(input_tokens(&archive), 50);
+}
+
+#[test]
+fn the_session_that_was_taken_for_another_leaves_its_tokens() {
+    let archive = archive();
+    let mut old = read_from(batch(2, 1, "p"), "a.jsonl", 1, 1);
+    let session = &mut old.sessions[0];
+    session.session.native_id = None;
+    session.session.id = normalized_session_id(&old.source.store.id, None, "a.jsonl");
+    for m in &mut session.messages {
+        m.session_id = session.session.id.clone();
+        m.id = stable_message_id(&m.session_id, m.native_id.as_deref().unwrap());
+    }
+    counts(&mut old, &[100], true);
+    archive.import_batch(&old).unwrap();
+    let new = newer_importer(read_from(batch(2, 1, "p"), "a.jsonl", 1, 2));
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 1);
+    assert_eq!(input_tokens(&archive), 100);
+    assert!(!archive.import_batch(&new).unwrap().applied, "the same read again changes nothing");
+    // The next read of the file keeps them as well.
+    let next = newer_importer(read_from(batch(3, 1, "p"), "a.jsonl", 1, 3));
+    archive.import_batch(&next).unwrap();
+    assert_eq!(input_tokens(&archive), 100);
 }

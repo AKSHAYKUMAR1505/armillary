@@ -161,9 +161,10 @@ Two readings may put a session in the place of another one, and neither may lose
 - A newer importer version reads a file again. A session it no longer finds is dropped when
   it came from the same bytes, or had no native ID and the file now names its only session.
   Both only when no other source has the session and one session of the batch holds every
-  message of it, in order. Otherwise it stays.
+  message of it, in order. That session takes over its token counts. Otherwise it stays.
 - Another file of the same store has every message of a session, in place, and more. The
-  session moves to that file. Usage events that only the earlier file had stay counted.
+  session moves to that file. Usage events that only the earlier file had stay counted; when
+  another importer version read them, only those at a time the new file has no count for.
 A refused batch drops nothing.
 
 Source checkpoint, session metadata, message rows, every FTS block row and batch live
@@ -182,6 +183,8 @@ and FTS rows atomically; a session is removed only if no source still owns it. A
 source tombstone rejects older queued imports. Reappearance needs a new generation.
 Logical deletion is immediate; SQLite free-page remnants require compaction and the
 application's private retention policy. Source data is never modified.
+A session that another live source still has stays whole and is kept from that source: which
+messages only the deleted file had is not recorded. It goes with the last source that has it.
 
 Live state includes `unknown`, `working`, `waiting`, `idle`, `done`, observed time,
 optional state start, evidence, confidence, process identity including start time,
