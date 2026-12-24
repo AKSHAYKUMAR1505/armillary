@@ -305,13 +305,29 @@ impl Archive {
                 }
             }
         }
+        // Sessions another file of this store already holds, because the agent's folder or the file was moved
+        // or copied. The file that has more of the session is the one it is kept from.
+        let mut held_elsewhere = BTreeSet::new();
+        let mut moved_here = BTreeSet::new();
+        if matches!(batch.mode, ImportMode::Snapshot) {
+            for normalized in &batch.sessions {
+                match against_other_file(&tx, &key, normalized)? {
+                    Some(OtherFile::HasAll) => held_elsewhere.insert(normalized.session.id.clone()),
+                    Some(OtherFile::HasLess) => moved_here.insert(normalized.session.id.clone()),
+                    None => false,
+                };
+            }
+        }
         // Refuse rebased or conflicting event sequences before any write. A
         // message at an already-accepted (session, seq) with a different id
         // cannot be stored; rows a same-generation snapshot replaces are exempt.
         // Append batches keep their own typed "must advance" rejection below.
         if !matches!(batch.mode, ImportMode::Append { .. }) {
             let replaces_own = matches!(batch.mode, ImportMode::Snapshot) && !new_generation;
-            for normalized in &batch.sessions {
+            let checked = batch.sessions.iter().filter(|n| {
+                !held_elsewhere.contains(&n.session.id) && !moved_here.contains(&n.session.id)
+            });
+            for normalized in checked {
                 for message in &normalized.messages {
                     let existing: Option<(String, String, i64)> = tx
                         .query_row(
@@ -352,6 +368,13 @@ impl Archive {
         }
         tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
         for normalized in &batch.sessions {
+            if held_elsewhere.contains(&normalized.session.id) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
+                    params![key, normalized.session.id],
+                )?;
+                continue;
+            }
             let mut session = normalized.session.clone();
             let previous: Option<String> = tx
                 .query_row(
@@ -365,7 +388,11 @@ impl Archive {
                 let previous: Session = serde_json::from_str(&previous)?;
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
-                if carried_on.contains(&session.id) {
+                if moved_here.contains(&session.id) {
+                    // This file has all of it, the usage too. The rows come back below under its ids.
+                    tx.execute("DELETE FROM messages WHERE session_id=?1", params![session.id])?;
+                    keep_earlier(previous, &mut session);
+                } else if carried_on.contains(&session.id) {
                     // The new file counts everything the one before it did, under its own ids.
                     if let Some(earlier) = EarlierUsage::load(&tx, &key, &session.id)? {
                         session.usage = earlier.with(&session)?;
@@ -1043,19 +1070,60 @@ fn renumbered_only(
     }
     Ok(renumbered)
 }
+/// What another file of the same store has of a session, compared with the file that is read now.
+enum OtherFile {
+    HasAll,
+    HasLess,
+}
+/// Compares a session with what the archive holds of it from another file. `None`: no other file has it, or
+/// the two went different ways, and then neither can stand for the other.
+fn against_other_file(
+    tx: &Transaction<'_>,
+    key: &str,
+    normalized: &NormalizedSession,
+) -> Result<Option<OtherFile>> {
+    let Some(stored) = stored_session(tx, &normalized.session.id)?.filter(|s| s.provenance.key() != key) else {
+        return Ok(None);
+    };
+    let accepted = load_messages(tx, &stored.id)?;
+    let (old, new) = (accepted.len(), normalized.messages.len());
+    if !accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)) {
+        return Ok(None);
+    }
+    let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
+    let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
+    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll }))
+}
+/// Whether two files hold the same message. The ids of a message, and of a tool call, that the agent gave
+/// no id name the file they were read from.
+fn same_message(a: &Message, b: &Message) -> bool {
+    let named = |m: &Message| {
+        let mut m = m.clone();
+        m.id.clear();
+        for block in &mut m.blocks {
+            if let ContentBlock::ToolCall { call_id, .. } | ContentBlock::ToolResult { call_id, .. } = block {
+                call_id.clear();
+            }
+        }
+        m
+    };
+    named(a) == named(b)
+}
+fn stored_session(tx: &Transaction<'_>, id: &str) -> Result<Option<Session>> {
+    let payload: Option<String> = tx
+        .query_row("SELECT payload FROM sessions WHERE id=?1", params![id], |r| r.get(0))
+        .optional()?;
+    Ok(payload.map(|p| serde_json::from_str(&p)).transpose()?)
+}
 fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     for n in &b.sessions {
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT payload FROM sessions WHERE id=?1",
-                params![n.session.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(current) = current else {
+        let Some(current) = stored_session(tx, &n.session.id)? else {
             return invalid("checkpoint replay contains an unknown session");
         };
-        let current: Session = serde_json::from_str(&current)?;
+        // The session is kept from another file now, which has all of this one. A replay writes nothing.
+        if current.provenance.key() != b.source.key() {
+            continue;
+        }
         let mut replayed = n.session.clone();
         if matches!(b.mode, ImportMode::Append { .. }) {
             // Adding the same part once more changes nothing.

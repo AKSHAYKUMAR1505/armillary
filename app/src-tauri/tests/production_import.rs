@@ -793,3 +793,163 @@ fn a_codex_session_and_its_fork_are_both_imported() {
     found.sort();
     assert_eq!(found, [("fork".to_string(), 2), ("source".to_string(), 1)]);
 }
+
+/// One made-up history in a home folder of its own, imported as often as a test asks for.
+struct Lab {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    agent: &'static str,
+    archive: Arc<Archive>,
+}
+impl Lab {
+    fn empty(agent: &'static str) -> Self {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        Self { _tmp: tmp, home, agent, archive: Arc::new(Archive::in_memory().unwrap()) }
+    }
+    fn staged(agent: &'static str) -> Self {
+        let lab = Self::empty(agent);
+        stage_adapter_real_layout(&lab.home, agent, TargetOs::current());
+        lab
+    }
+    fn write(&self, path: &str, lines: &[&str]) {
+        let path = self.home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    }
+    /// Imports, and returns what the user would be told went wrong.
+    fn import(&self) -> Vec<String> {
+        let env = MockEnvironment::new(TargetOs::current(), self.home.to_str().unwrap());
+        let targets = discover_targets(&env, &SystemFileSystem);
+        let mut problems = Vec::new();
+        if let Err(e) = Importer::new(self.archive.clone()).run_with_env(&targets, Some(self.agent), &env, &|_| {}) {
+            problems.push(format!("the import stopped: {e}"));
+        }
+        problems.extend(self.archive.recent_diagnostics(20).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)));
+        problems
+    }
+    /// Each session's native id, number of messages and tokens.
+    fn sessions(&self) -> Vec<(String, usize, Option<u64>, Option<u64>)> {
+        let page = self.archive.sessions_query(&SessionFilter::default()).unwrap();
+        let mut found: Vec<_> = page.items.into_iter()
+            .map(|s| {
+                let messages = self.archive.session_messages(&s.id).unwrap().len();
+                (s.native_id.unwrap_or(s.id), messages, s.usage.input_tokens, s.usage.output_tokens)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+    /// What each `*` of the agent's history paths stands for first: a project, a session or a file.
+    fn entries(&self) -> Vec<PathBuf> {
+        let env = MockEnvironment::new(TargetOs::current(), self.home.to_str().unwrap());
+        let adapter = importer::builtin_adapters().into_iter().find(|a| a.id == self.agent).unwrap();
+        let mut found = Vec::new();
+        for pattern in adapter.history_sources.iter().filter(|s| s.format != "sqlite").flat_map(|s| s.paths.get("macos").unwrap()) {
+            let Some((before, _)) = pattern.split_once('*') else { continue };
+            let Some((folder, _)) = before.rsplit_once('/') else { continue };
+            let Ok(folder) = expand_path(folder, TargetOs::current(), &env) else { continue };
+            found.extend(fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()));
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+}
+
+fn beside(path: &Path) -> PathBuf {
+    let extension = path.extension().map(|e| format!(".{}", e.to_str().unwrap())).unwrap_or_default();
+    path.with_file_name(format!("{}-2{extension}", path.file_stem().unwrap().to_str().unwrap()))
+}
+
+#[test]
+fn a_moved_history_stays_what_it_was_for_every_adapter() {
+    let mut wrong = Vec::new();
+    for (agent, _, _) in ALL_22_HISTORY_ADAPTERS {
+        let lab = Lab::staged(agent);
+        assert_eq!(lab.import(), [""; 0], "{agent}");
+        let before = lab.sessions();
+        for entry in lab.entries() {
+            fs::rename(&entry, beside(&entry)).unwrap();
+        }
+        for run in 1..=2 {
+            let problems = lab.import();
+            if !problems.is_empty() || lab.sessions() != before {
+                wrong.push(format!("{agent}, run {run}: {before:?} became {:?}, {problems:?}", lab.sessions()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_copied_history_adds_nothing_for_every_adapter() {
+    let mut wrong = Vec::new();
+    for (agent, _, _) in ALL_22_HISTORY_ADAPTERS {
+        let lab = Lab::staged(agent);
+        lab.import();
+        let before = lab.sessions();
+        for entry in lab.entries() {
+            if entry.is_dir() {
+                importer::testutil::copy_dir_recursive(&entry, &beside(&entry));
+            } else {
+                fs::copy(&entry, beside(&entry)).unwrap();
+            }
+        }
+        for run in 1..=3 {
+            let problems = lab.import();
+            if !problems.is_empty() || lab.sessions() != before {
+                wrong.push(format!("{agent}, run {run}: {before:?} became {:?}, {problems:?}", lab.sessions()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const CLAUDE_USER: &str = r#"{"type":"user","uuid":"ID","sessionId":"SESSION","timestamp":"2026-12-24T15:00:00.000Z","cwd":"/work/app","message":{"role":"user","content":"hello"}}"#;
+
+#[test]
+fn a_session_that_is_refused_does_not_keep_out_the_ones_after_it() {
+    let lab = Lab::empty("claude-code");
+    let line = |session: &str, id: &str| CLAUDE_USER.replace("SESSION", session).replace("ID", id);
+    // Two different messages with one id: which of them is the real one cannot be told.
+    lab.write(".claude/projects/app/a.jsonl", &[&line("a", "1"), &line("a", "1").replace("hello", "good bye")]);
+    lab.write(".claude/projects/app/b.jsonl", &[&line("b", "2")]);
+    let problems = lab.import();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("rejected"), "{problems:?}");
+    assert_eq!(lab.sessions(), [("b".to_string(), 1, None, None)]);
+}
+
+/// A backup that is brought back under another name can be older than the archive, and one of the two files
+/// goes on. The agents differ in whether a message has an id of its own.
+#[test]
+fn a_copy_that_goes_on_takes_the_session_with_it() {
+    let start = ["1", "2"].map(|id| CLAUDE_USER.replace("SESSION", "s").replace("ID", id));
+    let next = CLAUDE_USER.replace("SESSION", "s").replace("ID", "3");
+    let claude = (".claude/projects/app/s.jsonl", ".claude/projects/app-2/s.jsonl");
+    let header = r#"{"timestamp":"2026-12-24T15:00:00.000Z","type":"session_meta","payload":{"id":"s","cwd":"/work/app"}}"#;
+    let said = |text: &str| format!(r#"{{"timestamp":"2026-12-24T15:00:01.000Z","type":"event_msg","payload":{{"type":"user_message","message":"{text}"}}}}"#);
+    let codex = (".codex/sessions/2026/12/24/rollout-s.jsonl", ".codex/sessions/2026/12/25/rollout-s.jsonl");
+    let histories = [
+        ("claude-code", claude, start.to_vec(), next),
+        ("codex-cli", codex, vec![header.to_string(), said("one"), said("two")], said("three")),
+    ];
+    for (agent, (old, new), lines, next) in histories {
+        let lab = Lab::empty(agent);
+        let mut lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        lab.write(old, &lines);
+        assert_eq!(lab.import(), [""; 0], "{agent}");
+        lab.write(new, &lines[..lines.len() - 1]);
+        assert_eq!(lab.import(), [""; 0], "{agent}: the older copy");
+        assert_eq!(lab.sessions(), [("s".to_string(), 2, None, None)], "{agent}: the older copy");
+        lines.push(&next);
+        lab.write(new, &lines);
+        for run in 1..=2 {
+            assert_eq!(lab.import(), [""; 0], "{agent}: the copy goes on, run {run}");
+            assert_eq!(lab.sessions(), [("s".to_string(), 3, None, None)], "{agent}: the copy goes on, run {run}");
+        }
+        let hits = lab.archive.search(if agent == "codex-cli" { "three" } else { "hello" }, &Default::default()).unwrap();
+        assert_eq!(hits.len(), if agent == "codex-cli" { 1 } else { 3 }, "{agent}: search finds each message once");
+    }
+}
