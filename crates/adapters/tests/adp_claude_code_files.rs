@@ -233,6 +233,7 @@ fn claude_code_tool_results_drop_only_inline_image_and_document_data() {
     let adapter = get_builtin_adapter("claude-code").expect("builtin claude-code");
     let image_data = "AAAA".repeat(512);
     let pdf_data = "BBBB".repeat(512);
+    let nested_data = "CCCC".repeat(512);
     let text_document = json!({"type": "document", "source": {
         "type": "text", "media_type": "text/plain", "data": "Keep this document text."
     }});
@@ -256,6 +257,11 @@ fn claude_code_tool_results_drop_only_inline_image_and_document_data() {
         url_image,
         url_document,
         other_part,
+        {"type": "document", "source": {"type": "content", "content": [
+            text_part,
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": nested_data}},
+        ]}},
+        {"type": "document", "source": {"type": "content", "content": "Plain inner text."}},
     ]);
 
     let assistant = assistant_line(
@@ -286,6 +292,7 @@ fn claude_code_tool_results_drop_only_inline_image_and_document_data() {
     let serialized = serde_json::to_string(&sessions).unwrap();
     assert!(!serialized.contains(&image_data), "inline image data survived in the saved session");
     assert!(!serialized.contains(&pdf_data), "inline PDF data survived in the saved session");
+    assert!(!serialized.contains(&nested_data), "image data inside a document survived in the saved session");
 
     let results: BTreeMap<_, _> = sessions[0]
         .messages
@@ -309,6 +316,11 @@ fn claude_code_tool_results_drop_only_inline_image_and_document_data() {
         url_image,
         url_document,
         other_part,
+        {"type": "document", "source": {"type": "content", "content": [
+            text_part,
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg"}},
+        ]}},
+        {"type": "document", "source": {"type": "content", "content": "Plain inner text."}},
     ]);
     assert_eq!(results["t1"], (&expected, Some(false)));
     assert_eq!(results["t2"], (&json!("plain output"), Some(true)));
