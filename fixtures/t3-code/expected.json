@@ -1,0 +1,127 @@
+[
+  {
+    "session": {
+      "id": "5069ff81bc7462033a85c78961df8068b218f889bf32dba6d859529f75b4803a",
+      "agent_id": "t3-code",
+      "installation_id": null,
+      "native_id": "thread-1",
+      "provenance": {
+        "store": {
+          "id": "a4ba14f6aa93927fee4e652e8298d5bb50e227d0b8d517567542e6fc3469408d",
+          "namespace": "t3-code",
+          "canonical_root": "fixture://t3-code",
+          "profile_id": "synthetic"
+        },
+        "source_id": "t3-code-statev2",
+        "adapter_id": "t3-code",
+        "adapter_version": "0.1.0-unverified",
+        "source_path": "userdata/statev2.sqlite",
+        "file_identity": "synthetic:userdata/statev2.sqlite",
+        "generation": 1,
+        "checkpoint": {
+          "revision": 1,
+          "offset": 45056,
+          "records": 1,
+          "digest": "27278abab9287755ea31e1aca926828d3405dfc419edc62d8e229c41fcf0db7b"
+        }
+      },
+      "project_root": "/Users/developer/code/web-app",
+      "title": "Fix the login redirect",
+      "started_at": 1791795600000,
+      "ended_at": null,
+      "model": "devin-2.0",
+      "status": "completed",
+      "completion": {
+        "kind": "native_status",
+        "detail": "native thread status",
+        "native_event_id": null,
+        "at": 1791801000000
+      },
+      "turns": 1,
+      "usage": {
+        "semantics": "unknown",
+        "input_tokens": null,
+        "output_tokens": null,
+        "observations": []
+      },
+      "parent_id": null,
+      "native_parent_id": null
+    },
+    "messages": [
+      {
+        "id": "27c5f4deafaa04aae6904988c1b3627de4403e927ea7f920276ed694d1cc51ba",
+        "session_id": "5069ff81bc7462033a85c78961df8068b218f889bf32dba6d859529f75b4803a",
+        "native_id": "msg-1",
+        "seq": 1,
+        "role": "user",
+        "at": 1791795600000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "The login page redirects to a 404 after sign-in. Fix it."
+          }
+        ]
+      },
+      {
+        "id": "c00d0bf4ce8c003b17c6e272ef3c3c386d52f6ed2be54cd149abe812567c31aa",
+        "session_id": "5069ff81bc7462033a85c78961df8068b218f889bf32dba6d859529f75b4803a",
+        "native_id": "msg-2",
+        "seq": 2,
+        "role": "assistant",
+        "at": 1791795900000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "I will check the auth callback route."
+          },
+          {
+            "type": "tool_call",
+            "call_id": "item-4",
+            "native_id": "item-4",
+            "name": "command_execution",
+            "input": {
+              "command": "cat src/auth/callback.ts",
+              "description": "Read the auth callback route"
+            },
+            "files": []
+          },
+          {
+            "type": "tool_result",
+            "call_id": "item-4",
+            "output": "export function callback() { return redirect('/dashboard'); }",
+            "is_error": false
+          },
+          {
+            "type": "tool_call",
+            "call_id": "item-5",
+            "native_id": "item-5",
+            "name": "file_change",
+            "input": {
+              "additions": 3,
+              "deletions": 1,
+              "fileName": "src/auth/callback.ts",
+              "operation": "edit"
+            },
+            "files": [
+              "src/auth/callback.ts"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "501c1c185fc532daab91788cd328e9d519288e8526e5e2e28bae056e347cdfbb",
+        "session_id": "5069ff81bc7462033a85c78961df8068b218f889bf32dba6d859529f75b4803a",
+        "native_id": "msg-3",
+        "seq": 3,
+        "role": "assistant",
+        "at": 1791801000000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Fixed. The callback was redirecting to a route that did not exist."
+          }
+        ]
+      }
+    ]
+  }
+]

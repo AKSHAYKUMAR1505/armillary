@@ -1568,9 +1568,10 @@ mod tests {
             .filter(|a| !a.history_sources.is_empty())
             .map(|a| a.id.clone())
             .collect();
-        assert_eq!(history_adapters.len(), 22);
+        assert_eq!(history_adapters.len(), 23);
         assert!(history_adapters.contains(&"claude-code".to_string()));
         assert!(history_adapters.contains(&"codex-cli".to_string()));
+        assert!(history_adapters.contains(&"t3-code".to_string()));
     }
 
     #[test]

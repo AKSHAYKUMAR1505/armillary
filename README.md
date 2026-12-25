@@ -26,7 +26,7 @@ Seven views, named like the parts of an observatory:
 | **Orrery** | The live view. Each project is a sun, each running agent session is a planet circling it. A session that needs you swings to the front with a red halo and a "needs you" label. Arrow keys move between planets, Enter opens one. |
 | **Almanac** | History by day. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model. |
 | **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is planned (not in 0.1.3). |
-| **Field Guide** | An illustrated entry for each of the **80 agents** in the built-in catalogue, niche ones included: whether it is installed, where its data lives on this Mac, how much Armillary can do with it, and a link to its docs. |
+| **Field Guide** | An illustrated entry for each of the **81 agents** in the built-in catalogue, niche ones included: whether it is installed, where its data lives on this Mac, how much Armillary can do with it, and a link to its docs. |
 | **Switchboard** | Each agent's MCP servers and rules files (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor rules and others) side by side, differences highlighted. Read-only in 0.1: it never changes a file. Key-looking values are masked. |
 | **Launchpad** | Start an installed command-line agent, or a plain shell, in an embedded terminal inside one of your projects. |
 | **Search** | One box across every imported session (SQLite full-text search): prompts, replies, tool names and file paths, filtered by agent, project and date. A hit opens in the Folio. |
@@ -35,9 +35,9 @@ There are two themes (night, and a light "Day almanac") and a **first run**: an 
 
 ### Which agents are supported
 
-The catalogue has **80** built-in entries (the number of files in `crates/adapters/src/builtins`; the app reads the count from the registry). They are not all equal, and the Field Guide shows a coverage level for each (detect, history, live, config):
+The catalogue has **81** built-in entries (the number of files in `crates/adapters/src/builtins`; the app reads the count from the registry). They are not all equal, and the Field Guide shows a coverage level for each (detect, history, live, config):
 
-- **22 agents have a history importer**: Aider, Amp, Antigravity CLI, Claude Code, Cline, Continue, Crush, Cursor CLI, Factory Droid, Gemini CLI, GitHub Copilot CLI, Goose, Hermes Agent CLI, iFlow CLI, Kilo Code, Kimi Code CLI, Open Interpreter, OpenAI Codex CLI, OpenCode, Qoder CLI, Qwen Code, Roo Code.
+- **23 agents have a history importer**: Aider, Amp, Antigravity CLI, Claude Code, Cline, Continue, Crush, Cursor CLI, Factory Droid, Gemini CLI, GitHub Copilot CLI, Goose, Hermes Agent CLI, iFlow CLI, Kilo Code, Kimi Code CLI, Open Interpreter, OpenAI Codex CLI, OpenCode, Qoder CLI, Qwen Code, Roo Code, T3 Code.
 - The rest are detected (found installed, with their data folder shown) but their history is not imported.
 - The importers were built and tested against synthetic data laid out as each agent's files are laid out. That establishes how the parsers behave, not that they match the current release of each agent. Claude Code and Codex CLI are the two reference importers. Known gaps are listed in [demo/dataset/README.md](demo/dataset/README.md) ("Adapter limits found while building this").
 - The "needs you" state appears only when an agent writes a native waiting signal (for example a permission prompt); a quiet process is shown as unknown, never guessed.

@@ -1,0 +1,82 @@
+# T3 Code adapter. Coverage: history at thread level (SQLite statev2.sqlite),
+# messages and tool calls from the orchestration_v2 projection tables.
+# Paths verified against:
+#   https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/config.ts
+#     (deriveServerPaths: stateDir = <baseDir>/userdata, dbPath = <stateDir>/statev2.sqlite)
+#   https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/persistence/Migrations/OrchestrationV2/Foundation.ts
+#     (driver and provider_instance_id columns on projection tables)
+#   https://raw.githubusercontent.com/pingdotgg/t3code/main/packages/contracts/src/orchestrationV2.ts
+#     (OrchestrationV2ProviderThread.driver, OrchestrationV2AppThread.providerInstanceId)
+#   Default base directory ~/.t3 (T3CODE_HOME or --base-dir override); see docs/user/install.md
+# IMPORTANT: only threads whose provider driver Armillary does not already import are read.
+# Threads using claudeAgent, codex, cursor, opencode, copilot/githubCopilot, antigravity,
+# or ACP agents droid/kimi are skipped entirely: those agents write their own history
+# files which Armillary already imports, and importing them here would duplicate conversations.
+id = "t3-code"
+name = "T3 Code"
+vendor = "T3 Tools"
+family = "agent orchestrators"
+kind = "desktop"
+adapter_version = "0.1.0-unverified"
+homepage = "https://t3.codes"
+docs_url = "https://github.com/pingdotgg/t3code"
+coverage = "history"
+
+[detection]
+binaries = ["t3"]
+app_bundles = ["T3 Code"]
+version_args = ["--version"]
+
+[detection.paths.macos]
+data_folders = [
+    "~/.t3",
+    "~/Library/Application Support/t3code-v2",
+    "~/Library/Application Support/t3code-dev"
+]
+config_files = [
+    "~/.t3/userdata/settings.json"
+]
+
+[detection.paths.linux]
+data_folders = [
+    "~/.t3",
+    "~/.config/t3code-v2",
+    "~/.config/t3code-dev"
+]
+config_files = [
+    "~/.t3/userdata/settings.json"
+]
+
+[detection.paths.windows]
+data_folders = [
+    "%USERPROFILE%\\.t3",
+    "%APPDATA%\\t3code-v2",
+    "%APPDATA%\\t3code-dev"
+]
+config_files = [
+    "%USERPROFILE%\\.t3\\userdata\\settings.json"
+]
+
+[[history_sources]]
+id = "t3-code-statev2"
+format = "sqlite"
+module = "t3-code"
+source_unit = "shared_database"
+fixture_paths = ["userdata/statev2.sqlite"]
+
+[history_sources.paths]
+macos = [
+    "~/.t3/userdata/statev2.sqlite",
+    "~/Library/Application Support/t3code-v2/userdata/statev2.sqlite",
+    "~/Library/Application Support/t3code-dev/userdata/statev2.sqlite"
+]
+linux = [
+    "~/.t3/userdata/statev2.sqlite",
+    "~/.config/t3code-v2/userdata/statev2.sqlite",
+    "~/.config/t3code-dev/userdata/statev2.sqlite"
+]
+windows = [
+    "%USERPROFILE%\\.t3\\userdata\\statev2.sqlite",
+    "%APPDATA%\\t3code-v2\\userdata\\statev2.sqlite",
+    "%APPDATA%\\t3code-dev\\userdata\\statev2.sqlite"
+]

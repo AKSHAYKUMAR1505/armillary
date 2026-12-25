@@ -141,6 +141,7 @@ These come from how the current adapters read the files (`crates/adapters/src/bu
   `> ` is tool output, `Tokens:` lines are per-message usage). `/run` output never reaches the real file, so the dataset writes only the
   command and the `Added N lines of output` note. A session's native id is now `<file>#<start time>`.
 - **Goose.** The dataset writes times with an offset (`...Z`); real Goose writes `YYYY-MM-DD HH:MM:SS` in UTC, which imports too.
+- **T3 Code.** Only threads whose provider driver Armillary does not already import are read. Threads using `claudeAgent`, `codex`, `cursor`, `opencode`, `copilot`/`githubCopilot` or `antigravity` are skipped whole, because those agents write their own history files which Armillary imports through their own adapters. ACP registry threads (driver `acpRegistry`) are imported because the agentId (for example `devin`) lives in the provider instance settings file, not in the database; this means a Factory Droid or Kimi Code thread reached through the ACP registry would also be imported even though Armillary reads those agents from their own files. Reasoning items, system notices, approvals, checkpoints, plans, attachments and deleted threads are not imported. Token usage is not imported (the projection tables do not carry per-thread totals in a stable column). The database is read through the safe SQLite snapshot code with the same 64 MiB limit as the other readers; a T3 Code database over 64 MiB is reported as "too large" and skipped.
 
 ## Tests
 

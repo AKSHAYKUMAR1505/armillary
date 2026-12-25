@@ -17,7 +17,7 @@ After consent, the plaque tells you it reads (`ui/firstrun/src/host/ConsentPlaqu
 - Which agents are installed (it checks for their apps and commands).
 - Running agent processes, for the live Orrery.
 
-It looks only in the folders each agent keeps on this Mac, as listed in Armillary's catalogue (80 built-in entries; the plaque names the 76 that keep a data folder on macOS). The plaque shows them; the per-agent folders are in `crates/adapters/src/builtins/*.toml`. Of the 80, 22 have a history importer (see README.md); the rest are detected or have their config shown, not imported.
+It looks only in the folders each agent keeps on this Mac, as listed in Armillary's catalogue (81 built-in entries; the plaque names the 77 that keep a data folder on macOS). The plaque shows them; the per-agent folders are in `crates/adapters/src/builtins/*.toml`. Of the 81, 23 have a history importer (see README.md); the rest are detected or have their config shown, not imported.
 
 How it reads, from SPEC.md section 5 and the adapter tests:
 

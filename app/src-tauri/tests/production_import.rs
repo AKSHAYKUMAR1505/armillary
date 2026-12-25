@@ -91,23 +91,23 @@ fn test_all_22_history_adapters_are_wired() {
         .map(|a| a.id.clone())
         .collect();
 
-    // SPEC section 4/5: All 22 adapters with history must be wired
+    // SPEC section 4/5: All 23 adapters with history must be wired
     assert_eq!(
         history_adapters.len(),
-        22,
-        "All 22 adapters with history must be wired in builtin_adapters, got {:?}",
+        23,
+        "All 23 adapters with history must be wired in builtin_adapters, got {:?}",
         history_adapters
     );
 
-    let expected_22 = [
+    let expected_23 = [
         "aider", "amp", "antigravity-cli", "claude-code", "cline", "codex-cli",
         "continue", "crush", "cursor-cli", "factory-droid", "gemini-cli",
         "github-copilot-cli", "goose", "hermes-agent-cli", "iflow-cli",
         "kilo-code", "kimi-code-cli", "open-interpreter", "opencode",
-        "qoder-cli", "qwen-code", "roo-code",
+        "qoder-cli", "qwen-code", "roo-code", "t3-code",
     ];
 
-    for expected in &expected_22 {
+    for expected in &expected_23 {
         assert!(
             history_adapters.contains(&expected.to_string()),
             "Missing history adapter: {}",
