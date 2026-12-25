@@ -49,8 +49,10 @@ jobs:
       security-events: write
 
     steps:
-      # Only the Rust files and what they are built from can change the result. A run on main, the weekly run and
-      # a pull request whose list of files cannot be read always do the whole scan.
+      # The scan is left out only when every changed file is in a folder the Rust code never reads: the web code,
+      # the docs and the text files at the top. Anything else, and any new folder, is scanned, because the Rust code
+      # takes in more than .rs files. A run on main, the weekly run and a pull request whose list of files cannot be
+      # read always do the whole scan.
       - name: Look for Rust changes
         id: rust
         env:
@@ -60,7 +62,7 @@ jobs:
           changed=true
           # GitHub lists at most 3,000 files, so a longer list counts as unreadable too.
           if [ -n "$PULL" ] && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files" -q '.[] | .filename, (.previous_filename // empty)') && [ -n "$files" ] && [ "$(printf '%s\n' "$files" | wc -l)" -lt 3000 ]; then
-            printf '%s\n' "$files" | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)\.cargo/|(^|/)rust-toolchain|(^|/)tauri[^/]*\.conf\.json$|^\.github/' || changed=false
+            printf '%s\n' "$files" | grep -qvE '^(app/(src|tests|screenshots|scripts)/|design/|ui/|docs/|[^/]+\.md$)' || changed=false
           fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
       - name: Checkout repository
