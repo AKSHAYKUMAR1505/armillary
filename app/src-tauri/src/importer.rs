@@ -2144,15 +2144,23 @@ mod tests {
                 _ => ".config/Code/User/globalStorage",
             };
             let data = home.join(storage).join(extension);
-            let task = data.join("tasks/t1");
-            std::fs::create_dir_all(&task).unwrap();
-            let api = r#"[
-                {"role":"user","content":"Read the notes","ts":1791816000000},
-                {"role":"assistant","content":[{"type":"text","text":"Reading"},{"type":"tool_use","id":"c1","name":"read_file","input":{"path":"notes.md"}}],"ts":1791816001000},
-                {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"quillfern"}],"ts":1791816002000},
-                {"role":"assistant","content":"Done","ts":1791816003000}
-            ]"#;
-            std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
+            // The answer comes with other text in the first task, and in a message of its own in the second one.
+            for (name, answer) in [
+                ("t1", r#"{"type":"tool_result","tool_use_id":"c1","content":"quillfern"},{"type":"text","text":"More"}"#),
+                ("t2", r#"{"type":"tool_result","tool_use_id":"c1","content":"zephyrwick"}"#),
+            ] {
+                let task = data.join("tasks").join(name);
+                std::fs::create_dir_all(&task).unwrap();
+                let api = format!(
+                    r#"[
+                    {{"role":"user","content":"Read the notes","ts":1791816000000}},
+                    {{"role":"assistant","content":[{{"type":"text","text":"Reading"}},{{"type":"tool_use","id":"c1","name":"read_file","input":{{"path":"notes.md"}}}}],"ts":1791816001000}},
+                    {{"role":"user","content":[{answer}],"ts":1791816002000}},
+                    {{"role":"assistant","content":"Done","ts":1791816003000}}
+                ]"#
+                );
+                std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
+            }
 
             let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
             let env = scoped_env(&home);
@@ -2180,17 +2188,29 @@ mod tests {
             let mut stored = 0;
             for source in &before.history_sources {
                 for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap() {
-                    for session in &mut batch.sessions {
-                        for message in &mut session.messages {
-                            message.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
-                        }
-                        session.messages.retain(|m| !m.blocks.is_empty());
-                        stored += session.messages.len();
+                    // Without the results, a message that had nothing else was not there and did not count.
+                    let session = &mut batch.sessions[0];
+                    for message in &mut session.messages {
+                        message.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
                     }
+                    session.messages.retain(|m| !m.blocks.is_empty());
+                    batch.source.checkpoint.records = session.messages.len() as u64;
+                    session.session.provenance = batch.source.clone();
+                    for (i, message) in session.messages.iter_mut().enumerate() {
+                        message.seq = i as u32 + 1;
+                        message.id = armillary_model::normalized_message_id(
+                            &session.session.id,
+                            None,
+                            &batch.source.key(),
+                            batch.source.generation,
+                            message.seq,
+                        );
+                    }
+                    stored += session.messages.len();
                     archive.import_batch(&batch).unwrap();
                 }
             }
-            assert_eq!(stored, 3, "{agent}");
+            assert_eq!(stored, 4 + 3, "{agent}");
             assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty(), "{agent}");
 
             let targets = vec![ImportTarget { adapter, data_dirs: vec![data] }];
@@ -2200,8 +2220,10 @@ mod tests {
                 importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
                 let diagnostics = archive.recent_diagnostics(100).unwrap();
                 assert!(diagnostics.is_empty(), "{agent}: {diagnostics:?}");
-                assert_eq!(archive.stats().unwrap().messages, 4, "{agent}");
-                assert_eq!(archive.search("quillfern", &SearchFilter::default()).unwrap().len(), 1, "{agent}");
+                assert_eq!(archive.stats().unwrap().messages, 4 + 4, "{agent}");
+                for answer in ["quillfern", "zephyrwick"] {
+                    assert_eq!(archive.search(answer, &SearchFilter::default()).unwrap().len(), 1, "{agent}: {answer}");
+                }
             }
         }
     }

@@ -147,6 +147,9 @@ fn a_named_session_takes_the_place_of_one_with_empty_copilot_tool_calls() {
         let page = archive.sessions_query(&SessionFilter::default()).unwrap();
         assert_eq!(page.total, sessions, "{before}");
         assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 1);
+        // And the same file once more changes nothing.
+        assert!(!archive.import_batch(&new).unwrap().applied);
+        assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, sessions, "{before}");
     }
 }
 
@@ -163,4 +166,30 @@ fn an_empty_copilot_tool_call_needs_a_tool_call_in_the_new_reading() {
     new.sessions[0].session.provenance = new.source.clone();
     assert!(archive.import_batch(&new).unwrap().applied);
     assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 2);
+}
+
+/// Cline's database has one session per row and no messages. Another row is no reason to drop one.
+#[test]
+fn a_named_session_without_messages_stays_when_another_one_is_read_from_its_file() {
+    for (named, sessions) in [(true, 2), (false, 1)] {
+        let archive = archive();
+        let mut old = batch(1, 1, "p");
+        old.sessions[0].messages.clear();
+        old.sessions[0].session.turns = 0;
+        if !named {
+            old = nameless(old);
+        }
+        archive.import_batch(&old).unwrap();
+        let mut new = batch(1, 2, "p");
+        new.source.adapter_version = "2".into();
+        new.source.checkpoint.digest = old.source.checkpoint.digest.clone();
+        let session = &mut new.sessions[0];
+        session.session.provenance = new.source.clone();
+        session.session.native_id = Some("other".into());
+        session.session.id = stable_session_id(&new.source.store.id, "other");
+        session.session.turns = 0;
+        session.messages.clear();
+        assert!(archive.import_batch(&new).unwrap().applied);
+        assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, sessions, "named {named}");
+    }
 }

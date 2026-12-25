@@ -1280,10 +1280,15 @@ fn drop_misread_sessions(
             continue;
         }
         let accepted = load_messages(tx, id)?;
-        let Some(same) = batch.sessions.iter().find(|n| holds_all(&n.messages, &accepted)) else {
+        let Some(dropped) = stored_session(tx, id)? else {
             continue;
         };
-        let Some(dropped) = stored_session(tx, id)? else {
+        // Nothing says that a session with its own id and no messages is one of these: Cline's database lists
+        // several, each read on its own.
+        if accepted.is_empty() && dropped.native_id.is_some() {
+            continue;
+        }
+        let Some(same) = batch.sessions.iter().find(|n| holds_all(&n.messages, &accepted)) else {
             continue;
         };
         // Two of them would mix their counts, and then neither can be told from the other.
