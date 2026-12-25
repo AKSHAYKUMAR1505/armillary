@@ -60,7 +60,7 @@ jobs:
           changed=true
           # GitHub lists at most 3,000 files, so a longer list counts as unreadable too.
           if [ -n "$PULL" ] && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files" -q '.[] | .filename, (.previous_filename // empty)') && [ -n "$files" ] && [ "$(printf '%s\n' "$files" | wc -l)" -lt 3000 ]; then
-            printf '%s\n' "$files" | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)\.cargo/|(^|/)rust-toolchain|(^|/)tauri[^/]*\.conf\.json$' || changed=false
+            printf '%s\n' "$files" | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)\.cargo/|(^|/)rust-toolchain|(^|/)tauri[^/]*\.conf\.json$|^\.github/' || changed=false
           fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
       - name: Checkout repository
