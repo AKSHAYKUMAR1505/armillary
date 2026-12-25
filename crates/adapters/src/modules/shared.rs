@@ -71,6 +71,27 @@ pub fn extract_text_from_content(content: &Value) -> String {
     String::new()
 }
 
+/// Normalize a tool result from a Cline-family history content block.
+pub fn tool_result_from_block(block: &Value) -> ContentBlock {
+    let call_id = ["tool_use_id", "call_id"]
+        .into_iter()
+        .filter_map(|key| block.get(key).and_then(Value::as_str))
+        .find(|id| !id.is_empty())
+        .unwrap_or("call_1")
+        .to_string();
+    let output = block
+        .get("content")
+        .or_else(|| block.get("output"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let is_error = block.get("is_error").and_then(Value::as_bool);
+    ContentBlock::ToolResult {
+        call_id,
+        output,
+        is_error,
+    }
+}
+
 /// Parses ISO 8601 or numeric Unix millisecond timestamp.
 pub fn parse_timestamp_val(val: &Value) -> Option<i64> {
     if let Some(n) = val.as_i64() {

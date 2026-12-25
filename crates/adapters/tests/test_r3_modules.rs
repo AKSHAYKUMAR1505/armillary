@@ -1,7 +1,8 @@
 use orrery_adapters::adapter_spec::{AdapterDef, HistorySourceDef};
 use orrery_adapters::engine::AdapterEngine;
-use orrery_adapters::model::{ContentBlock, UsageSemantics};
+use orrery_adapters::model::{ContentBlock, Message, UsageSemantics};
 use rusqlite::Connection;
+use serde_json::{json, Value};
 use std::fs;
 use tempfile::tempdir;
 
@@ -39,6 +40,209 @@ fn make_adapter(id: &str, module: &str) -> AdapterDef {
             module: Some(module.to_string()),
         }],
     }
+}
+
+fn tool_result_messages() -> Value {
+    json!([
+        {"role": "user", "content": "Read the example"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Checking"},
+            {"type": "tool_use", "id": "call_7", "name": "read_file",
+             "input": {"path": "synthetic/example.txt"}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_7", "call_id": "ignored",
+             "content": "3 tests passed", "is_error": false}
+        ]},
+        {"role": "assistant", "content": [
+            {"type": "tool-call", "call_id": "call_8", "toolName": "check",
+             "args": {"path": "synthetic/other.txt"}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "Another result"},
+            {"type": "tool_result", "call_id": "call_8",
+             "output": [{"type": "text", "text": "synthetic failure"}, {"count": 4}],
+             "is_error": true}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": null, "call_id": "unused",
+             "content": null, "output": "unused", "is_error": "true"}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result"}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "", "call_id": "empty-primary"}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": 7, "call_id": "non-string-primary"}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "", "call_id": ""},
+            {"type": "tool_result", "tool_use_id": null, "call_id": 7}
+        ]},
+        {"role": "assistant", "content": "Done"}
+    ])
+}
+
+fn assert_tool_result_messages(messages: &[Message]) {
+    // All four readers use the first nonempty call ID, preserving the other fields.
+    let missing =
+        json!({"type": "tool_result", "call_id": "call_1", "output": null, "is_error": null});
+    let expected = vec![
+        (
+            "user",
+            json!([{"type": "text", "text": "Read the example"}]),
+        ),
+        (
+            "assistant",
+            json!([
+                {"type": "text", "text": "Checking"},
+                {"type": "tool_call", "call_id": "call_7", "native_id": "call_7", "name": "read_file",
+                 "input": {"path": "synthetic/example.txt"}, "files": ["synthetic/example.txt"]}
+            ]),
+        ),
+        (
+            "user",
+            json!([{"type": "tool_result", "call_id": "call_7",
+            "output": "3 tests passed", "is_error": false}]),
+        ),
+        (
+            "assistant",
+            json!([{"type": "tool_call", "call_id": "call_8", "native_id": "call_8",
+            "name": "check", "input": {"path": "synthetic/other.txt"}, "files": ["synthetic/other.txt"]}]),
+        ),
+        (
+            "user",
+            json!([
+                {"type": "text", "text": "Another result"},
+                {"type": "tool_result", "call_id": "call_8", "is_error": true,
+                 "output": [{"type": "text", "text": "synthetic failure"}, {"count": 4}]}
+            ]),
+        ),
+        (
+            "user",
+            json!([{"type": "tool_result", "call_id": "unused", "output": null, "is_error": null}]),
+        ),
+        ("user", json!([missing.clone()])),
+        (
+            "user",
+            json!([{"type": "tool_result", "call_id": "empty-primary", "output": null, "is_error": null}]),
+        ),
+        (
+            "user",
+            json!([{"type": "tool_result", "call_id": "non-string-primary", "output": null, "is_error": null}]),
+        ),
+        ("user", json!([missing.clone(), missing])),
+        ("assistant", json!([{"type": "text", "text": "Done"}])),
+    ];
+    assert_eq!(messages.len(), expected.len());
+    for (index, (message, (role, blocks))) in messages.iter().zip(expected).enumerate() {
+        assert_eq!(message.seq, (index + 1) as u32);
+        assert_eq!(message.role, role);
+        assert_eq!(serde_json::to_value(&message.blocks).unwrap(), blocks);
+    }
+}
+
+fn assert_extension_tool_results(module: &str) {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let task = root.join("tasks").join("invented-task");
+    fs::create_dir_all(&task).unwrap();
+    fs::write(
+        task.join("api_conversation_history.json"),
+        tool_result_messages().to_string(),
+    )
+    .unwrap();
+    let ui: Vec<Value> = (0..11)
+        .map(|i| {
+            json!({"ts": 1_791_816_000_000_i64 + i * 1000, "type": "say", "say": "text",
+                       "text": "Invented UI companion"})
+        })
+        .collect();
+    fs::write(task.join("ui_messages.json"), json!(ui).to_string()).unwrap();
+
+    // Without an API text message, the result must still supply the transcript,
+    // with or without a companion UI history.
+    let only = json!([{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "only-call", "content": "invented output"}
+    ]}]);
+    for name in ["result-only", "result-with-ui"] {
+        let task = root.join("tasks").join(name);
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("api_conversation_history.json"), only.to_string()).unwrap();
+        if name == "result-with-ui" {
+            fs::write(
+                task.join("ui_messages.json"),
+                json!([{"ts": 1_791_816_000_000_i64,
+                "type": "say", "say": "text", "text": "Invented UI fallback"}])
+                .to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    let adapter = make_adapter(module, module);
+    let sessions = AdapterEngine::process_fixture_dir(&adapter, root).unwrap();
+    let mixed = sessions
+        .iter()
+        .find(|s| s.session.native_id.as_deref() == Some("invented-task"))
+        .unwrap();
+    assert_tool_result_messages(&mixed.messages);
+    assert_eq!(sessions.len(), 3);
+    for name in ["result-only", "result-with-ui"] {
+        let session = sessions
+            .iter()
+            .find(|s| s.session.native_id.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages[0].role, "user");
+        assert_eq!(
+            session.messages[0].blocks,
+            vec![ContentBlock::ToolResult {
+                call_id: "only-call".into(),
+                output: json!("invented output"),
+                is_error: None,
+            }]
+        );
+    }
+}
+
+#[test]
+fn test_cline_extension_tool_results() {
+    assert_extension_tool_results("cline");
+}
+
+#[test]
+fn test_roo_code_extension_tool_results() {
+    assert_extension_tool_results("roo-code");
+}
+
+#[test]
+fn test_kilo_code_extension_tool_results() {
+    assert_extension_tool_results("kilo-code");
+}
+
+#[test]
+fn test_cline_cli_tool_results() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let session = root.join("sessions").join("invented-cli");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(
+        session.join("invented-cli.json"),
+        json!({"session_id": "invented-cli",
+        "prompt": "Synthetic CLI control", "started_at": 1_791_816_000_000_i64})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        session.join("invented-cli.messages.json"),
+        json!({"messages": tool_result_messages()}).to_string(),
+    )
+    .unwrap();
+    let adapter = make_adapter("cline", "cline");
+    let sessions = AdapterEngine::process_fixture_dir(&adapter, root).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_tool_result_messages(&sessions[0].messages);
 }
 
 #[test]

@@ -9,6 +9,7 @@
 use super::shared::{
     build_session, extract_files_from_value, extract_text_from_content, fold_digest, make_batch,
     make_provenance, open_sqlite_snapshot, parse_timestamp_val, read_json_file,
+    tool_result_from_block,
 };
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
@@ -232,23 +233,7 @@ fn parse_cli_session(
                                 files,
                             });
                         } else if kind == "tool_result" {
-                            let call_id = b
-                                .get("tool_use_id")
-                                .or_else(|| b.get("call_id"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let output = b
-                                .get("content")
-                                .or_else(|| b.get("output"))
-                                .cloned()
-                                .unwrap_or(Value::Null);
-                            let is_error = b.get("is_error").and_then(Value::as_bool);
-                            blocks.push(ContentBlock::ToolResult {
-                                call_id,
-                                output,
-                                is_error,
-                            });
+                            blocks.push(tool_result_from_block(b));
                         }
                     }
                 }
@@ -419,6 +404,8 @@ fn parse_task_dir(
                                     input: input_val,
                                     files,
                                 });
+                            } else if kind == "tool_result" {
+                                blocks.push(tool_result_from_block(b));
                             }
                         }
                     }

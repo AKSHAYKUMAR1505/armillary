@@ -7,7 +7,7 @@
 
 use super::shared::{
     build_session, extract_files_from_value, extract_text_from_content, fold_digest, make_batch,
-    make_provenance, parse_timestamp_val, read_json_file,
+    make_provenance, parse_timestamp_val, read_json_file, tool_result_from_block,
 };
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
@@ -174,6 +174,8 @@ fn parse_roo_task_dir(
                                     input: input_val,
                                     files,
                                 });
+                            } else if kind == "tool_result" {
+                                blocks.push(tool_result_from_block(b));
                             }
                         }
                     }
