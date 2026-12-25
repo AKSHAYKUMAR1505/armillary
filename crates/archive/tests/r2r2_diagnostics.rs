@@ -77,12 +77,16 @@ fn diagnostics_of_an_earlier_build_are_kept_without_an_adapter() {
     a.import_batch(&old).unwrap();
     drop(a);
     let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch("ALTER TABLE import_diagnostics DROP COLUMN adapter_id; PRAGMA user_version = 5").unwrap();
+    conn.execute_batch("ALTER TABLE import_diagnostics DROP COLUMN adapter_id").unwrap();
     drop(conn);
 
     let a = Archive::open(&path).unwrap();
+    // A released version can write beside this one and names no adapter.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("INSERT INTO import_diagnostics(source_key,payload) SELECT 'later',payload FROM import_diagnostics", []).unwrap();
+    assert_eq!(a.schema_version().unwrap(), 5, "released versions still open the archive");
     assert_eq!(a.diagnostics(&old.source.key()).unwrap()[0], old.diagnostics[0]);
     let none = std::collections::HashSet::new();
     assert_eq!(a.retain_diagnostics(&["limit"], &none, &|adapter| adapter.is_some()).unwrap(), 0);
-    assert_eq!(a.retain_diagnostics(&["limit"], &none, &|adapter| adapter.is_none()).unwrap(), 1);
+    assert_eq!(a.retain_diagnostics(&["limit"], &none, &|adapter| adapter.is_none()).unwrap(), 2);
 }

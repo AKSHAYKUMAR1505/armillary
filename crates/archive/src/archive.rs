@@ -162,6 +162,18 @@ impl Archive {
             schema::set_version(&tx, schema::LATEST_VERSION)?;
             tx.commit()?;
         }
+        // The adapter whose source a diagnostic is about, so that a run over some agents can drop the old notices of
+        // those agents only. A source key does not tell it. The column can be empty and the version stays, so
+        // released versions still open the archive and add their own diagnostics to it.
+        let adapter = "SELECT 1 FROM pragma_table_info('import_diagnostics') WHERE name='adapter_id'";
+        if !conn.prepare(adapter)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            // Another copy of the app may have added it while this one waited.
+            if !tx.prepare(adapter)?.exists([])? {
+                tx.execute_batch("ALTER TABLE import_diagnostics ADD COLUMN adapter_id TEXT")?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -1734,7 +1746,7 @@ fn migrate_legacy(tx: &Transaction<'_>) -> Result<()> {
             tx.execute("INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload) VALUES(?1,?2,?3,1,?4,?5,?6)",params![m.id,id,key,m.seq,m.at,serde_json::to_string(m)?])?;
         }
         index_session(tx, &session, &messages)?;
-        // The table of that version has no adapter yet.
+        // The column for the adapter comes after the migrations.
         let d = ImportDiagnostic{source_key:key,code:"legacy_identity_unresolved".into(),message:format!("v1 session {old_id} migrated without guessing a profile; prior lifecycle={status}, prior ended_at={ended:?}, prior parent link requires source reimport"),retryable:false};
         tx.execute("INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)", params![d.source_key, serde_json::to_string(&d)?])?;
     }

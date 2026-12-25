@@ -4,7 +4,7 @@
 use rusqlite::Transaction;
 
 /// Current schema version. Bump and append a migration when the shape changes.
-pub const LATEST_VERSION: u32 = 6;
+pub const LATEST_VERSION: u32 = 5;
 
 pub fn current_version(tx: &Transaction<'_>) -> rusqlite::Result<u32> {
     tx.query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -22,7 +22,6 @@ pub fn migrate(tx: &Transaction<'_>, v: u32) -> rusqlite::Result<()> {
         3 => tx.execute_batch(SCHEMA_V3),
         4 => tx.execute_batch(SCHEMA_V4),
         5 => tx.execute_batch(SCHEMA_V5),
-        6 => tx.execute_batch(SCHEMA_V6),
         _ => panic!("no migration for version {v}"),
     }
 }
@@ -212,17 +211,4 @@ INSERT INTO earlier_usage_new(source_key, session_id, payload)
 SELECT source_key, session_id, payload FROM earlier_usage;
 DROP TABLE earlier_usage;
 ALTER TABLE earlier_usage_new RENAME TO earlier_usage;
-"#;
-
-/// The adapter whose source a diagnostic is about, so that a run over some agents can drop the old notices
-/// of those agents only. A source key does not tell it. Unknown for the diagnostics of earlier builds.
-const SCHEMA_V6: &str = r#"
-CREATE TABLE import_diagnostics_new (
-    id INTEGER PRIMARY KEY, source_key TEXT NOT NULL, adapter_id TEXT, payload TEXT NOT NULL
-);
-INSERT INTO import_diagnostics_new(id, source_key, payload)
-SELECT id, source_key, payload FROM import_diagnostics;
-DROP TABLE import_diagnostics;
-ALTER TABLE import_diagnostics_new RENAME TO import_diagnostics;
-CREATE INDEX idx_cf_diagnostics_source ON import_diagnostics(source_key);
 "#;
