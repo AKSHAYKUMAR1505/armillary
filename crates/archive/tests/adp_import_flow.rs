@@ -247,3 +247,32 @@ fn a_cline_database_row_without_an_id_does_not_hide_the_others() {
     import_all(&archive, "cline", dir.path());
     assert_eq!(archive.stats().unwrap().sessions, 2);
 }
+
+#[test]
+fn cline_database_sessions_missing_from_a_1_1_0_archive_come_in_after_the_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT,
+                               started_at TEXT, ended_at TEXT, model TEXT);
+         INSERT INTO sessions(session_id, prompt) VALUES ('one', '1'), ('two', '2'), ('three', '3');",
+    )
+    .unwrap();
+    drop(db);
+    let adapter = get_builtin_adapter("cline").unwrap();
+    let mut now = AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0);
+    // 1.1.0 stored the first session of the database and was refused the others.
+    let mut before = now.clone();
+    before.source.adapter_version = "1.1.0".into();
+    before.sessions.truncate(1);
+    revision(&mut before, 1);
+    assert_ne!(now.source.adapter_version, before.source.adapter_version, "the version makes the importer read it again");
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("cline")).unwrap();
+    assert!(archive.import_batch(&before).unwrap().applied);
+    // The importer gives another adapter version of the same bytes the next revision.
+    revision(&mut now, 2);
+    assert!(archive.import_batch(&now).unwrap().applied);
+    assert_eq!(archive.stats().unwrap().sessions, 3);
+    assert_eq!(archive.import_batch(&now).unwrap().reason.as_deref(), Some("replay"));
+}
