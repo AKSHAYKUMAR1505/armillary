@@ -162,6 +162,18 @@ impl Archive {
             schema::set_version(&tx, schema::LATEST_VERSION)?;
             tx.commit()?;
         }
+        // The adapter whose source a diagnostic is about, so that a run over some agents can drop the old notices of
+        // those agents only. A source key does not tell it. The column can be empty and the version stays, so
+        // released versions still open the archive and add their own diagnostics to it.
+        let adapter = "SELECT 1 FROM pragma_table_info('import_diagnostics') WHERE name='adapter_id'";
+        if !conn.prepare(adapter)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            // Another copy of the app may have added it while this one waited.
+            if !tx.prepare(adapter)?.exists([])? {
+                tx.execute_batch("ALTER TABLE import_diagnostics ADD COLUMN adapter_id TEXT")?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -206,12 +218,13 @@ impl Archive {
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
         let result = self.apply_batch(batch);
         if let Err(e) = &result {
-            self.record_diagnostic(&ImportDiagnostic {
+            let rejected = ImportDiagnostic {
                 source_key: batch.source.key(),
                 code: "rejected".into(),
                 message: e.to_string(),
                 retryable: false,
-            })?;
+            };
+            diagnostic(&self.conn.lock().unwrap(), &batch.source.adapter_id, &rejected)?;
         }
         result
     }
@@ -223,11 +236,12 @@ impl Archive {
             if d.source_key != key {
                 return invalid("diagnostic source does not match batch");
             }
-            diagnostic(&tx, d)?;
+            diagnostic(&tx, &batch.source.adapter_id, d)?;
         }
         if batch.read_status != ReadStatus::Complete {
             diagnostic(
                 &tx,
+                &batch.source.adapter_id,
                 &ImportDiagnostic {
                     source_key: key,
                     code: "incomplete".into(),
@@ -262,7 +276,7 @@ impl Archive {
             let same_revision =
                 p.generation == old.generation && p.checkpoint.revision == old.checkpoint.revision;
             if stale || (*tombstoned && p.generation <= old.generation) {
-                diagnostic(&tx,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
+                diagnostic(&tx,&batch.source.adapter_id,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
                 tx.commit()?;
                 return Ok(ImportOutcome {
                     applied: false,
@@ -354,6 +368,7 @@ impl Archive {
                     }
                     diagnostic(
                         &tx,
+                        &batch.source.adapter_id,
                         &ImportDiagnostic {
                             source_key: key,
                             code: "conflicting_sequence".into(),
@@ -645,6 +660,7 @@ impl Archive {
         )?;
         diagnostic(
             &tx,
+            &deletion.source.adapter_id,
             &ImportDiagnostic {
                 source_key: key,
                 code: "deleted".into(),
@@ -653,13 +669,6 @@ impl Archive {
             },
         )?;
         tx.commit()?;
-        Ok(())
-    }
-    fn record_diagnostic(&self, d: &ImportDiagnostic) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)",
-            params![d.source_key, serde_json::to_string(d)?],
-        )?;
         Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
@@ -684,34 +693,33 @@ impl Archive {
             .execute("DELETE FROM import_diagnostics WHERE source_key=?1", params![key])?;
         Ok(())
     }
-    /// Drop the diagnostics with `code` whose source is not in `keep` (a full import run's sources:
-    /// a skip notice for a file that is gone). Returns how many rows went.
-    pub fn retain_diagnostics_with_code(
+    /// Drop the diagnostics with one of `codes` whose source is not in `keep` and whose adapter `was_read`
+    /// (after a run, the sources and the adapters it read: a notice for a file that is gone). The adapter is
+    /// None for a diagnostic of an earlier build. Returns how many rows went.
+    pub fn retain_diagnostics(
         &self,
-        code: &str,
+        codes: &[&str],
         keep: &std::collections::HashSet<String>,
+        was_read: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let rows: Vec<(i64, String, String)> = {
-            let mut s = conn.prepare("SELECT id,source_key,payload FROM import_diagnostics")?;
-            let v = s
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            v
-        };
+        let rows: Vec<(i64, String, Option<String>, String)> = conn
+            .prepare("SELECT id,source_key,adapter_id,payload FROM import_diagnostics")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         let mut dropped = 0usize;
-        for (id, key, payload) in rows {
+        for (id, key, adapter, payload) in rows {
             let d: ImportDiagnostic = serde_json::from_str(&payload)?;
-            if d.code == code && !keep.contains(&key) {
+            if codes.contains(&d.code.as_str()) && !keep.contains(&key) && was_read(adapter.as_deref()) {
                 conn.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
                 dropped += 1;
             }
         }
         Ok(dropped)
     }
-    /// Like `recent_diagnostics`, plus every older row with `code`, newest first: the Field Guide's
-    /// skip notices never fall out of its list behind newer diagnostics.
-    pub fn recent_diagnostics_keeping(&self, limit: u32, code: &str) -> Result<Vec<ImportDiagnostic>> {
+    /// Like `recent_diagnostics`, plus every older row with one of `codes`, newest first: the Field
+    /// Guide's notices never fall out of its list behind newer diagnostics.
+    pub fn recent_diagnostics_keeping(&self, limit: u32, codes: &[&str]) -> Result<Vec<ImportDiagnostic>> {
         let limit = limit.clamp(1, 500) as usize;
         let conn = self.conn.lock().unwrap();
         let mut s = conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC")?;
@@ -719,7 +727,7 @@ impl Archive {
         Ok(all
             .into_iter()
             .enumerate()
-            .filter(|(i, d)| *i < limit || d.code == code)
+            .filter(|(i, d)| *i < limit || codes.contains(&d.code.as_str()))
             .map(|(_, d)| d)
             .collect())
     }
@@ -984,10 +992,10 @@ fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Res
     }
     Ok(())
 }
-fn diagnostic(tx: &Transaction<'_>, d: &ImportDiagnostic) -> Result<()> {
-    tx.execute(
-        "INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)",
-        params![d.source_key, serde_json::to_string(d)?],
+fn diagnostic(conn: &Connection, adapter_id: &str, d: &ImportDiagnostic) -> Result<()> {
+    conn.execute(
+        "INSERT INTO import_diagnostics(source_key,adapter_id,payload) VALUES(?1,?2,?3)",
+        params![d.source_key, adapter_id, serde_json::to_string(d)?],
     )?;
     Ok(())
 }
@@ -1738,7 +1746,9 @@ fn migrate_legacy(tx: &Transaction<'_>) -> Result<()> {
             tx.execute("INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload) VALUES(?1,?2,?3,1,?4,?5,?6)",params![m.id,id,key,m.seq,m.at,serde_json::to_string(m)?])?;
         }
         index_session(tx, &session, &messages)?;
-        diagnostic(tx,&ImportDiagnostic{source_key:key,code:"legacy_identity_unresolved".into(),message:format!("v1 session {old_id} migrated without guessing a profile; prior lifecycle={status}, prior ended_at={ended:?}, prior parent link requires source reimport"),retryable:false})?;
+        // The column for the adapter comes after the migrations.
+        let d = ImportDiagnostic{source_key:key,code:"legacy_identity_unresolved".into(),message:format!("v1 session {old_id} migrated without guessing a profile; prior lifecycle={status}, prior ended_at={ended:?}, prior parent link requires source reimport"),retryable:false};
+        tx.execute("INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)", params![d.source_key, serde_json::to_string(&d)?])?;
     }
     let live_rows = {
         let mut s = tx.prepare("SELECT session_id,since FROM legacy_live")?;

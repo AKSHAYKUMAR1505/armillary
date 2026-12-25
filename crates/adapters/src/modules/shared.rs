@@ -323,6 +323,43 @@ pub fn reader_error_code(e: &crate::readers::jsonl::ReaderError) -> &'static str
         ReaderError::Limit(_) => "limit",
         ReaderError::Changed(_) => "changed",
         ReaderError::Parse(_) => "parse",
+        ReaderError::DamagedLine(_) => "damaged_line",
+    }
+}
+
+/// What is said about a file of `source` that could not be read or understood. A file over a limit and
+/// one with a damaged line get plain words with their name, which the Field Guide shows.
+pub fn failure_diagnostic(
+    source: &SourceProvenance,
+    file: &str,
+    error: &crate::readers::jsonl::ReaderError,
+) -> armillary_model::ImportDiagnostic {
+    use crate::readers::jsonl::ReaderError;
+    let message = match error {
+        ReaderError::Limit(why) if why.starts_with("too many") => {
+            let cap = crate::boundary::MAX_SOURCE_RECORDS;
+            format!("Skipped, too large (over {},{:03} records): {file}", cap / 1000, cap % 1000)
+        }
+        ReaderError::Limit(_) => format!("Skipped, too large (over 64 MiB): {file}"),
+        ReaderError::DamagedLine(_) => format!("Not updated, damaged line in {file}"),
+        other => other.to_string(),
+    };
+    armillary_model::ImportDiagnostic {
+        source_key: source.key(),
+        code: reader_error_code(error).into(),
+        message,
+        retryable: matches!(error, ReaderError::Io(_) | ReaderError::Changed(_)),
+    }
+}
+
+/// What is said about a database that was read without `count` of its sessions.
+pub fn left_out_diagnostic(source: &SourceProvenance, count: usize) -> armillary_model::ImportDiagnostic {
+    let what = if count == 1 { "1 session, cannot read its row" } else { &format!("{count} sessions, cannot read their rows") };
+    armillary_model::ImportDiagnostic {
+        source_key: source.key(),
+        code: "left_out".into(),
+        message: format!("Left out {what} in {}", source.source_path),
+        retryable: false,
     }
 }
 
@@ -336,14 +373,20 @@ pub fn failed_file_batch(
     relative_path: &str,
     error: &crate::readers::jsonl::ReaderError,
 ) -> ImportBatch {
-    use crate::readers::jsonl::ReaderError;
+    failed_part_batch(adapter, source, context, relative_path, relative_path, error)
+}
+
+/// `failed_file_batch` for a source of more than one file, of which `part` is the one that failed.
+pub fn failed_part_batch(
+    adapter: &AdapterDef,
+    source: &HistorySourceDef,
+    context: &SourceContext,
+    relative_path: &str,
+    part: &str,
+    error: &crate::readers::jsonl::ReaderError,
+) -> ImportBatch {
     let provenance = make_provenance(context, adapter, source, relative_path, 0, 0, &"0".repeat(64));
-    let diagnostic = armillary_model::ImportDiagnostic {
-        source_key: provenance.key(),
-        code: reader_error_code(error).into(),
-        message: error.to_string(),
-        retryable: matches!(error, ReaderError::Io(_) | ReaderError::Changed(_)),
-    };
+    let diagnostic = failure_diagnostic(&provenance, part, error);
     ImportBatch {
         source: provenance,
         mode: ImportMode::Snapshot,

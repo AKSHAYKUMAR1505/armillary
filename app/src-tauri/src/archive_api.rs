@@ -656,8 +656,8 @@ pub fn import_diagnostics_core(
             }
             archive.diagnostics(key)
         }
-        // Skip notices ("limit") are kept whatever came after them (R-3).
-        None => archive.recent_diagnostics_keeping(100, "limit"),
+        // The notices of the Field Guide are kept whatever came after them (R-3).
+        None => archive.recent_diagnostics_keeping(100, &crate::importer::NOTICES),
     };
     result.map_err(|e| ApiError::archive_failed(e.to_string()))
 }

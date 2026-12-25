@@ -304,20 +304,7 @@ impl AdapterEngine {
                 live_updates: vec![],
             },
             Err(e) => {
-                let code = match &e {
-                    ReaderError::CredentialBlocked(_) => "credential_blocked",
-                    ReaderError::Boundary(_) => "boundary",
-                    ReaderError::Io(_) => "io",
-                    ReaderError::Limit(_) => "limit",
-                    ReaderError::Changed(_) => "changed",
-                    ReaderError::Parse(_) => "parse",
-                };
-                let d = ImportDiagnostic {
-                    source_key: provenance.key(),
-                    code: code.into(),
-                    message: e.to_string(),
-                    retryable: matches!(e, ReaderError::Io(_) | ReaderError::Changed(_)),
-                };
+                let d = crate::modules::shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
                 ImportBatch {
                     source: provenance,
                     mode: ImportMode::Snapshot,

@@ -15,6 +15,9 @@ pub enum ReaderError {
     Io(#[from] std::io::Error),
     #[error("Parse error: {0}")]
     Parse(String),
+    /// A line of a JSONL file that is not a record.
+    #[error("Parse error: {0}")]
+    DamagedLine(String),
     #[error("Resource limit: {0}")]
     Limit(String),
     #[error("Retry source read: {0}")]
@@ -50,7 +53,7 @@ pub fn parse_jsonl(reader: impl Read) -> Result<Vec<Value>, ReaderError> {
         }
         records.push(
             serde_json::from_str(trimmed)
-                .map_err(|e| ReaderError::Parse(format!("line {}: {e}", line_number + 1)))?,
+                .map_err(|e| ReaderError::DamagedLine(format!("line {}: {e}", line_number + 1)))?,
         );
     }
     Ok(records)

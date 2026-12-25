@@ -475,24 +475,9 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
     out
 }
 
-/// Last folder name of a project root (either separator, trailing separators ignored).
-/// The plain-words notice for a source refused by a read limit: by record count when the reader
-/// said so (`ReaderError::Limit("too many ...")`), otherwise by size.
-fn skipped_message(reader_message: &str, path: &str) -> String {
-    if reader_message.contains("too many") {
-        let cap = orrery_adapters::boundary::MAX_SOURCE_RECORDS.to_string();
-        let mut grouped = String::new();
-        for (i, c) in cap.chars().enumerate() {
-            if i > 0 && (cap.len() - i) % 3 == 0 {
-                grouped.push(',');
-            }
-            grouped.push(c);
-        }
-        format!("Skipped, too large (over {grouped} records): {path}")
-    } else {
-        format!("Skipped, too large (over 64 MiB): {path}")
-    }
-}
+/// The diagnostics that the Field Guide shows: a file too large to read, one with a damaged line, and a
+/// database with sessions that cannot be read.
+pub(crate) const NOTICES: [&str; 3] = ["limit", "damaged_line", "left_out"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -504,6 +489,7 @@ fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     }
 }
 
+/// Last folder name of a project root (either separator, trailing separators ignored).
 fn project_basename(root: &str) -> String {
     let trimmed = root.trim_end_matches(['/', '\\']);
     match trimmed.rsplit(['/', '\\']).next() {
@@ -657,17 +643,14 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        let not_read = |_: &ImportDiagnostic| agent_filter.is_some();
-        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), &not_read, env, emit)
+        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), env, emit)
     }
 
-    /// `run_reporting` for the agents that `wanted` names. `not_read` tells the notices about files of the
-    /// other agents; they stay as they are.
+    /// `run_reporting` for the agents that `wanted` names. The notices of the other agents stay as they are.
     fn run_selected(
         &self,
         targets: &[ImportTarget],
         wanted: &dyn Fn(&str) -> bool,
-        not_read: &dyn Fn(&ImportDiagnostic) -> bool,
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
@@ -745,14 +728,13 @@ impl Importer {
                 }
             }
         }
-        // The run read every source of its agents: a skip notice for a file it did not see (removed,
+        // The run read every source of its agents: a notice for a file it did not see (removed,
         // or its agent folder gone) is stale (R-3 / RR1-1).
         if every_agent_ran && !self.cancelled() {
-            let mut seen: std::collections::HashSet<String> = seen.into_iter().collect();
-            let notices = self.archive.recent_diagnostics_keeping(1, "limit").map_err(|e| e.to_string())?;
-            // Only a size notice names its file; the list can begin with a newer one of another kind.
-            seen.extend(notices.into_iter().filter(|d| d.code == "limit" && not_read(d)).map(|d| d.source_key));
-            let _ = self.archive.retain_diagnostics_with_code("limit", &seen);
+            let seen = seen.into_iter().collect();
+            // A notice of an earlier build does not tell its agent, and waits for a run over all of them.
+            let all = targets.iter().all(|t| wanted(&t.adapter.id));
+            let _ = self.archive.retain_diagnostics(&NOTICES, &seen, &|agent| agent.map_or(all, wanted));
         }
         event("", "finished", summary.sessions, total_known, None, Vec::new());
         Ok(summary)
@@ -810,17 +792,14 @@ impl Importer {
         }
     }
 
-    /// What the watcher runs after a change: T3 Code alone, or all the others.
+    /// What the watcher runs after a change: T3 Code alone, or all the others. Its targets are those of the
+    /// app's start, so an agent that was set up later is not read here, and its notices stay.
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = orrery_adapters::env::SystemEnvironment;
-        let wanted = |id: &str| (id == T3_CODE) == t3;
-        // A notice names its file, and T3 Code's always its database.
-        let not_read = |d: &ImportDiagnostic| d.message.contains("statev2.sqlite") != t3;
+        let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
         let _ = match infer_home_dir(targets, &base_env) {
-            Some(home) => {
-                self.run_selected(targets, &wanted, &not_read, &ScopedEnvironment { base: &base_env, home }, emit)
-            }
-            None => self.run_selected(targets, &wanted, &not_read, &base_env, emit),
+            Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
+            None => self.run_selected(targets, &wanted, &base_env, emit),
         };
     }
 
@@ -988,7 +967,11 @@ impl Importer {
                                 }
                             }
 
-                            if unchanged && batch.sessions.is_empty() && batch.read_status == ReadStatus::Complete {
+                            if unchanged
+                                && batch.sessions.is_empty()
+                                && batch.diagnostics.is_empty()
+                                && batch.read_status == ReadStatus::Complete
+                            {
                                 // The adapter saw from the checkpoint that nothing changed and did not read the
                                 // source again. The archive has it, and nothing is written.
                                 seen.push(key.clone());
@@ -1014,17 +997,6 @@ impl Importer {
 
                             let batch_sessions = batch.sessions.len() as u32;
                             let batch_messages: u32 = batch.sessions.iter().map(|s| s.messages.len() as u32).sum();
-
-                            // R2-RC-3: each source file is read whole and refused above 64 MiB or
-                            // 250,000 records; say so in plain words with the file it was (R-2: which
-                            // limit). The archive keeps the same text, so the Field Guide can show it
-                            // after the run (P2-2).
-                            if batch.read_status == ReadStatus::Failed {
-                                let path = batch.source.source_path.clone();
-                                if let Some(d) = batch.diagnostics.first_mut().filter(|d| d.code == "limit") {
-                                    d.message = skipped_message(&d.message, &path);
-                                }
-                            }
 
                             // The rows for a source describe its latest read only (R-3): a fixed file
                             // loses its skip notice, and a still-too-large one keeps a single notice.
@@ -2863,6 +2835,119 @@ mod skip_notices {
     }
 
     #[test]
+    fn cline_rows_that_cannot_be_read_are_told_until_they_are_gone() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".cline/data");
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        let sql = |text: &str| rusqlite::Connection::open(dir.join("db/sessions.db")).unwrap().execute_batch(text).unwrap();
+        sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT, started_at TEXT, ended_at TEXT, model TEXT);
+             INSERT INTO sessions(session_id) VALUES (NULL), (x'ff'), ('');");
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let told = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
+        }
+        sql("INSERT INTO sessions(session_id) VALUES ('one'), ('two');");
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
+            assert_eq!(archive.stats().unwrap().sessions, 2, "the other rows come in");
+        }
+        sql("DELETE FROM sessions WHERE session_id IS NULL OR session_id IN ('', x'ff');");
+        run(&archive, &targets);
+        assert_eq!(told(), [""; 0]);
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+
+        // Also when nothing is left to import from the database, and when it is deleted.
+        for gone in [true, false] {
+            sql("DELETE FROM sessions; INSERT INTO sessions(session_id) VALUES (NULL);");
+            run(&archive, &targets);
+            assert_eq!(told(), ["left_out: Left out 1 session, cannot read its row in db/sessions.db"]);
+            if gone {
+                sql("DELETE FROM sessions;");
+            } else {
+                std::fs::remove_file(dir.join("db/sessions.db")).unwrap();
+            }
+            run(&archive, &targets);
+            assert_eq!(told(), [""; 0], "deleted rows: {gone}");
+        }
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+    }
+
+    #[test]
+    fn a_notice_about_a_kimi_log_names_the_log() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let log = dir.join("sessions/w/s1/agents/main/wire.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(dir.join("sessions/w/s1/state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+
+        std::fs::write(&log, "{}\n".repeat(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 1)).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Skipped, too large (over 250,000 records): sessions/w/s1/agents/main/wire.jsonl"]);
+        std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Not updated, damaged line in sessions/w/s1/agents/main/wire.jsonl"]);
+        std::fs::write(&log, "{}\n").unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+        assert_eq!(archive.stats().unwrap().sessions, 1);
+    }
+
+    #[test]
+    fn a_folder_name_changes_nothing_in_a_notice() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let session = dir.join("sessions/w/too many (in here)");
+        std::fs::create_dir_all(session.join("agents/main")).unwrap();
+        std::fs::write(session.join("state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        let log = session.join("agents/main/wire.jsonl");
+        let name = "sessions/w/too many (in here)/agents/main/wire.jsonl";
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+
+        sparse(&log);
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [format!("Skipped, too large (over 64 MiB): {name}")]);
+        std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [format!("Not updated, damaged line in {name}")]);
+        std::fs::write(&log, "{}\n").unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kimi_log_that_cannot_be_opened_is_told_once_until_it_can() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::archive_api::testkit::tmp();
+        let data_dirs = stage_history_adapter_to_home(home.path(), "kimi-code-cli");
+        let log = files_under(&data_dirs[0]).into_iter().find(|p| p.ends_with("wire.jsonl")).unwrap();
+        let mode = |bits| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(bits)).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }];
+        let codes = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect::<Vec<_>>();
+
+        run(&archive, &targets);
+        let messages = archive.stats().unwrap().messages;
+        assert!(messages > 0 && codes().is_empty(), "control: {:?}", codes());
+        mode(0o000);
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(codes(), ["incomplete", "io"]);
+        }
+        mode(0o644);
+        run(&archive, &targets);
+        assert_eq!(codes(), [""; 0], "a log that can be read again keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, messages);
+    }
+
+    #[test]
     fn an_empty_kimi_folder_imports_without_an_error() {
         let home = crate::archive_api::testkit::tmp();
         let dir = home.path().join(".kimi-code/sessions");
@@ -2925,6 +3010,78 @@ mod skip_notices {
         std::fs::copy(small, &big).unwrap();
         run(&archive, &targets);
         assert!(limit_rows(&archive).is_empty(), "a fixed file keeps its notice");
+    }
+
+    /// What the Field Guide is told: the texts of its notices.
+    fn notices(archive: &Archive) -> Vec<String> {
+        let listed = crate::archive_api::import_diagnostics_core(archive, None).unwrap();
+        listed.into_iter().filter(|d| NOTICES.contains(&d.code.as_str())).map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn a_damaged_line_is_told_until_the_file_is_repaired_or_removed() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".gemini/antigravity-cli");
+        let log = dir.join("brain/u1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let line = |text: &str| format!(r#"{{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"{text}"}}"#);
+        let (one, two) = (line("one"), line("two"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir] }];
+        let told = "Not updated, damaged line in brain/u1/.system_generated/logs/transcript.jsonl";
+        let damage = || std::fs::write(&log, format!("{one}\n{{cut{two}\n{two}\n")).unwrap();
+
+        damage();
+        for _ in 0..2 {
+            let (errors, _) = run(&archive, &targets);
+            assert!(errors.iter().any(|e| e == told), "{errors:?}");
+            assert_eq!(notices(&archive), [told]);
+        }
+        std::fs::write(&log, format!("{one}\n{two}\n")).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+        assert_eq!(notices(&archive), [""; 0], "a repaired file keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, 2);
+
+        damage();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [told]);
+        std::fs::remove_file(&log).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [""; 0], "a removed file keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, 2);
+    }
+
+    #[test]
+    fn other_parse_failures_keep_their_reason_and_are_no_notice() {
+        for (id, folder, file, content, reason) in [
+            ("amp", "amp", "threads/T-a.json", "{cut", "Parse error: thread is not valid JSON"),
+            (
+                "claude-code",
+                ".claude",
+                "projects/p/s.jsonl",
+                r#"{"type":"user","sessionId":"s","timestamp":"2026-10-12T12:00:00Z","message":{"role":"user","content":[{"type":"hologram"}]}}"#,
+                "Parse error: unsupported content block hologram",
+            ),
+            ("cursor-cli", ".cursor", "chats/h/c/store.db", "not a database", "Parse error: "),
+            ("t3-code", ".t3/userdata", "statev2.sqlite", "", "Parse error: this version of the T3 Code database is not supported: no "),
+        ] {
+            let home = crate::archive_api::testkit::tmp();
+            let dir = home.path().join(folder);
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, content).unwrap();
+            match id {
+                "cursor-cli" => std::fs::write(file.with_file_name("meta.json"), r#"{"agentId":"c"}"#).unwrap(),
+                "t3-code" => rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE other (id TEXT);").unwrap(),
+                _ => {}
+            }
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir] }]);
+            assert!(errors.iter().any(|e| e.starts_with(reason)), "{id}: {errors:?}");
+            let stored = archive.recent_diagnostics(100).unwrap();
+            assert!(stored.iter().any(|d| d.code == "parse" && d.message.starts_with(reason)), "{id}: {stored:?}");
+            assert_eq!(notices(&archive), [""; 0], "{id}");
+        }
     }
 
     #[test]
@@ -3158,6 +3315,36 @@ mod t3_watching {
         assert_eq!(notices(), (1, 0), "T3 Code was read");
         importer.run_after_change(&targets, false, &|_| {});
         assert_eq!(notices(), (0, 0), "the others were read");
+    }
+
+    /// The agent of a notice comes from its source, whatever the file is called.
+    #[test]
+    fn a_notice_belongs_to_the_agent_of_its_source() {
+        let home = crate::archive_api::testkit::tmp();
+        let target = |id: &str| ImportTarget {
+            adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
+            data_dirs: stage_history_adapter_to_home(home.path(), id),
+        };
+        let targets = vec![target("continue"), target("antigravity-cli"), target(T3_CODE)];
+        let logs = targets[1].data_dirs[0].join("brain/statev2.sqlite/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), "{}\n{cut\n{}\n").unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let notices = || archive.recent_diagnostics(100).unwrap().iter().filter(|d| d.code == "damaged_line").count();
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        assert_eq!(notices(), 1);
+        importer.run_after_change(&targets, true, &|_| {});
+        assert_eq!(notices(), 1, "the file is still damaged, only T3 Code was read");
+        importer.run_after_change(&targets[..1], false, &|_| {});
+        assert_eq!(notices(), 1, "the file is still damaged, the watcher does not know its agent");
+
+        // A run over one agent clears the notices of its own removed files, and of no other's.
+        std::fs::remove_file(logs.join("transcript.jsonl")).unwrap();
+        importer.run_reporting_inferred(&targets, Some("continue"), &|_| {}).unwrap();
+        assert_eq!(notices(), 1);
+        importer.run_reporting_inferred(&targets, Some("antigravity-cli"), &|_| {}).unwrap();
+        assert_eq!(notices(), 0);
     }
 
     /// Another agent that writes is imported once it pauses, also while T3 Code never does.
