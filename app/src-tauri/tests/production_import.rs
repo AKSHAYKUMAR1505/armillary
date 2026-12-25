@@ -83,7 +83,7 @@ fn setup_fake_home() -> (tempfile::TempDir, PathBuf, MockEnvironment) {
 }
 
 #[test]
-fn test_all_22_history_adapters_are_wired() {
+fn test_all_23_history_adapters_are_wired() {
     let adapters = importer::builtin_adapters();
     let history_adapters: Vec<String> = adapters
         .iter()
@@ -91,23 +91,23 @@ fn test_all_22_history_adapters_are_wired() {
         .map(|a| a.id.clone())
         .collect();
 
-    // SPEC section 4/5: All 22 adapters with history must be wired
+    // SPEC section 4/5: All 23 adapters with history must be wired
     assert_eq!(
         history_adapters.len(),
-        22,
-        "All 22 adapters with history must be wired in builtin_adapters, got {:?}",
+        23,
+        "All 23 adapters with history must be wired in builtin_adapters, got {:?}",
         history_adapters
     );
 
-    let expected_22 = [
+    let expected_23 = [
         "aider", "amp", "antigravity-cli", "claude-code", "cline", "codex-cli",
         "continue", "crush", "cursor-cli", "factory-droid", "gemini-cli",
         "github-copilot-cli", "goose", "hermes-agent-cli", "iflow-cli",
         "kilo-code", "kimi-code-cli", "open-interpreter", "opencode",
-        "qoder-cli", "qwen-code", "roo-code",
+        "qoder-cli", "qwen-code", "roo-code", "t3-code",
     ];
 
-    for expected in &expected_22 {
+    for expected in &expected_23 {
         assert!(
             history_adapters.contains(&expected.to_string()),
             "Missing history adapter: {}",
@@ -275,7 +275,7 @@ fn test_production_importer_incomplete_read_keeps_old_data() {
     assert!(!diags.is_empty(), "diagnostic recorded for incomplete/failed read");
 }
 
-const ALL_22_HISTORY_ADAPTERS: &[(&str, u32, usize)] = &[
+const ALL_23_HISTORY_ADAPTERS: &[(&str, u32, usize)] = &[
     ("aider", 2, 13),
     ("amp", 1, 2),
     ("antigravity-cli", 1, 2),
@@ -298,6 +298,7 @@ const ALL_22_HISTORY_ADAPTERS: &[(&str, u32, usize)] = &[
     ("qoder-cli", 2, 6),
     ("qwen-code", 1, 2),
     ("roo-code", 1, 2),
+    ("t3-code", 1, 5),
 ];
 
 fn stage_adapter_real_layout(home: &Path, adapter_id: &str, os: TargetOs) {
@@ -448,18 +449,21 @@ fn stage_adapter_real_layout(home: &Path, adapter_id: &str, os: TargetOs) {
             fs::create_dir_all(&dir).unwrap();
             importer::testutil::copy_dir_recursive(&fix.join(".openinterpreter/sessions"), &dir);
         }
+        "t3-code" => {
+            importer::testutil::copy_dir_recursive(&fix.join("userdata"), &home.join(".t3/userdata"));
+        }
         other => panic!("unknown history adapter: {}", other),
     }
 }
 
 #[test]
-fn test_real_layout_all_22_history_adapters_together() {
+fn test_real_layout_all_23_history_adapters_together() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let home_str = home.to_str().unwrap();
 
     let os = TargetOs::current();
-    for (adapter_id, _, _) in ALL_22_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
         stage_adapter_real_layout(&home, adapter_id, os);
     }
 
@@ -468,7 +472,7 @@ fn test_real_layout_all_22_history_adapters_together() {
     let targets = discover_targets(&env, &fs);
 
     let discovered_ids: Vec<String> = targets.iter().map(|t| t.adapter.id.clone()).collect();
-    for (adapter_id, _, _) in ALL_22_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
         assert!(
             discovered_ids.contains(&adapter_id.to_string()),
             "discover_targets must find adapter {} staged at real layout, discovered: {:?}",
@@ -478,8 +482,8 @@ fn test_real_layout_all_22_history_adapters_together() {
     }
     assert_eq!(
         targets.len(),
-        22,
-        "all 22 adapters must be discovered in full fake home"
+        23,
+        "all 23 adapters must be discovered in full fake home"
     );
 
     let archive = Arc::new(Archive::in_memory().unwrap());
@@ -487,14 +491,14 @@ fn test_real_layout_all_22_history_adapters_together() {
 
     let summary = importer
         .run_with_env(&targets, None, &env, &|_| {})
-        .expect("importer run should succeed for all 22 adapters");
+        .expect("importer run should succeed for all 23 adapters");
 
-    assert_eq!(summary.adapters, 22, "all 22 adapters must report import completion");
-    assert_eq!(summary.sessions, 27, "total sessions must equal 27 (sum of all fixtures)");
-    assert_eq!(summary.messages, 81, "total messages must equal 81 (sum of all fixtures)");
+    assert_eq!(summary.adapters, 23, "all 23 adapters must report import completion");
+    assert_eq!(summary.sessions, 28, "total sessions must equal 28 (sum of all fixtures)");
+    assert_eq!(summary.messages, 86, "total messages must equal 86 (sum of all fixtures)");
 
     let page = archive.sessions_query(&SessionFilter::default()).unwrap();
-    assert_eq!(page.total, 27, "archive must contain all 27 sessions");
+    assert_eq!(page.total, 28, "archive must contain all 28 sessions");
 
     for session in &page.items {
         let store = &session.provenance.store;
@@ -523,13 +527,13 @@ fn test_real_layout_all_22_history_adapters_together() {
         );
     }
 
-    // Idempotent re-import check over all 22 adapters
+    // Idempotent re-import check over all 23 adapters
     let sum2 = importer
         .run_with_env(&targets, None, &env, &|_| {})
         .expect("second import run should succeed");
     let page2 = archive.sessions_query(&SessionFilter::default()).unwrap();
     assert_eq!(
-        page2.total, 27,
+        page2.total, 28,
         "idempotent import must not duplicate sessions"
     );
     assert_eq!(
@@ -541,7 +545,7 @@ fn test_real_layout_all_22_history_adapters_together() {
 #[test]
 fn test_real_layout_every_adapter_individually() {
     let os = TargetOs::current();
-    for (adapter_id, expected_sessions, expected_messages) in ALL_22_HISTORY_ADAPTERS {
+    for (adapter_id, expected_sessions, expected_messages) in ALL_23_HISTORY_ADAPTERS {
         let tmp = tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let home_str = home.to_str().unwrap();
@@ -584,10 +588,7 @@ fn test_real_layout_every_adapter_individually() {
         );
 
         let page = archive
-            .sessions_query(&SessionFilter {
-                agent: Some(adapter_id.to_string()),
-                ..Default::default()
-            })
+            .sessions_query(&SessionFilter::default())
             .unwrap();
         assert_eq!(
             page.total, *expected_sessions as u64,
@@ -596,6 +597,10 @@ fn test_real_layout_every_adapter_individually() {
         );
 
         for session in &page.items {
+            // T3 Code runs other agents, and its fixture has a thread of Devin.
+            let agent = if *adapter_id == "t3-code" { "devin" } else { *adapter_id };
+            assert_eq!(session.agent_id, agent);
+            assert_eq!(session.provenance.adapter_id, *adapter_id);
             let store = &session.provenance.store;
             assert!(
                 !store.canonical_root.starts_with("fixture://"),
@@ -614,10 +619,7 @@ fn test_real_layout_every_adapter_individually() {
             .run_with_env(&[target.clone()], None, &env, &|_| {})
             .unwrap();
         let page2 = archive
-            .sessions_query(&SessionFilter {
-                agent: Some(adapter_id.to_string()),
-                ..Default::default()
-            })
+            .sessions_query(&SessionFilter::default())
             .unwrap();
         assert_eq!(page2.total, page.total);
         assert_eq!(sum2.sessions, summary.sessions);
@@ -631,7 +633,7 @@ fn test_real_layout_simulated_linux() {
     let home_str = home.to_str().unwrap();
 
     let os = TargetOs::Linux;
-    for (adapter_id, _, _) in ALL_22_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
         stage_adapter_real_layout(&home, adapter_id, os);
     }
 
@@ -640,7 +642,7 @@ fn test_real_layout_simulated_linux() {
     let targets = discover_targets(&env, &fs);
 
     let discovered_ids: Vec<String> = targets.iter().map(|t| t.adapter.id.clone()).collect();
-    for (adapter_id, _, _) in ALL_22_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
         assert!(
             discovered_ids.contains(&adapter_id.to_string()),
             "Linux simulation: discover_targets must find adapter {}, found: {:?}",
@@ -655,9 +657,9 @@ fn test_real_layout_simulated_linux() {
         .run_with_env(&targets, None, &env, &|_| {})
         .expect("Linux simulation import should succeed");
 
-    assert_eq!(summary.adapters, 22);
-    assert_eq!(summary.sessions, 27);
-    assert_eq!(summary.messages, 81);
+    assert_eq!(summary.adapters, 23);
+    assert_eq!(summary.sessions, 28);
+    assert_eq!(summary.messages, 86);
 }
 
 #[test]
@@ -665,8 +667,8 @@ fn test_real_layout_simulated_windows_discovery() {
     let env = MockEnvironment::new(TargetOs::Windows, "C:\\Users\\testuser");
     let mut fs = MockFileSystem::new();
 
-    // Stage all 22 history adapters in the mock Windows environment
-    for (adapter_id, _, _) in ALL_22_HISTORY_ADAPTERS {
+    // Stage all 23 history adapters in the mock Windows environment
+    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
         let adapter = importer::builtin_adapters()
             .into_iter()
             .find(|a| a.id == *adapter_id)
@@ -711,7 +713,7 @@ fn test_real_layout_simulated_windows_discovery() {
 
     let targets = discover_targets(&env, &fs);
     let discovered_ids: Vec<String> = targets.iter().map(|t| t.adapter.id.clone()).collect();
-    for (adapter_id, _, _) in ALL_22_HISTORY_ADAPTERS {
+    for (adapter_id, _, _) in ALL_23_HISTORY_ADAPTERS {
         assert!(
             discovered_ids.contains(&adapter_id.to_string()),
             "Windows simulation: discover_targets must find adapter {}, found: {:?}",
@@ -721,8 +723,8 @@ fn test_real_layout_simulated_windows_discovery() {
     }
     assert_eq!(
         targets.len(),
-        22,
-        "all 22 history adapters must be discovered in simulated Windows environment"
+        23,
+        "all 23 history adapters must be discovered in simulated Windows environment"
     );
 }
 
@@ -747,7 +749,7 @@ fn replace_every_file(dir: &Path) {
 fn a_replaced_history_file_is_imported_again_for_every_adapter() {
     let os = TargetOs::current();
     let mut refused = Vec::new();
-    for (adapter_id, _, expected_messages) in ALL_22_HISTORY_ADAPTERS {
+    for (adapter_id, _, expected_messages) in ALL_23_HISTORY_ADAPTERS {
         let tmp = tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         stage_adapter_real_layout(&home, adapter_id, os);
@@ -865,7 +867,7 @@ fn beside(path: &Path) -> PathBuf {
 #[test]
 fn a_moved_history_stays_what_it_was_for_every_adapter() {
     let mut wrong = Vec::new();
-    for (agent, _, _) in ALL_22_HISTORY_ADAPTERS {
+    for (agent, _, _) in ALL_23_HISTORY_ADAPTERS {
         let lab = Lab::staged(agent);
         assert_eq!(lab.import(), [""; 0], "{agent}");
         let before = lab.sessions();
@@ -885,7 +887,7 @@ fn a_moved_history_stays_what_it_was_for_every_adapter() {
 #[test]
 fn a_copied_history_adds_nothing_for_every_adapter() {
     let mut wrong = Vec::new();
-    for (agent, _, _) in ALL_22_HISTORY_ADAPTERS {
+    for (agent, _, _) in ALL_23_HISTORY_ADAPTERS {
         let lab = Lab::staged(agent);
         lab.import();
         let before = lab.sessions();
@@ -1143,7 +1145,7 @@ fn a_claude_subagent_does_not_take_the_place_of_its_session() {
 #[test]
 fn a_damaged_database_takes_nothing_from_its_sessions() {
     let mut wrong = Vec::new();
-    for agent in ["crush", "cursor-cli", "goose", "hermes-agent-cli", "opencode"] {
+    for agent in ["crush", "cursor-cli", "goose", "hermes-agent-cli", "opencode", "t3-code"] {
         let lab = Lab::staged(agent);
         assert_eq!(lab.import(), [""; 0], "{agent}");
         let before = lab.sessions();
@@ -1152,6 +1154,7 @@ fn a_damaged_database_takes_nothing_from_its_sessions() {
             "cursor-cli" => "store.db",
             "goose" => ".sqlite",
             "hermes-agent-cli" => "state.db",
+            "t3-code" => "statev2.sqlite",
             _ => "opencode.db",
         };
         let path = history_file(&lab, name);
@@ -1171,4 +1174,154 @@ fn a_damaged_database_takes_nothing_from_its_sessions() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// T3 Code's database in a home folder, with the archive in a file.
+struct T3 {
+    lab: Lab,
+    archive_dir: tempfile::TempDir,
+}
+impl T3 {
+    fn new() -> Self {
+        let archive_dir = tempdir().unwrap();
+        let mut lab = Lab::staged("t3-code");
+        lab.archive = Arc::new(Archive::open(&archive_dir.path().join("archive.sqlite3")).unwrap());
+        Self { lab, archive_dir }
+    }
+    fn sql(&self, sql: &str) {
+        rusqlite::Connection::open(self.lab.home.join(".t3/userdata/statev2.sqlite")).unwrap().execute_batch(sql).unwrap();
+    }
+    /// A second thread of Devin with `count` messages.
+    fn second_thread(&self, count: usize) {
+        self.sql(
+            "INSERT INTO orchestration_v2_projection_threads SELECT 'second', project_id, 'Second', default_provider,
+                 runtime_mode, interaction_mode, NULL, created_at, updated_at, NULL, NULL,
+                 json_set(payload_json, '$.id', 'second'), provider_instance_id
+                 FROM orchestration_v2_projection_threads WHERE thread_id='thread-1';
+             INSERT INTO orchestration_v2_projection_provider_threads SELECT 'pt-second', 'second', NULL, provider, NULL,
+                 status, 1, 1, updated_at, payload_json, driver, provider_instance_id
+                 FROM orchestration_v2_projection_provider_threads WHERE thread_id='thread-1';",
+        );
+        for n in 0..count {
+            self.say(n, "hello");
+        }
+    }
+    fn say(&self, n: usize, text: &str) {
+        self.sql(&format!(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('s-{n}', 'second', NULL, NULL, NULL, NULL, NULL,
+             {n}, 'user_message', 'completed', '2026-10-20T09:00:00.000Z',
+             json_object('id', 's-{n}', 'threadId', 'second', 'type', 'user_message', 'text', '{text}'))"
+        ));
+    }
+    fn counts(&self) -> Vec<(String, usize)> {
+        self.lab.sessions().into_iter().map(|(id, messages, _, _)| (id, messages)).collect()
+    }
+    fn revision(&self, thread: &str) -> u64 {
+        let page = self.lab.archive.sessions_query(&SessionFilter::default()).unwrap();
+        let s = page.items.into_iter().find(|s| s.native_id.as_deref() == Some(thread)).unwrap();
+        assert_eq!(s.provenance.generation, 1);
+        s.provenance.checkpoint.revision
+    }
+    /// Everything the archive has on disk.
+    fn archive_bytes(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut all: Vec<_> = fs::read_dir(self.archive_dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file() && !e.path().to_string_lossy().ends_with("-shm"))
+            .map(|e| (e.path(), fs::read(e.path()).unwrap()))
+            .collect();
+        all.sort();
+        all
+    }
+}
+
+fn pairs(all: &[(&str, usize)]) -> Vec<(String, usize)> {
+    all.iter().map(|(id, n)| (id.to_string(), *n)).collect()
+}
+
+#[test]
+fn an_unchanged_t3_thread_is_not_written_again() {
+    let t3 = T3::new();
+    t3.second_thread(3);
+    assert_eq!(t3.lab.import(), [""; 0]);
+    assert_eq!(t3.counts(), pairs(&[("second", 3), ("thread-1", 5)]));
+    let before = t3.archive_bytes();
+    // The database is another one now, but no thread that is read changed.
+    t3.sql("UPDATE orchestration_v2_projection_threads SET title='Other', updated_at='2026-10-21T09:00:00.000Z' WHERE thread_id='thread-2'");
+    assert_eq!(t3.lab.import(), [""; 0]);
+    assert!(before == t3.archive_bytes(), "the second import wrote to the archive");
+
+    // One thread goes on: the other keeps its revision.
+    t3.say(3, "more");
+    assert_eq!(t3.lab.import(), [""; 0]);
+    assert_eq!(t3.counts(), pairs(&[("second", 4), ("thread-1", 5)]));
+    assert_eq!((t3.revision("second"), t3.revision("thread-1")), (2, 1));
+    assert_eq!(t3.lab.archive.search("more", &Default::default()).unwrap().len(), 1);
+}
+
+/// T3 Code shortens the output of old commands, and a message can come late. Both are new revisions.
+#[test]
+fn a_t3_thread_that_changes_in_the_middle_is_replaced() {
+    let t3 = T3::new();
+    t3.second_thread(3);
+    t3.sql("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='s-1'");
+    assert_eq!(t3.lab.import(), [""; 0]);
+    t3.say(1, "late");
+    t3.sql("UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.text','short') WHERE turn_item_id='s-2'");
+    for _ in 0..2 {
+        assert_eq!(t3.lab.import(), [""; 0]);
+        assert_eq!(t3.counts(), pairs(&[("second", 3), ("thread-1", 5)]));
+    }
+    assert_eq!(t3.lab.archive.search("late", &Default::default()).unwrap().len(), 1);
+    assert_eq!(t3.lab.archive.search("short", &Default::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_t3_thread_that_is_deleted_or_no_longer_read_stays_in_the_archive() {
+    let t3 = T3::new();
+    t3.second_thread(2);
+    assert_eq!(t3.lab.import(), [""; 0]);
+    t3.sql(
+        "UPDATE orchestration_v2_projection_threads SET deleted_at='2026-10-21T09:00:00.000Z' WHERE thread_id='second';
+         DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='second';",
+    );
+    fs::remove_file(t3.lab.home.join(".t3/userdata/settings.json")).unwrap();
+    assert_eq!(t3.lab.import(), [""; 0]);
+    assert_eq!(t3.counts(), pairs(&[("second", 2), ("thread-1", 5)]));
+}
+
+#[test]
+fn an_oversized_t3_thread_is_told_beside_the_others_until_it_fits() {
+    let t3 = T3::new();
+    t3.second_thread(1);
+    let big = "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.text',hex(zeroblob(34000000))) WHERE turn_item_id='s-0'";
+    t3.sql(big);
+    for _ in 0..2 {
+        let problems = t3.lab.import();
+        assert!(problems.iter().any(|p| p == "limit: Skipped, too large (over 64 MiB): statev2.sqlite#second"), "{problems:?}");
+        assert_eq!(problems.len(), 2, "and that the read was not complete: {problems:?}");
+        assert_eq!(t3.counts(), pairs(&[("thread-1", 5)]));
+    }
+    t3.sql("UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.text','ok') WHERE turn_item_id='s-0'");
+    assert_eq!(t3.lab.import(), [""; 0]);
+    assert_eq!(t3.counts(), pairs(&[("second", 1), ("thread-1", 5)]));
+}
+
+#[test]
+fn a_t3_thread_is_filed_under_its_agent_and_no_secret_is_kept() {
+    let t3 = T3::new();
+    let env = MockEnvironment::new(TargetOs::current(), t3.lab.home.to_str().unwrap());
+    let targets = discover_targets(&env, &SystemFileSystem);
+    let events = std::cell::RefCell::new(Vec::new());
+    Importer::new(t3.lab.archive.clone()).run_reporting(&targets, Some("t3-code"), &env, &|e| events.borrow_mut().push(e)).unwrap();
+    let events = events.into_inner();
+    let finished = events.iter().find(|e| e.agent_id == "t3-code" && e.phase == "finished").unwrap();
+    assert_eq!((finished.sessions_imported, &finished.projects[..]), (1, &["web-app".to_string()][..]));
+    let agents = t3.lab.archive.agents().unwrap();
+    assert!(agents.iter().any(|a| a.id == "devin" && a.name == "Devin"));
+    for (path, bytes) in t3.archive_bytes() {
+        for word in ["invented-secret", "INVENTED_API_KEY"] {
+            assert!(!bytes.windows(word.len()).any(|w| w == word.as_bytes()), "{word} in {}", path.display());
+        }
+    }
 }

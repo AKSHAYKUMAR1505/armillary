@@ -1,0 +1,54 @@
+# T3 Code adapter. Coverage: history, one session per thread, from the database statev2.sqlite.
+# Paths, from https://github.com/pingdotgg/t3code:
+#   apps/server/src/config.ts (deriveServerPaths: <base>/userdata/statev2.sqlite and settings.json)
+#   docs/user/install.md (the base folder is ~/.t3; T3CODE_HOME or --base-dir changes it, and such a
+#   folder is not found)
+# The data folder is ~/.t3/userdata and not ~/.t3, because ~/.t3 also holds worktrees: whole projects
+# that would be watched for changes.
+# IMPORTANT: only threads of agents whose own files Armillary does not read are imported. Which agent a
+# thread of the ACP registry used is only in settings.json; no more than the provider instances' ids,
+# drivers and agent ids is taken from that file. See modules/t3-code.rs.
+id = "t3-code"
+name = "T3 Code"
+vendor = "T3 Tools"
+family = "agent orchestrators"
+kind = "desktop"
+adapter_version = "0.1.0-unverified"
+homepage = "https://t3.codes"
+docs_url = "https://github.com/pingdotgg/t3code"
+coverage = "history"
+
+[detection]
+binaries = ["t3"]
+app_bundles = ["T3 Code"]
+version_args = ["--version"]
+
+[detection.paths.macos]
+data_folders = ["~/.t3/userdata"]
+config_files = [
+    "~/.t3/userdata/settings.json"
+]
+
+[detection.paths.linux]
+data_folders = ["~/.t3/userdata"]
+config_files = [
+    "~/.t3/userdata/settings.json"
+]
+
+[detection.paths.windows]
+data_folders = ["%USERPROFILE%\\.t3\\userdata"]
+config_files = [
+    "%USERPROFILE%\\.t3\\userdata\\settings.json"
+]
+
+[[history_sources]]
+id = "t3-code-statev2"
+format = "sqlite"
+module = "t3-code"
+source_unit = "shared_database"
+fixture_paths = ["userdata/statev2.sqlite"]
+
+[history_sources.paths]
+macos = ["~/.t3/userdata/statev2.sqlite"]
+linux = ["~/.t3/userdata/statev2.sqlite"]
+windows = ["%USERPROFILE%\\.t3\\userdata\\statev2.sqlite"]

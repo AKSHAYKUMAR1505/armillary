@@ -10,6 +10,8 @@ pub mod goose;
 #[path = "hermes-agent-cli.rs"]
 pub mod hermes_agent_cli;
 pub mod opencode;
+#[path = "t3-code.rs"]
+pub mod t3_code;
 
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
@@ -196,6 +198,7 @@ pub fn is_root_module(name: &str) -> bool {
             | "kilo-code"
             | "continue"
             | "cursor-cli"
+            | "t3-code"
     )
 }
 
@@ -469,6 +472,15 @@ fn dispatch_module_batches_unchecked(
         "kilo-code" => kilo_code::parse_batches(adapter, source, context, boundary, root),
         "continue" => continue_dev::parse_batches(adapter, source, context, boundary, root),
         "cursor-cli" => cursor_cli::parse_batches(adapter, source, context, boundary, root),
+
+        "t3-code" => {
+            let mut all = Vec::new();
+            t3_code::read_batches(adapter, source, context, boundary, root, &|_| None, &mut |batches| {
+                all.extend(batches);
+                true
+            });
+            Ok(all)
+        }
 
         _ => Err(format!("unknown history module: {}", module_name).into()),
     }

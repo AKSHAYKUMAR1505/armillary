@@ -2343,6 +2343,7 @@ dependencies = [
  "orrery-adapters",
  "orrery-archive",
  "portable-pty",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

@@ -45,7 +45,8 @@ pub fn with_read_stop<R>(stop: std::rc::Rc<dyn Fn() -> bool>, f: impl FnOnce() -
     f()
 }
 
-fn read_stopped() -> bool {
+/// True once the import running on this thread was stopped.
+pub(crate) fn read_stopped() -> bool {
     let stop = READ_STOP.with(|cell| cell.borrow().clone());
     stop.is_some_and(|stop| stop())
 }
@@ -86,6 +87,13 @@ impl Refused {
 
 pub struct SourceBytes {
     pub bytes: Vec<u8>,
+    pub file_identity: String,
+}
+/// A source file that passed the boundary's checks, open for reading.
+pub struct SourceFile {
+    pub file: File,
+    /// As it was when the file was opened.
+    pub metadata: std::fs::Metadata,
     pub file_identity: String,
 }
 impl ReadBoundary {
@@ -165,13 +173,25 @@ impl ReadBoundary {
             .collect()
     }
     pub fn read(&self, path: &Path) -> Result<SourceBytes, ReaderError> {
+        self.unless_stopped(path, || self.read_checked(path))
+    }
+    /// Open a source file without reading it, after the same checks as `read` and with the same
+    /// no-follow opens. For a caller that clones a file too large to be read whole.
+    pub fn open(&self, path: &Path) -> Result<SourceFile, ReaderError> {
+        self.unless_stopped(path, || self.open_checked(path))
+    }
+    fn unless_stopped<T>(
+        &self,
+        path: &Path,
+        read: impl FnOnce() -> Result<T, ReaderError>,
+    ) -> Result<T, ReaderError> {
         if read_stopped() {
             return Err(ReaderError::Io(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "import cancelled",
             )));
         }
-        let result = self.read_checked(path);
+        let result = read();
         if let Some(why) = result.as_ref().err().and_then(Refused::of) {
             self.refused
                 .lock()
@@ -180,7 +200,7 @@ impl ReadBoundary {
         }
         result
     }
-    fn read_checked(&self, path: &Path) -> Result<SourceBytes, ReaderError> {
+    fn open_checked(&self, path: &Path) -> Result<SourceFile, ReaderError> {
         self.refuse(path)?;
         // Canonicalization never opens file contents. Both names are checked before opening.
         let canonical = path.canonicalize()?;
@@ -198,11 +218,22 @@ impl ReadBoundary {
         let relative = canonical
             .strip_prefix(root)
             .map_err(|e| ReaderError::Boundary(e.to_string()))?;
-        let mut file = open_relative(handle, relative, false)?;
-        let before = file.metadata()?;
-        if !before.is_file() {
+        let file = open_relative(handle, relative, false)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(ReaderError::Boundary("source is not a regular file".into()));
         }
+        #[cfg(unix)]
+        let file_identity = {
+            use std::os::unix::fs::MetadataExt;
+            format!("unix:{}:{}", metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let file_identity = canonical.to_string_lossy().into_owned();
+        Ok(SourceFile { file, metadata, file_identity })
+    }
+    fn read_checked(&self, path: &Path) -> Result<SourceBytes, ReaderError> {
+        let SourceFile { mut file, metadata: before, file_identity } = self.open_checked(path)?;
         if before.len() > MAX_SOURCE_BYTES {
             return Err(ReaderError::Limit("source exceeds 64 MiB".into()));
         }
@@ -220,16 +251,9 @@ impl ReadBoundary {
         {
             return Err(ReaderError::Changed("source changed during read".into()));
         }
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            format!("unix:{}:{}", before.dev(), before.ino())
-        };
-        #[cfg(not(unix))]
-        let identity = canonical.to_string_lossy().into_owned();
         Ok(SourceBytes {
             bytes,
-            file_identity: identity,
+            file_identity,
         })
     }
 }

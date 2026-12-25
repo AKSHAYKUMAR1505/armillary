@@ -202,6 +202,11 @@ fn test_golden_mistral_vibe_cli() {
     run_golden("mistral-vibe-cli");
 }
 
+#[test]
+fn test_golden_t3_code() {
+    run_golden("t3-code");
+}
+
 fn run_fixture(adapter: &AdapterDef, dir: &std::path::Path) {
     GoldenHarness::run_test(adapter, dir).unwrap();
 }

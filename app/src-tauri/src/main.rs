@@ -24,6 +24,7 @@ fn main() {
             // A damaged archive, or one from a newer version, no longer stops the launch: the app
             // opens on an empty in-memory archive and the UI explains and offers to move the file
             // aside (R2-REV-7). The file itself is not touched.
+            archive_api::remove_stale_snapshots(&std::env::temp_dir());
             let (archive, problem) = archive_api::open_or_recover_in(&data_dir);
             let archive_ok = problem.is_none();
             if !archive_ok {

@@ -259,10 +259,25 @@ fn delete_the_rest(data_dir: &Path, temp_dir: &Path) -> Result<(), ApiError> {
             }
         }
     }
+    remove_snapshots(temp_dir, std::time::Duration::ZERO)
+}
+
+/// Snapshot folders that a crash left behind, for the start of the app. Another copy of the app can be
+/// importing just now, so a folder has to be an hour old.
+pub fn remove_stale_snapshots(temp_dir: &Path) {
+    let _ = remove_snapshots(temp_dir, std::time::Duration::from_secs(3600));
+}
+
+fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(), ApiError> {
     if let Ok(entries) = std::fs::read_dir(temp_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if !SNAPSHOT_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                continue;
+            }
+            // DirEntry::metadata does not follow links.
+            let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if min_age > age.unwrap_or_default() {
                 continue;
             }
             let path = entry.path();
@@ -1209,6 +1224,24 @@ mod tests {
         assert!(temp.path().join("unrelated/snapshot.db").exists(), "unrelated folders stay");
         // A second delete on the empty state is fine.
         delete_data_in(data.path(), temp.path(), &archive).unwrap();
+    }
+
+    #[test]
+    fn a_start_removes_old_snapshots_and_leaves_one_in_use() {
+        use crate::archive_api::testkit::tmp;
+        let temp = tmp();
+        for name in ["armillary-sqlite-old", "armillary-sqlite-new", "unrelated"] {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+            std::fs::write(temp.path().join(name).join("snapshot.db"), "x").unwrap();
+        }
+        let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        for name in ["armillary-sqlite-old", "unrelated"] {
+            std::fs::File::open(temp.path().join(name)).unwrap().set_modified(hours_ago).unwrap();
+        }
+        remove_stale_snapshots(temp.path());
+        assert!(!temp.path().join("armillary-sqlite-old").exists());
+        assert!(temp.path().join("armillary-sqlite-new/snapshot.db").exists());
+        assert!(temp.path().join("unrelated/snapshot.db").exists());
     }
 
     /// PRIV-2 / V-REG-3 / P3-2 (r2 fix round 1): "Move it aside" keeps the old archive as

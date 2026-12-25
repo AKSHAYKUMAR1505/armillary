@@ -177,7 +177,7 @@ impl Archive {
         if agent.id.is_empty() {
             return invalid("agent id is empty");
         }
-        self.conn.lock().unwrap().execute("INSERT INTO agents(id,name,vendor,family,kind) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET name=excluded.name,vendor=excluded.vendor,family=excluded.family,kind=excluded.kind",params![agent.id,agent.name,agent.vendor,agent.family,agent.kind])?;
+        self.conn.lock().unwrap().execute("INSERT INTO agents(id,name,vendor,family,kind) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET name=excluded.name,vendor=excluded.vendor,family=excluded.family,kind=excluded.kind WHERE (name,vendor,family,kind) IS NOT (excluded.name,excluded.vendor,excluded.family,excluded.kind)",params![agent.id,agent.name,agent.vendor,agent.family,agent.kind])?;
         Ok(())
     }
     pub fn register_install(&self, install: &Install) -> Result<()> {
@@ -538,6 +538,27 @@ impl Archive {
             .optional()?;
         p.map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
+    }
+    /// How many sessions and messages the archive keeps from a source, for an importer that does not read an
+    /// unchanged source again.
+    pub fn source_totals(&self, key: &str) -> Result<(u32, u32)> {
+        let conn = self.conn.lock().unwrap();
+        let mut s = conn.prepare_cached(
+            "SELECT (SELECT count(*) FROM source_sessions WHERE source_key=?1),
+                    (SELECT count(*) FROM messages WHERE source_key=?1)",
+        )?;
+        Ok(s.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+    /// The project folders of all sessions that came through one importer, also those it files under
+    /// another agent.
+    pub fn projects_of_adapter(&self, adapter_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut s = conn.prepare(
+            "SELECT DISTINCT project_root FROM sessions
+             WHERE project_root IS NOT NULL AND json_extract(payload,'$.provenance.adapter_id')=?1",
+        )?;
+        let out = s.query_map(params![adapter_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
     }
     /// Whether this reading still has every message and token accepted from its source in `generation`. An importer
     /// asks before it takes the smaller numbers of a newer reader for a truncated file.
