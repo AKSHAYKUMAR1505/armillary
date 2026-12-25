@@ -907,17 +907,58 @@ impl Importer {
                     revision: 1,
                 };
 
-                for source in &target.adapter.history_sources {
+                let first_seen = seen.len();
+                let mut retry = None::<HashMap<String, armillary_model::SourceProvenance>>;
+                // Visit the declared sources normally, then once more for files
+                // seen earlier in this store that the archive has since noted.
+                for (reread, source) in [false, true].into_iter().flat_map(|reread| {
+                    target.adapter.history_sources.iter().map(move |source| (reread, source))
+                }) {
                     if self.cancelled() {
                         return Err(IMPORT_CANCELLED.to_string());
+                    }
+                    if reread && retry.is_none() {
+                        let mut noted = HashMap::new();
+                        for key in &seen[first_seen..] {
+                            if self.archive.needs_reading(key).map_err(|e| e.to_string())? {
+                                if let Some(p) = self.archive.source_checkpoint(key).map_err(|e| e.to_string())? {
+                                    noted.insert(key.clone(), p);
+                                }
+                            }
+                        }
+                        retry = Some(noted);
+                    }
+                    let source_id = source.id.as_deref().unwrap_or(&source.format);
+                    let files: Vec<PathBuf> = retry.iter().flat_map(|noted| noted.values())
+                        .filter(|p| p.store.id == store.id && p.source_id == source_id)
+                        .map(|p| canonical_root.join(&p.source_path))
+                        .filter(|p| source.module.is_some() || p.is_file())
+                        .collect();
+                    if reread && files.is_empty() {
+                        continue;
                     }
                     // What the archive has of a source, so that an adapter need not read it again.
                     let known = |key: &str| {
                         let again = self.archive.needs_reading(key).unwrap_or(true);
                         self.archive.source_checkpoint(key).ok().flatten().filter(|_| !again)
                     };
-                    let mut import = |batches: Vec<ImportBatch>| -> Result<(), String> {
-                        agent_known += batches.iter().map(|b| b.sessions.len() as u32).sum::<u32>();
+                    let mut import = |mut batches: Vec<ImportBatch>| -> Result<(), String> {
+                        if reread {
+                            // A module can yield batches for the whole store. Do not
+                            // re-import unrelated sources or retry one indefinitely.
+                            let mut wanted = Vec::new();
+                            for batch in batches {
+                                let key = batch.source.key();
+                                if retry.as_mut().expect("retry pass").remove(&key).is_some()
+                                    && self.archive.needs_reading(&key).map_err(|e| e.to_string())?
+                                {
+                                    wanted.push(batch);
+                                }
+                            }
+                            batches = wanted;
+                        } else {
+                            agent_known += batches.iter().map(|b| b.sessions.len() as u32).sum::<u32>();
+                        }
                         observe(progress_for(agent_known, agent_imported, None));
                         let mut skipped = false;
 
@@ -991,17 +1032,21 @@ impl Importer {
                                 }
                             }
 
-                            if unchanged && batch.sessions.is_empty() && batch.read_status == ReadStatus::Complete {
+                            if unchanged && batch.sessions.is_empty() && batch.read_status == ReadStatus::Complete
+                                && !self.archive.needs_reading(&key).map_err(|e| e.to_string())?
+                            {
                                 // The adapter saw from the checkpoint that nothing changed and did not read the
                                 // source again. The archive has it, and nothing is written.
                                 seen.push(key.clone());
                                 self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
                                 let (sessions, messages) =
                                     self.archive.source_totals(&key).map_err(|e| e.to_string())?;
-                                agent_known += sessions;
-                                agent_imported += sessions;
-                                total_sessions += sessions;
-                                total_messages += messages;
+                                if !reread {
+                                    agent_known += sessions;
+                                    agent_imported += sessions;
+                                    total_sessions += sessions;
+                                    total_messages += messages;
+                                }
                                 skipped = true;
                                 continue;
                             }
@@ -1044,7 +1089,7 @@ impl Importer {
                                 Err(e) => return Err(e.to_string()),
                             };
 
-                            if outcome.applied || outcome.reason.as_deref() == Some("replay") {
+                            if !reread && (outcome.applied || outcome.reason.as_deref() == Some("replay")) {
                                 total_sessions += batch_sessions;
                                 total_messages += batch_messages;
                                 agent_imported += batch_sessions;
@@ -1066,6 +1111,12 @@ impl Importer {
                     // Every file read checks the stop, so a stop mid-source ends the reading too.
                     let mut ended = Ok(());
                     let read = self.reading(|| {
+                        // Plain file adapters can re-open only the noted manifest
+                        // entries, with the same adapter and approved-root checks.
+                        if reread && source.module.is_none() {
+                            return AdapterEngine::read_manifest(&target.adapter, source, &context, env, &files)
+                                .map(|batches| { ended = import(batches); });
+                        }
                         AdapterEngine::source_batches_in_parts(
                             &target.adapter,
                             source,

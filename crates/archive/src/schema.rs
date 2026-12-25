@@ -215,7 +215,15 @@ ALTER TABLE earlier_usage_new RENAME TO earlier_usage;
 "#;
 
 /// Sources whose next read is accepted even when the file did not change: another file of the same session
-/// lost messages that this one may still have. An empty table is right for an older archive.
+/// lost messages that this one may still have. Old archives did not remember
+/// such rewrites, so once consider every other live source of a shared session.
+/// This queues a real reread rather than guessing which messages the copy had.
 const SCHEMA_V6: &str = r#"
 CREATE TABLE IF NOT EXISTS read_again (source_key TEXT PRIMARY KEY REFERENCES sources(source_key) ON DELETE CASCADE);
+INSERT OR IGNORE INTO read_again(source_key)
+SELECT o.source_key FROM source_sessions o
+JOIN sources s ON s.source_key=o.source_key
+JOIN sessions session ON session.id=o.session_id
+WHERE s.tombstoned=0
+  AND s.source_path<>json_extract(session.payload,'$.provenance.source_path');
 "#;

@@ -1325,3 +1325,50 @@ fn a_t3_thread_is_filed_under_its_agent_and_no_secret_is_kept() {
         }
     }
 }
+
+/// The real importer visits a.jsonl before z.jsonl. The former is an unchanged
+/// backup, and the latter is a same-generation rewrite retaining two messages.
+#[test]
+fn an_earlier_copy_restores_dropped_messages_in_the_same_import() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let dir = home.join(".claude/projects/app");
+    fs::create_dir_all(&dir).unwrap();
+    let primary = dir.join("z.jsonl");
+    let backup = dir.join("a.jsonl");
+    let lines: Vec<String> = (1..=5).map(|i| {
+        CLAUDE_USER.replace("SESSION", "shared")
+            .replace("ID", &i.to_string()).replace("hello", &format!("sharedcanary{i}"))
+    }).collect();
+    let write = |path: &Path, records: &[String]| fs::write(path, records.join("\n") + "\n").unwrap();
+    write(&primary, &lines);
+    let env = MockEnvironment::new(TargetOs::current(), home.to_str().unwrap());
+    let archive = Arc::new(Archive::in_memory().unwrap());
+    let run = || Importer::new(archive.clone()).run_with_env(
+        &discover_targets(&env, &SystemFileSystem), Some("claude-code"), &env, &|_| {},
+    ).unwrap();
+    run(); // The primary owns the transcript.
+    let session = archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0);
+    write(&backup, &lines);
+    run(); // The archive now knows about both live sources.
+    let old = archive.source_checkpoint(&session.provenance.key()).unwrap().unwrap();
+
+    // Keep five JSON records and a larger byte extent, but only two messages.
+    let mut shorter = lines[..2].to_vec();
+    for _ in 0..3 {
+        shorter.push(format!(r#"{{"type":"ignored","padding":"{}"}}"#, "x".repeat(1000)));
+    }
+    write(&primary, &shorter);
+    run();
+    let updated = archive.source_checkpoint(&old.key()).unwrap().unwrap();
+    assert_eq!(updated.generation, old.generation, "the file must not rotate");
+    assert!(updated.checkpoint.revision > old.checkpoint.revision);
+    assert_eq!(archive.session_messages(&session.id).unwrap().len(), 5);
+    for i in 1..=5 {
+        assert_eq!(archive.search(&format!("sharedcanary{i}"), &Default::default()).unwrap().len(), 1);
+    }
+    assert!(archive.recent_diagnostics(20).unwrap().is_empty());
+    let before = archive.stats().unwrap();
+    run();
+    assert_eq!(archive.stats().unwrap(), before);
+}

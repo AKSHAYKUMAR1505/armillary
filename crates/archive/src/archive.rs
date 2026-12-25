@@ -529,7 +529,9 @@ impl Archive {
             write_session(&tx, &session)?;
             index_session(&tx, &session, &messages)?;
         }
-        tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
+        if matches!(batch.mode, ImportMode::Snapshot) {
+            tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
+        }
         for mutation in &batch.live_updates {
             apply_live(&tx, mutation)?;
         }
@@ -660,6 +662,7 @@ impl Archive {
             "UPDATE sources SET tombstoned=1 WHERE source_key=?1",
             params![key],
         )?;
+        tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
         diagnostic(
             &tx,
             &ImportDiagnostic {

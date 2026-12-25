@@ -183,3 +183,52 @@ fn a_file_that_was_emptied_gets_its_messages_back_from_the_copy() {
     archive.import_batch(&b).unwrap();
     assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
 }
+
+#[test]
+fn a_schema_five_archive_with_an_emptied_copy_reads_live_copies_again() {
+    for ids in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("archive.db");
+        let a = first(5, 5, 1, "a.jsonl", ids);
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        let short = first(0, 6, 2, "a.jsonl", ids);
+        {
+            let archive = Archive::open(&path).unwrap();
+            archive.register_agent(&agent("test")).unwrap();
+            archive.import_batch(&a).unwrap();
+            archive.import_batch(&b).unwrap();
+            archive.import_batch(&short).unwrap();
+            assert_eq!(archive.stats().unwrap().messages, 0);
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE read_again; PRAGMA user_version=5").unwrap();
+        }
+        let archive = Archive::open(&path).unwrap();
+        assert_eq!(archive.schema_version().unwrap(), 6);
+        assert!(archive.needs_reading(&b.source.key()).unwrap());
+        assert!(archive.import_batch(&b).unwrap().applied);
+        assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+        let before = archive.stats().unwrap();
+        assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+        assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
+        assert_eq!(archive.stats().unwrap(), before);
+    }
+}
+
+#[test]
+fn deleting_a_noted_source_clears_its_reread_request() {
+    let archive = archive();
+    let b = first(5, 5, 1, "b.jsonl", true);
+    archive.import_batch(&first(5, 5, 1, "a.jsonl", true)).unwrap();
+    archive.import_batch(&b).unwrap();
+    archive.import_batch(&first(2, 6, 2, "a.jsonl", true)).unwrap();
+    assert!(archive.needs_reading(&b.source.key()).unwrap());
+    archive.confirm_source_deleted(&ConfirmedSourceDeletion {
+        source: b.source.clone(),
+        evidence: evidence("confirmed_source_deletion"),
+    }).unwrap();
+    assert!(!archive.needs_reading(&b.source.key()).unwrap());
+    assert_eq!(words(&archive), [1, 1, 0, 0, 0, 0]);
+    assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("stale"));
+}
