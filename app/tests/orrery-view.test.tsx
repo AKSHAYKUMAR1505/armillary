@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { act, waitFor, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, waitFor, render, screen, within } from "@testing-library/react";
 import { OrreryView } from "../src/views/Orrery";
 import { installIpcShim } from "../src/presentation/ipcShim";
 import { getMockLive, resetLiveCaches, fetchLiveList, getMockLiveList } from "../src/api/live";
@@ -33,6 +33,31 @@ describe("Orrery Live View & Client Integration", () => {
       await act(async () => { shim.emit("live:update", []); });
       await act(async () => { finish(); });
       expect(screen.getByText("No agent is running right now.")).toBeInTheDocument();
+    } finally {
+      view.unmount();
+      shim.uninstall();
+      resetLiveCaches();
+    }
+  });
+
+  it("updates a selected session and clears the panel when the session leaves", async () => {
+    resetLiveCaches();
+    const [waiting] = getMockLive();
+    const shim = installIpcShim((command) => {
+      if (command === "live_list") return [waiting];
+      if (command === "session_get") return { id: waiting.session_id, title: "Pending task", turns: 3 };
+      return [];
+    });
+    const view = render(<OrreryView />);
+    try {
+      const canvas = await screen.findByLabelText(/Orrery celestial/);
+      fireEvent.keyDown(canvas, { key: "ArrowRight" });
+      fireEvent.keyDown(canvas, { key: "Enter" });
+      expect(screen.getByText("Needs you")).toBeInTheDocument();
+      await act(async () => { shim.emit("live:update", [{ ...waiting, state: "working" }]); });
+      expect.soft(screen.queryByText("Working")).toBeInTheDocument();
+      await act(async () => { shim.emit("live:update", []); });
+      expect(screen.queryByText("Selected session")).toBeNull();
     } finally {
       view.unmount();
       shim.uninstall();
