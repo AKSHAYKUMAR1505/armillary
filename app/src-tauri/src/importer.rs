@@ -1040,8 +1040,9 @@ impl Importer {
                             // limit). A file that cannot be understood is named in the same way. The archive
                             // keeps the same text, so the Field Guide can show it after the run (P2-2).
                             if batch.read_status == ReadStatus::Failed {
-                                let path = batch.source.source_path.clone();
                                 if let Some(d) = batch.diagnostics.first_mut() {
+                                    let part = orrery_adapters::modules::shared::failed_part(&d.message);
+                                    let path = part.unwrap_or(&batch.source.source_path).to_string();
                                     match d.code.as_str() {
                                         "limit" => d.message = skipped_message(&d.message, &path),
                                         "parse" => d.message = damaged_message(&d.message, &path),
@@ -2911,6 +2912,28 @@ mod skip_notices {
         run(&archive, &targets);
         assert_eq!(told(), [""; 0]);
         assert_eq!(archive.stats().unwrap().sessions, 2);
+    }
+
+    #[test]
+    fn a_notice_about_a_kimi_log_names_the_log() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let log = dir.join("sessions/w/s1/agents/main/wire.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(dir.join("sessions/w/s1/state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+
+        std::fs::write(&log, "{}\n".repeat(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 1)).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Skipped, too large (over 250,000 records): sessions/w/s1/agents/main/wire.jsonl"]);
+        std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Not updated, damaged line in sessions/w/s1/agents/main/wire.jsonl"]);
+        std::fs::write(&log, "{}\n").unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+        assert_eq!(archive.stats().unwrap().sessions, 1);
     }
 
     #[test]

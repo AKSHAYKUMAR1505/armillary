@@ -354,6 +354,25 @@ pub fn failed_file_batch(
     }
 }
 
+/// `failed_file_batch` for a source of more than one file: the message ends with the one that failed.
+pub fn failed_part_batch(
+    adapter: &AdapterDef,
+    source: &HistorySourceDef,
+    context: &SourceContext,
+    relative_path: &str,
+    part: &str,
+    error: &crate::readers::jsonl::ReaderError,
+) -> ImportBatch {
+    let mut batch = failed_file_batch(adapter, source, context, relative_path, error);
+    batch.diagnostics[0].message = format!("{error} (in {part})");
+    batch
+}
+
+/// The file that a message of `failed_part_batch` names.
+pub fn failed_part(message: &str) -> Option<&str> {
+    message.strip_suffix(')')?.rsplit_once(" (in ").map(|(_, part)| part)
+}
+
 /// Wraps a NormalizedSession in a snapshot ImportBatch.
 pub fn make_batch(session: NormalizedSession) -> ImportBatch {
     ImportBatch {
