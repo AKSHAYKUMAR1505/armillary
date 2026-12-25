@@ -230,3 +230,20 @@ fn a_broken_line_cannot_replace_a_complete_kimi_or_antigravity_transcript() {
         assert_eq!(a.stats().unwrap().messages, 3);
     }
 }
+
+#[test]
+fn a_cline_database_row_without_an_id_does_not_hide_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT,
+                               started_at TEXT, ended_at TEXT, model TEXT);
+         INSERT INTO sessions(session_id, prompt) VALUES ('one', 'first'), ('', 'no id'), ('two', 'second');",
+    )
+    .unwrap();
+    drop(db);
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("cline")).unwrap();
+    import_all(&archive, "cline", dir.path());
+    assert_eq!(archive.stats().unwrap().sessions, 2);
+}

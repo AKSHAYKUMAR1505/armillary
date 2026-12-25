@@ -605,6 +605,10 @@ fn parse_sqlite_sessions(
     let mut sessions = Vec::new();
     for row in rows.flatten() {
         let (raw_id, cwd, prompt, started_str, ended_str, model) = row;
+        // The archive refuses a whole batch for one session without an id.
+        if raw_id.is_empty() {
+            continue;
+        }
         let started_at = started_str
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|d| d.timestamp_millis()));
         let ended_at = ended_str
