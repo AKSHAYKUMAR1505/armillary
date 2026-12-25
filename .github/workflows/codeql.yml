@@ -11,6 +11,11 @@ on:
 
 permissions: {}
 
+concurrency:
+  # A new push to a pull request stops the run of the push before it. Runs on main are never stopped.
+  group: codeql-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   analyze:
     name: analyze
@@ -40,19 +45,43 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
       security-events: write
 
     steps:
+      # Only the Rust files and what they are built from can change the result. A run on main, the weekly run and
+      # a pull request whose list of files cannot be read always do the whole scan.
+      - name: Look for Rust changes
+        id: rust
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL: ${{ github.event.pull_request.number }}
+        run: |
+          changed=true
+          # GitHub lists at most 3,000 files, so a longer list counts as unreadable too.
+          if [ -n "$PULL" ] && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files" -q '.[] | .filename, (.previous_filename // empty)') && [ -n "$files" ] && [ "$(printf '%s\n' "$files" | wc -l)" -lt 3000 ]; then
+            printf '%s\n' "$files" | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)\.cargo/|(^|/)rust-toolchain|(^|/)tauri[^/]*\.conf\.json$' || changed=false
+          fi
+          echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
       - name: Checkout repository
+        if: steps.rust.outputs.changed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Initialize CodeQL
+        if: steps.rust.outputs.changed == 'true'
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: rust
           build-mode: none
+          # These count how consistent CodeQL's own model of the code is. They never raise an alert, and
+          # they took up to a minute of every scan.
+          config: |
+            query-filters:
+              - exclude:
+                  id: /^rust\/(diagnostics\/(ssa|ast|cfg|data-flow|type-inference)-consistency-counts|summary\/nodes-at-type-path-length-limit)$/
 
       - name: Perform CodeQL analysis
+        if: steps.rust.outputs.changed == 'true'
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
