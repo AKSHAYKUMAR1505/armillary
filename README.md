@@ -9,7 +9,7 @@ Every AI agent you use, in one observatory.
 
 Armillary is a Mac app that finds the AI coding agents on your computer, gathers the session history each one already keeps into one private archive on that Mac, and shows it back to you: what is running now, what happened on any day, any past session read as a document, and one search across all of them.
 
-Armillary is a working name. This is an early release (version 0.1.3): macOS only, and builds are unsigned (see [Install](#install)). Everything in the screenshots is invented sample data.
+Armillary is a working name. This is an early release (version 0.1.4): macOS only, and builds are unsigned (see [Install](#install)). Everything in the screenshots is invented sample data.
 
 ![The Orrery: projects as suns, live sessions as planets, two sessions that need you](docs/screenshots/orrery-dark.png)
 
@@ -25,7 +25,7 @@ Seven views, named like the parts of an observatory:
 |---|---|
 | **Orrery** | The live view. Each project is a sun, each running agent session is a planet circling it. A session that needs you swings to the front with a red halo and a "needs you" label. Arrow keys move between planets, Enter opens one. |
 | **Almanac** | History by day. Each day lists its sessions grouped by project, with the agent, duration, turns and files touched. Filter by agent, project, date, status and model. |
-| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is planned (not in 0.1.3). |
+| **Folio** | One session read as a parchment document rather than a log: your prompts as headings, replies as text, tool calls and file edits as margin notes with expandable diffs, plans as checklists, errors flagged, token use in the footer. Export to Markdown or HTML is planned (not in 0.1.4). |
 | **Field Guide** | An illustrated entry for each of the **81 agents** in the built-in catalogue, niche ones included: whether it is installed, where its data lives on this Mac, how much Armillary can do with it, and a link to its docs. |
 | **Switchboard** | Each agent's MCP servers and rules files (AGENTS.md, CLAUDE.md, GEMINI.md, Cursor rules and others) side by side, differences highlighted. Read-only in 0.1: it never changes a file. Key-looking values are masked. |
 | **Launchpad** | Start an installed command-line agent, or a plain shell, in an embedded terminal inside one of your projects. |
@@ -67,7 +67,7 @@ Caveats, sources and the exact list of files: [PRIVACY.md](PRIVACY.md). Two to k
 
 ## Install
 
-Download `Armillary-0.1.3.dmg` or `Armillary-0.1.3.app.zip` from the [v0.1.3 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.3) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
+Download `Armillary-0.1.4.dmg` or `Armillary-0.1.4.app.zip` from the [v0.1.4 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.4) (Apple silicon Macs only), and check it against `SHA256SUMS` on the same page. Step-by-step instructions are in [docs/launch/INSTALL-UNSIGNED.md](docs/launch/INSTALL-UNSIGNED.md). You can also build it yourself (next section).
 
 Either way the app is **unsigned**: not signed with an Apple Developer ID and not notarized, so macOS will refuse to open it on the first try. These are the standard macOS steps for an unsigned app you downloaded or built and trust:
 
@@ -117,7 +117,7 @@ All on the synthetic sample dataset (an invented developer, invented projects). 
 
 ## Status
 
-Early. Version 0.1.3, macOS only, unsigned builds, no export yet, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
+Early. Version 0.1.4, macOS only, unsigned builds, no export yet, Switchboard is read-only. See [RELEASE-NOTES.md](RELEASE-NOTES.md) for the full list of known limits.
 
 ## License
 

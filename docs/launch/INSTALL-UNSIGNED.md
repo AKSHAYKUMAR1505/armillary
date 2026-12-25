@@ -13,13 +13,13 @@ These steps follow Apple's own instructions, checked on 2 November 2026 (sources
 
 Pick one of the two downloads.
 
-**The disk image (`Armillary-0.1.3.dmg`)**
+**The disk image (`Armillary-0.1.4.dmg`)**
 
 1. Double-click the downloaded `.dmg` file. A window opens with the Armillary icon and an Applications folder.
 2. Drag the Armillary icon onto the Applications folder.
 3. Close the window, then eject the disk image (click the eject button next to Armillary in the Finder sidebar).
 
-**The zip (`Armillary-0.1.3.app.zip`)**
+**The zip (`Armillary-0.1.4.app.zip`)**
 
 1. Double-click the downloaded `.zip` file. Your Mac unpacks it into `Armillary.app` in the same folder. (Safari may already have unpacked it for you, in which case you will find `Armillary.app` in Downloads.)
 2. Drag `Armillary.app` into the Applications folder.
@@ -62,10 +62,10 @@ The first time Armillary runs, it plays a short title sequence and shows a plaqu
 **macOS says Armillary is damaged.** The download may be incomplete. Delete it, download it again, and if you can, check it against the checksum on the release page. In Terminal, run
 
 ```sh
-shasum -a 256 ~/Downloads/Armillary-0.1.3.dmg
+shasum -a 256 ~/Downloads/Armillary-0.1.4.dmg
 ```
 
-and compare the long code it prints with the one in `SHA256SUMS` on the release page. They must match exactly. For the zip, use `~/Downloads/Armillary-0.1.3.app.zip` instead. If Safari already unpacked the zip, there is nothing left to check. Download and check the `.dmg` instead.
+and compare the long code it prints with the one in `SHA256SUMS` on the release page. They must match exactly. For the zip, use `~/Downloads/Armillary-0.1.4.app.zip` instead. If Safari already unpacked the zip, there is nothing left to check. Download and check the `.dmg` instead.
 
 **Only if the checksum matches and you trust the download**, this Terminal command removes the "downloaded from the internet" mark from the app, so macOS stops blocking it. It turns off this check for Armillary only.
 
@@ -93,4 +93,4 @@ All checked on 2 November 2026.
 - Apple Developer News, "Updates to runtime protection in macOS Sequoia" (6 August 2024), https://developer.apple.com/news/?id=saqachfa. Source of "In macOS Sequoia, users will no longer be able to Control-click to override Gatekeeper when opening software that isn't signed correctly or notarized."
 - Apple silicon only, from the 0.1.0 build (`lipo -archs` printed `arm64`, checked 2 November 2026). The data folder `~/Library/Application Support/com.armillary.app` was seen on a real install the same day.
 
-These steps were written from Apple's pages. They have not yet been walked through on a fresh download of the 0.1.3 build.
+These steps were written from Apple's pages. They have not yet been walked through on a fresh download of the 0.1.4 build.
