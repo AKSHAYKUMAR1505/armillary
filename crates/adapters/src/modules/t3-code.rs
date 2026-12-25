@@ -730,9 +730,9 @@ fn agent_of(
 }
 
 /// The registry agent of an instance. T3 Code names a new instance after its label, which is the agent's
-/// name unless the user gives it another, for example `acpRegistry_devin`. When the name has a word that
-/// only stands for another agent, the instance was changed later, and its older threads are not from the
-/// agent that is set now: unknown.
+/// name unless the user gives it another, for example `acpRegistry_devin`. When the name is that of another
+/// agent, or has a word that only stands for another one, the instance was changed later, and its older
+/// threads are not from the agent that is set now: unknown.
 fn registry_agent(agent: &str, instance: &str) -> Option<Reads> {
     /// Words that say nothing about which agent it is.
     const COMMON: &[&str] =
@@ -744,8 +744,16 @@ fn registry_agent(agent: &str, instance: &str) -> Option<Reads> {
             .collect()
     };
     let names = |id: &str, name: &str| -> BTreeSet<String> { words(id).into_iter().chain(words(name)).collect() };
+    let plain = |s: &str| -> String {
+        let letters: String = s.chars().filter(char::is_ascii_alphanumeric).collect();
+        letters.trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase()
+    };
     let (id, name, reads) = REGISTRY.iter().find(|(id, _, _)| *id == agent)?;
     if let Some(label) = instance.strip_prefix("acpRegistry_") {
+        let is_name = |id: &str, name: &str| [id, name].iter().any(|n| plain(n) == plain(label));
+        if REGISTRY.iter().any(|(id, name, other)| other != reads && is_name(id, name)) {
+            return None;
+        }
         let own = names(id, name);
         let label: BTreeSet<String> = words(label).difference(&own).cloned().collect();
         if REGISTRY.iter().any(|(id, name, other)| other != reads && !names(id, name).is_disjoint(&label)) {
@@ -909,6 +917,9 @@ mod tests {
         assert_eq!(registry_agent("devin", "acpRegistry_claude"), None);
         assert_eq!(registry_agent("devin", "acpRegistry_my-Claude_2"), None);
         assert_eq!(registry_agent("devin", "acpRegistry_copilot"), None);
+        for label in ["grokbuild", "kimicode", "KimiCode2", "factorydroid", "fast-agent", "fast_agent_2"] {
+            assert_eq!(registry_agent("devin", &format!("acpRegistry_{label}")), None, "{label}");
+        }
         assert_eq!(registry_agent("devin", "acpRegistry_devin_fast_build"), Some(Not(Some("devin"))));
         assert_eq!(registry_agent("grok-build", "acpRegistry_grok_build"), Some(Not(Some("grok-build-cli"))));
         // Every agent under the name it gets by itself.
