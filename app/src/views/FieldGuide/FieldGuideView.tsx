@@ -207,13 +207,13 @@ function errorText(err: unknown): string {
 }
 
 /** The importer's plain words for a file it did not take in, as opposed to a reader's raw error. */
-const isFileNotice = (text: string) => text.startsWith("Skipped, too large") || text.startsWith("Not updated, ");
+const isFileNotice = (text: string) => text.startsWith("Skipped, too large") || text.startsWith("Not updated, damaged line in ");
 
 /** The file notices the archive has now, newest last, at most five; null when the core has no list. */
 async function keptNotices(): Promise<string[] | null> {
   const items = await importDiagnostics(null);
   if (!Array.isArray(items)) return null;
-  const texts = items.filter((d) => d && (d.code === "limit" || d.code === "parse")).map((d) => d.message);
+  const texts = items.filter((d) => d && (d.code === "limit" || d.code === "damaged_line")).map((d) => d.message);
   return [...new Set(texts.filter(isFileNotice))].slice(0, 5).reverse();
 }
 
@@ -232,7 +232,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  // Files the importer refused for size (R2-RC-3) or could not understand, newest last, at most five.
+  // Files the importer refused for size (R2-RC-3) or that have a damaged line, newest last, at most five.
   const [fileNotices, setFileNotices] = useState<string[]>([]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
 

@@ -323,6 +323,7 @@ pub fn reader_error_code(e: &crate::readers::jsonl::ReaderError) -> &'static str
         ReaderError::Limit(_) => "limit",
         ReaderError::Changed(_) => "changed",
         ReaderError::Parse(_) => "parse",
+        ReaderError::DamagedLine(_) => "damaged_line",
     }
 }
 

@@ -220,7 +220,7 @@ fn a_broken_line_cannot_replace_a_complete_kimi_or_antigravity_transcript() {
         revision(&mut broken, 2);
         assert!(!a.import_batch(&broken).unwrap().applied, "{id} accepted a partial transcript");
         assert_eq!(broken.read_status, ReadStatus::Failed);
-        assert_eq!(broken.diagnostics[0].code, "parse");
+        assert_eq!(broken.diagnostics[0].code, "damaged_line");
         assert_eq!(a.source_checkpoint(&first.source.key()).unwrap().unwrap(), first.source);
         assert_eq!(a.search("acceptedcanary", &SearchFilter::default()).unwrap().len(), 1);
 

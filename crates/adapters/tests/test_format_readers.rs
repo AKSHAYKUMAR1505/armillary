@@ -28,7 +28,7 @@ fn test_jsonl_reader_skips_only_a_cut_off_last_line() {
     assert_eq!(read(format!("{whole}{{\"type\":\"user\"}}").as_bytes()).unwrap().len(), 3);
 
     // Everything else that cannot be read still fails the file.
-    let fails = |bytes: &[u8]| assert!(matches!(read(bytes), Err(ReaderError::Parse(_))));
+    let fails = |bytes: &[u8]| assert!(matches!(read(bytes), Err(ReaderError::DamagedLine(_))));
     fails(format!("{whole}{{\"type\":\"cut\n{whole}").as_bytes()); // in the middle
     fails(format!("{whole}{{\"type\":\"cut\n").as_bytes()); // last, but the line was finished
     fails(format!("{whole}not json").as_bytes()); // unfinished, but not the start of a record

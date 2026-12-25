@@ -494,17 +494,8 @@ fn skipped_message(reader_message: &str, path: &str) -> String {
     }
 }
 
-/// The diagnostics that the Field Guide shows: a file too large to read, and one that is damaged.
-pub(crate) const NOTICES: [&str; 2] = ["limit", "parse"];
-
-/// The plain words for a file that cannot be understood. Only the JSONL reader names a line.
-fn damaged_message(reader_message: &str, path: &str) -> String {
-    if reader_message.starts_with("Parse error: line ") {
-        format!("Not updated, damaged line in {path}")
-    } else {
-        format!("Not updated, cannot read {path}")
-    }
-}
+/// The diagnostics that the Field Guide shows: a file too large to read, and one with a damaged line.
+pub(crate) const NOTICES: [&str; 2] = ["limit", "damaged_line"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -1037,7 +1028,7 @@ impl Importer {
 
                             // R2-RC-3: each source file is read whole and refused above 64 MiB or
                             // 250,000 records; say so in plain words with the file it was (R-2: which
-                            // limit). A file that cannot be understood is named in the same way. The archive
+                            // limit). A file with a damaged line is named in the same way. The archive
                             // keeps the same text, so the Field Guide can show it after the run (P2-2).
                             if batch.read_status == ReadStatus::Failed {
                                 if let Some(d) = batch.diagnostics.first_mut() {
@@ -1045,7 +1036,7 @@ impl Importer {
                                     let path = part.unwrap_or(&batch.source.source_path).to_string();
                                     match d.code.as_str() {
                                         "limit" => d.message = skipped_message(&d.message, &path),
-                                        "parse" => d.message = damaged_message(&d.message, &path),
+                                        "damaged_line" => d.message = format!("Not updated, damaged line in {path}"),
                                         _ => {}
                                     }
                                 }
@@ -3067,14 +3058,36 @@ mod skip_notices {
     }
 
     #[test]
-    fn a_damaged_file_without_lines_is_told_by_its_name() {
-        let home = crate::archive_api::testkit::tmp();
-        let dir = home.path().join("amp");
-        std::fs::create_dir_all(dir.join("threads")).unwrap();
-        std::fs::write(dir.join("threads/T-a.json"), "{cut").unwrap();
-        let archive = Arc::new(Archive::in_memory().unwrap());
-        run(&archive, &[ImportTarget { adapter: adapter("amp"), data_dirs: vec![dir] }]);
-        assert_eq!(notices(&archive), ["Not updated, cannot read threads/T-a.json"]);
+    fn other_parse_failures_keep_their_reason_and_are_no_notice() {
+        for (id, folder, file, content, reason) in [
+            ("amp", "amp", "threads/T-a.json", "{cut", "Parse error: thread is not valid JSON"),
+            (
+                "claude-code",
+                ".claude",
+                "projects/p/s.jsonl",
+                r#"{"type":"user","sessionId":"s","timestamp":"2026-10-12T12:00:00Z","message":{"role":"user","content":[{"type":"hologram"}]}}"#,
+                "Parse error: unsupported content block hologram",
+            ),
+            ("cursor-cli", ".cursor", "chats/h/c/store.db", "not a database", "Parse error: "),
+            ("t3-code", ".t3/userdata", "statev2.sqlite", "", "Parse error: this version of the T3 Code database is not supported: no "),
+        ] {
+            let home = crate::archive_api::testkit::tmp();
+            let dir = home.path().join(folder);
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, content).unwrap();
+            match id {
+                "cursor-cli" => std::fs::write(file.with_file_name("meta.json"), r#"{"agentId":"c"}"#).unwrap(),
+                "t3-code" => rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE other (id TEXT);").unwrap(),
+                _ => {}
+            }
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir] }]);
+            assert!(errors.iter().any(|e| e.starts_with(reason)), "{id}: {errors:?}");
+            let stored = archive.recent_diagnostics(100).unwrap();
+            assert!(stored.iter().any(|d| d.code == "parse" && d.message.starts_with(reason)), "{id}: {stored:?}");
+            assert_eq!(notices(&archive), [""; 0], "{id}");
+        }
     }
 
     #[test]

@@ -218,7 +218,7 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
   it("shows a damaged file until an import finds it repaired", async () => {
     const row = (code: string, message: string) => ({ source_key: "a".repeat(64), code, message, retryable: false });
     const text = "Not updated, damaged line in brain/u1/transcript.jsonl";
-    let stored = [row("incomplete", "read did not produce a complete batch"), row("parse", text), row("parse", "Parse error: line 2: EOF")];
+    let stored = [row("incomplete", "read did not produce a complete batch"), row("damaged_line", text), row("parse", "Parse error: line 2: EOF")];
     core({ consented: true, completed: true }, { import_diagnostics: () => stored });
     const { FieldGuideView } = await import("../src/views/FieldGuide");
     render(<FieldGuideView initialAgents={[]} />);
@@ -229,10 +229,10 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
 
     const emit = (agentId: string, phase: string, error: string | null) =>
       shim!.emit("import:progress", { agentId, phase, sessionsImported: 0, sessionsKnown: 1, error, projects: [] });
-    const other = "Not updated, cannot read threads/T-a.json";
-    emit("amp", "progress", other);
+    const other = "Not updated, damaged line in projects/p/s.jsonl";
+    emit("claude-code", "progress", other);
     expect(await screen.findByText(other)).toBeInTheDocument();
-    stored = [row("parse", other)];
+    stored = [row("damaged_line", other)];
     emit("", "finished", null);
     await waitFor(() => expect(screen.queryByText(text)).toBeNull());
     expect(screen.getByText(other)).toBeInTheDocument();
