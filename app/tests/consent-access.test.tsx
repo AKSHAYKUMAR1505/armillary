@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { installIpcShim, type IpcShim } from "../src/presentation/ipcShim";
 import { resetClientState } from "../src/api/client";
 import { FirstRunGate } from "../src/firstrun/FirstRunGate";
@@ -179,10 +179,13 @@ describe("Switchboard refusal notes (R2-RC-1)", () => {
 
 describe("Field Guide: oversized files (R2-RC-3)", () => {
   it("shows 'Skipped, too large' for a file over the 64 MiB read limit", async () => {
-    core({ consented: true, completed: true });
+    let stored: unknown[] = [];
+    core({ consented: true, completed: true }, { import_diagnostics: () => stored });
     const { FieldGuideView } = await import("../src/views/FieldGuide");
     render(<FieldGuideView initialAgents={[]} />);
     await waitFor(() => expect(shim!.listenerCount("import:progress")).toBeGreaterThan(0));
+    // The importer stores a notice before it sends the event.
+    stored = [{ source_key: "a".repeat(64), code: "limit", message: "Skipped, too large (over 64 MiB): projects/p/big.jsonl", retryable: false }];
     shim!.emit("import:progress", {
       agentId: "claude-code",
       phase: "progress",
@@ -230,6 +233,7 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
     const emit = (agentId: string, phase: string, error: string | null) =>
       shim!.emit("import:progress", { agentId, phase, sessionsImported: 0, sessionsKnown: 1, error, projects: [] });
     const other = "Not updated, damaged line in projects/p/s.jsonl";
+    stored = [...stored, row("damaged_line", other)];
     emit("claude-code", "progress", other);
     expect(await screen.findByText(other)).toBeInTheDocument();
     stored = [row("damaged_line", other)];
@@ -239,6 +243,32 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
     stored = [];
     emit("", "finished", null);
     await waitFor(() => expect(screen.queryByText(other)).toBeNull());
+  });
+
+  it.each(["newest", "oldest"])("counts only the newest list of notices when the %s one is answered first", async (first) => {
+    const text = (file: string) => `Not updated, damaged line in ${file}.jsonl`;
+    const rows = (...files: string[]) =>
+      files.map((file) => ({ source_key: "a".repeat(64), code: "damaged_line", message: text(file), retryable: false }));
+    const answers: ((rows: unknown[]) => void)[] = [];
+    core({ consented: true, completed: true }, { import_diagnostics: () => new Promise((resolve) => answers.push(resolve)) });
+    const { FieldGuideView } = await import("../src/views/FieldGuide");
+    render(<FieldGuideView initialAgents={[]} />);
+    await waitFor(() => expect(shim!.listenerCount("import:progress")).toBeGreaterThan(0));
+    await waitFor(() => expect(answers).toHaveLength(1));
+    const emit = (agentId: string, phase: string, error: string | null) =>
+      act(async () => shim!.emit("import:progress", { agentId, phase, sessionsImported: 0, sessionsKnown: 1, error, projects: [] }));
+    const shown = () => screen.queryAllByText(/^Not updated/).map((e) => e.textContent);
+
+    // The view opens, a run ends, and the next one finds a damaged file, before any list is there.
+    await emit("", "finished", null);
+    await emit("", "started", null);
+    await emit("claude-code", "progress", text("live"));
+    expect(answers).toHaveLength(3);
+    const lists = [rows("repaired"), rows("kept"), rows("live", "kept")];
+    for (const i of first === "newest" ? [2, 1, 0] : [0, 1, 2]) {
+      await act(async () => answers[i](lists[i]));
+      expect(shown()).toEqual(first === "newest" || i === 2 ? [text("kept"), text("live")] : []);
+    }
   });
 
   it("opens normally when the core has no diagnostics to give", async () => {

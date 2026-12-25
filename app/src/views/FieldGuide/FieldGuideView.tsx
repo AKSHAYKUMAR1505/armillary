@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import {
   AgentGlyph,
   Button,
@@ -206,15 +206,15 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** The importer's plain words for a file it did not take in, as opposed to a reader's raw error. */
-const isFileNotice = (text: string) => text.startsWith("Skipped, too large") || text.startsWith("Not updated, damaged line in ");
+/** The diagnostics about history files that this view shows; their messages are plain words. */
+const FILE_NOTICES = ["limit", "damaged_line"];
 
 /** The file notices the archive has now, newest last, at most five; null when the core has no list. */
 async function keptNotices(): Promise<string[] | null> {
   const items = await importDiagnostics(null);
   if (!Array.isArray(items)) return null;
-  const texts = items.filter((d) => d && (d.code === "limit" || d.code === "damaged_line")).map((d) => d.message);
-  return [...new Set(texts.filter(isFileNotice))].slice(0, 5).reverse();
+  const texts = items.filter((d) => d && FILE_NOTICES.includes(d.code)).map((d) => d.message);
+  return [...new Set(texts)].slice(0, 5).reverse();
 }
 
 export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents }) => {
@@ -234,6 +234,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importError, setImportError] = useState<string | null>(null);
   // Files the importer refused for size (R2-RC-3) or that have a damaged line, newest last, at most five.
   const [fileNotices, setFileNotices] = useState<string[]>([]);
+  const noticeRequest = useRef(0);
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -274,15 +275,24 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
     };
   }, [initialAgents]);
 
+  // Two answers can come in the wrong order, so only that of the newest request counts.
+  const readNotices = useCallback(() => {
+    const request = ++noticeRequest.current;
+    keptNotices().then(
+      (kept) => {
+        if (kept && request === noticeRequest.current) setFileNotices(kept);
+      },
+      () => {},
+    );
+  }, []);
+
   // Listen to import:progress events from the background importer or watcher
   useEffect(() => {
     let mounted = true;
     let unlisten: (() => void) | undefined;
     onImportProgress((p) => {
-      const notice = p.error;
-      if (notice && isFileNotice(notice)) {
-        setFileNotices((prev) => (prev.includes(notice) ? prev : [...prev, notice].slice(-5)));
-      }
+      // The archive has a notice before the event comes, and drops those of files that are repaired or gone.
+      if (p.error || (p.agentId === "" && p.phase === "finished")) readNotices();
       if (p.agentId === "") {
         // Run-level events: the run starts and ends here.
         if (p.phase === "started") {
@@ -293,13 +303,6 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
           setIsImporting(false);
           setImportProgress(null);
           setImportFraction(null);
-          // The archive dropped the notices of the files that are repaired or gone.
-          keptNotices().then(
-            (kept) => {
-              if (mounted && kept) setFileNotices(kept);
-            },
-            () => {},
-          );
         }
         return;
       }
@@ -321,24 +324,13 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
       mounted = false;
       unlisten?.();
     };
-  }, []);
+  }, [readNotices]);
 
   // P2-2: the launch import and the first-run import run while this view is closed, so read the
   // notices the archive kept once when it opens.
   useEffect(() => {
-    if (!isCoreAvailable()) return;
-    let mounted = true;
-    keptNotices().then(
-      (kept) => {
-        if (!mounted || !kept) return;
-        setFileNotices((prev) => [...kept, ...prev.filter((n) => !kept.includes(n))].slice(-5));
-      },
-      () => {},
-    );
-    return () => {
-      mounted = false;
-    };
-  }, []);
+    if (isCoreAvailable()) readNotices();
+  }, [readNotices]);
 
   // Global keyboard shortcut '/' to focus the quick filter
   useEffect(() => {
