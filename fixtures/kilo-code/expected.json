@@ -14,7 +14,7 @@
         },
         "source_id": "kilo-code-history",
         "adapter_id": "kilo-code",
-        "adapter_version": "1.0.0",
+        "adapter_version": "1.1.0",
         "source_path": "tasks/kilo-task-5001/task_metadata.json",
         "file_identity": "synthetic:tasks/kilo-task-5001/task_metadata.json",
         "generation": 1,
