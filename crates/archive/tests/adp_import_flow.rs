@@ -180,3 +180,53 @@ fn cline_imports_every_database_session_at_one_checkpoint() {
     assert_eq!(archive.stats().unwrap().sessions, 3);
     assert_eq!(archive.search("transcriptcanary", &SearchFilter::default()).unwrap().len(), 1);
 }
+
+#[test]
+fn a_broken_line_cannot_replace_a_complete_kimi_or_antigravity_transcript() {
+    for (id, path, line) in [
+        (
+            "kimi-code-cli",
+            "sessions/example/agents/main/wire.jsonl",
+            r#"{"type":"context.append_message","message":{"role":"user","content":"WORD"}}"#,
+        ),
+        (
+            "antigravity-cli",
+            "brain/example/.system_generated/logs/transcript.jsonl",
+            r#"{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"WORD"}"#,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if id == "kimi-code-cli" {
+            fs::write(
+                dir.path().join("sessions/example/state.json"),
+                r#"{"id":"example","updatedAt":"2026-10-12T12:00:00Z"}"#,
+            )
+            .unwrap();
+        }
+        let adapter = get_builtin_adapter(id).unwrap();
+        let read = |words: &[&str]| {
+            let lines = words.iter().map(|word| line.replace("WORD", word)).collect::<Vec<_>>();
+            fs::write(&file, lines.join("\n") + "\n").unwrap();
+            AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0)
+        };
+        let a = Archive::in_memory().unwrap();
+        a.register_agent(&agent(id)).unwrap();
+        let first = read(&["first", "acceptedcanary"]);
+        assert!(a.import_batch(&first).unwrap().applied);
+
+        let mut broken = read(&["first", "acceptedcanary\"", "later"]);
+        revision(&mut broken, 2);
+        assert!(!a.import_batch(&broken).unwrap().applied, "{id} accepted a partial transcript");
+        assert_eq!(broken.read_status, ReadStatus::Failed);
+        assert_eq!(broken.diagnostics[0].code, "parse");
+        assert_eq!(a.source_checkpoint(&first.source.key()).unwrap().unwrap(), first.source);
+        assert_eq!(a.search("acceptedcanary", &SearchFilter::default()).unwrap().len(), 1);
+
+        let mut repaired = read(&["first", "acceptedcanary", "later"]);
+        revision(&mut repaired, 2);
+        assert!(a.import_batch(&repaired).unwrap().applied);
+        assert_eq!(a.stats().unwrap().messages, 3);
+    }
+}

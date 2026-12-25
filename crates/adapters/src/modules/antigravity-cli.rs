@@ -79,6 +79,13 @@ pub fn process(
         let Ok(source_bytes) = boundary.read(path) else {
             continue;
         };
+        let transcript = match crate::readers::jsonl::parse_jsonl(&source_bytes.bytes[..]) {
+            Ok(records) => records,
+            Err(e) => {
+                batches.push(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
+                continue;
+            }
+        };
         let about = history.get(uuid).cloned().unwrap_or_default();
 
         // The SQLite database of the conversation, if there is one: conversations/<uuid>.db
@@ -129,7 +136,7 @@ pub fn process(
             about.workspace,
             about.title,
             about.at,
-            &String::from_utf8_lossy(&source_bytes.bytes),
+            &transcript,
             model,
             tokens_in,
             tokens_out,
@@ -154,7 +161,7 @@ fn parse_antigravity_session(
     project_root: Option<String>,
     title: Option<String>,
     history_time: Option<i64>,
-    transcript: &str,
+    transcript: &[Value],
     db_model: Option<String>,
     db_tokens_in: Option<u64>,
     db_tokens_out: Option<u64>,
@@ -169,17 +176,7 @@ fn parse_antigravity_session(
     let mut started_at: Option<i64> = history_time;
     let mut ended_at: Option<i64> = None;
 
-    for line in transcript.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let step: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
+    for step in transcript {
         let step_type = step.get("type").and_then(Value::as_str).unwrap_or("");
         let at = step.get("created_at").and_then(Value::as_str).and_then(|s| {
             DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp_millis())

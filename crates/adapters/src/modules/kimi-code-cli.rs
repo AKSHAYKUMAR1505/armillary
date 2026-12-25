@@ -14,6 +14,7 @@ use crate::model::{
     Evidence, ImportBatch, ImportMode, Message, NormalizedSession, ReadStatus, Session,
     SourceProvenance, Usage, UsageObservation, UsageSemantics,
 };
+use crate::readers::jsonl::{parse_jsonl, ReaderError};
 use chrono::DateTime;
 use serde_json::Value;
 use std::path::Path;
@@ -71,10 +72,16 @@ pub fn process(
             // The messages are in agents/main/wire.jsonl, a log that only grows, so its length is the
             // extent of the source: a shorter one is another file, and takes nothing from what was
             // accepted. The digest covers state.json too.
-            let wire = path
-                .parent()
-                .map(|p| p.join("agents/main/wire.jsonl"))
-                .and_then(|wp| boundary.read(&wp).ok());
+            let wire_path = path.with_file_name("agents/main/wire.jsonl");
+            let wire = match boundary.read(&wire_path) {
+                Ok(bytes) => Some(bytes),
+                Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    let name = wire_path.strip_prefix(root)?.to_string_lossy();
+                    batches.push(super::shared::failed_file_batch(adapter, source, context, &name, &e));
+                    continue;
+                }
+            };
             let mut digest = crate::boundary::digest(&source_bytes.bytes);
             if let Some(wire) = &wire {
                 super::shared::fold_digest(&mut digest, &crate::boundary::digest(&wire.bytes));
@@ -97,7 +104,14 @@ pub fn process(
             };
 
             if let Ok(state_doc) = serde_json::from_slice::<Value>(&source_bytes.bytes) {
-                let wire_content = wire.map(|b| String::from_utf8_lossy(&b.bytes).into_owned());
+                let wire_content = match wire.map(|b| parse_jsonl(&b.bytes[..])).transpose() {
+                    Ok(records) => records,
+                    Err(e) => {
+                        // The checkpoint for this conversation belongs to state.json.
+                        batches.push(super::shared::failed_file_batch(adapter, source, context, &relative, &e));
+                        continue;
+                    }
+                };
 
                 if let Some(sess) = parse_kimi_session(adapter, &provenance, &state_doc, wire_content.as_deref()) {
                     batches.push(ImportBatch {
@@ -151,7 +165,7 @@ fn parse_kimi_session(
     adapter: &AdapterDef,
     provenance: &SourceProvenance,
     state: &Value,
-    wire_content: Option<&str>,
+    wire_content: Option<&[Value]>,
 ) -> Option<NormalizedSession> {
     let raw_id = state.get("id")?.as_str()?;
     let session_id = normalized_session_id(
@@ -182,17 +196,7 @@ fn parse_kimi_session(
     let mut tool_calls: Vec<ContentBlock> = Vec::new();
 
     if let Some(content) = wire_content {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let event: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(_) => continue, // tolerate corrupt or unknown line
-            };
-
+        for event in content {
             let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
             match event_type {
                 "tool.begin" => {
