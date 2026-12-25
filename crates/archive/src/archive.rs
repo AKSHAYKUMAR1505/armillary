@@ -1338,7 +1338,7 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
 /// Whether a reading has every message that was accepted from this source in this generation: in the same
 /// session, in the same order, by the same role, with every block. A newer importer can add blocks and
 /// messages, and it numbers them anew, so ids and numbers do not count. What it says about the session takes
-/// the place of the accepted details, so no token total may be lower, and no name, project, model or time gone.
+/// the place of the accepted details, so no token total may be lower and nothing that `keep_earlier` keeps may be gone.
 fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
     for new in sessions {
         let old: Option<String> = conn
@@ -1352,6 +1352,11 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             || (old.project_root.is_some() && new.project_root.is_none())
             || (old.model.is_some() && new.model.is_none())
             || (old.started_at.is_some() && new.started_at.is_none())
+            || (old.ended_at.is_some() && new.ended_at.is_none())
+            || (old.completion.is_some() && new.completion.is_none())
+            || (old.installation_id.is_some() && new.installation_id.is_none())
+            || (old.parent_id.is_some() && new.parent_id.is_none())
+            || (old.native_parent_id.is_some() && new.native_parent_id.is_none())
         {
             return Ok(false);
         }
