@@ -51,8 +51,8 @@ fn tool_result_messages() -> Value {
              "input": {"path": "synthetic/example.txt"}}
         ]},
         {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "call_7", "content": "3 tests passed",
-             "is_error": false}
+            {"type": "tool_result", "tool_use_id": "call_7", "call_id": "ignored",
+             "content": "3 tests passed", "is_error": false}
         ]},
         {"role": "assistant", "content": [
             {"type": "tool-call", "call_id": "call_8", "toolName": "check",
@@ -69,13 +69,24 @@ fn tool_result_messages() -> Value {
              "content": null, "output": "unused", "is_error": "true"}
         ]},
         {"role": "user", "content": [{"type": "tool_result"}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "", "call_id": "empty-primary"}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": 7, "call_id": "non-string-primary"}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "", "call_id": ""},
+            {"type": "tool_result", "tool_use_id": null, "call_id": 7}
+        ]},
         {"role": "assistant", "content": "Done"}
     ])
 }
 
 fn assert_tool_result_messages(messages: &[Message]) {
-    // Match the newer Cline reader, including alias order and optional fields.
-    let missing = json!({"type": "tool_result", "call_id": "", "output": null, "is_error": null});
+    // All four readers use the first nonempty call ID, preserving the other fields.
+    let missing =
+        json!({"type": "tool_result", "call_id": "call_1", "output": null, "is_error": null});
     let expected = vec![
         (
             "user",
@@ -107,8 +118,20 @@ fn assert_tool_result_messages(messages: &[Message]) {
                  "output": [{"type": "text", "text": "synthetic failure"}, {"count": 4}]}
             ]),
         ),
+        (
+            "user",
+            json!([{"type": "tool_result", "call_id": "unused", "output": null, "is_error": null}]),
+        ),
         ("user", json!([missing.clone()])),
-        ("user", json!([missing])),
+        (
+            "user",
+            json!([{"type": "tool_result", "call_id": "empty-primary", "output": null, "is_error": null}]),
+        ),
+        (
+            "user",
+            json!([{"type": "tool_result", "call_id": "non-string-primary", "output": null, "is_error": null}]),
+        ),
+        ("user", json!([missing.clone(), missing])),
         ("assistant", json!([{"type": "text", "text": "Done"}])),
     ];
     assert_eq!(messages.len(), expected.len());
@@ -129,7 +152,7 @@ fn assert_extension_tool_results(module: &str) {
         tool_result_messages().to_string(),
     )
     .unwrap();
-    let ui: Vec<Value> = (0..8)
+    let ui: Vec<Value> = (0..11)
         .map(|i| {
             json!({"ts": 1_791_816_000_000_i64 + i * 1000, "type": "say", "say": "text",
                        "text": "Invented UI companion"})
