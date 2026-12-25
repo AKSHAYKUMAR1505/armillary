@@ -277,12 +277,15 @@ impl Archive {
                 // Idempotent replay cannot smuggle content or a live mutation
                 // under a checkpoint accepted from a different payload.
                 verify_replay(&tx, batch)?;
-                tx.commit()?;
-                return Ok(ImportOutcome {
-                    applied: false,
-                    sessions: 0,
-                    reason: Some("replay".into()),
-                });
+                // The same content can still bring back messages that another file of the session lost.
+                if !(matches!(batch.mode, ImportMode::Snapshot) && is_read_again(&tx, &key)?) {
+                    tx.commit()?;
+                    return Ok(ImportOutcome {
+                        applied: false,
+                        sessions: 0,
+                        reason: Some("replay".into()),
+                    });
+                }
             }
             new_generation = p.generation > old.generation;
             newer_reading = !new_generation && p.adapter_version != old.adapter_version;
@@ -463,6 +466,15 @@ impl Archive {
                 earlier.save(&tx, &key, &session.id)?;
             }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
+                if only_got_shorter(&tx, &key, batch.source.generation, normalized)? {
+                    // Another live file can still have the messages that go now.
+                    tx.execute(
+                        "INSERT OR IGNORE INTO read_again(source_key)
+                         SELECT o.source_key FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+                         WHERE o.session_id=?1 AND o.source_key<>?2 AND s.tombstoned=0",
+                        params![session.id, key],
+                    )?;
+                }
                 // Source absence is not deletion. Only content for sessions
                 // explicitly present in this complete snapshot is replaced.
                 tx.execute(
@@ -517,6 +529,7 @@ impl Archive {
             write_session(&tx, &session)?;
             index_session(&tx, &session, &messages)?;
         }
+        tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
         for mutation in &batch.live_updates {
             apply_live(&tx, mutation)?;
         }
@@ -538,6 +551,10 @@ impl Archive {
             .optional()?;
         p.map(|p| serde_json::from_str(&p).map_err(Into::into))
             .transpose()
+    }
+    /// Whether a source has to be read whole although it did not change, see `read_again` in the schema.
+    pub fn needs_reading(&self, key: &str) -> Result<bool> {
+        is_read_again(&self.conn.lock().unwrap(), key)
     }
     /// How many sessions and messages the archive keeps from a source, for an importer that does not read an
     /// unchanged source again.
@@ -953,6 +970,25 @@ fn decode_rows<T: DeserializeOwned, P: rusqlite::Params>(
 fn load_messages(conn: &Connection, id: &str) -> Result<Vec<Message>> {
     let mut s = conn.prepare("SELECT payload FROM messages WHERE session_id=?1 ORDER BY seq")?;
     decode_rows(&mut s, params![id])
+}
+fn is_read_again(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM read_again WHERE source_key=?1)", params![key], |r| r.get(0))?)
+}
+/// Whether a file that was rewritten in place has only the first messages of what was accepted from it.
+fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<bool> {
+    let kept: u32 = tx.query_row(
+        "SELECT count(*) FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3",
+        params![normalized.session.id, key, generation as i64],
+        |r| r.get(0),
+    )?;
+    if normalized.messages.len() >= kept as usize {
+        return Ok(false);
+    }
+    let mut stmt = tx.prepare(
+        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 ORDER BY seq",
+    )?;
+    let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
+    Ok(accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)))
 }
 fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
     tx.execute("INSERT INTO sessions(id,agent_id,native_id,store_id,project_root,title,started_at,ended_at,status,model,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id,project_root=excluded.project_root,title=excluded.title,started_at=excluded.started_at,ended_at=excluded.ended_at,status=excluded.status,model=excluded.model,payload=excluded.payload",params![s.id,s.agent_id,s.native_id,s.provenance.store.id,s.project_root,s.title,s.started_at,s.ended_at,s.status,s.model,serde_json::to_string(s)?])?;

@@ -912,7 +912,10 @@ impl Importer {
                         return Err(IMPORT_CANCELLED.to_string());
                     }
                     // What the archive has of a source, so that an adapter need not read it again.
-                    let known = |key: &str| self.archive.source_checkpoint(key).ok().flatten();
+                    let known = |key: &str| {
+                        let again = self.archive.needs_reading(key).unwrap_or(true);
+                        self.archive.source_checkpoint(key).ok().flatten().filter(|_| !again)
+                    };
                     let mut import = |batches: Vec<ImportBatch>| -> Result<(), String> {
                         agent_known += batches.iter().map(|b| b.sessions.len() as u32).sum::<u32>();
                         observe(progress_for(agent_known, agent_imported, None));

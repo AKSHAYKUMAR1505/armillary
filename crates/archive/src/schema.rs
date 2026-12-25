@@ -4,7 +4,7 @@
 use rusqlite::Transaction;
 
 /// Current schema version. Bump and append a migration when the shape changes.
-pub const LATEST_VERSION: u32 = 5;
+pub const LATEST_VERSION: u32 = 6;
 
 pub fn current_version(tx: &Transaction<'_>) -> rusqlite::Result<u32> {
     tx.query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -22,6 +22,7 @@ pub fn migrate(tx: &Transaction<'_>, v: u32) -> rusqlite::Result<()> {
         3 => tx.execute_batch(SCHEMA_V3),
         4 => tx.execute_batch(SCHEMA_V4),
         5 => tx.execute_batch(SCHEMA_V5),
+        6 => tx.execute_batch(SCHEMA_V6),
         _ => panic!("no migration for version {v}"),
     }
 }
@@ -211,4 +212,10 @@ INSERT INTO earlier_usage_new(source_key, session_id, payload)
 SELECT source_key, session_id, payload FROM earlier_usage;
 DROP TABLE earlier_usage;
 ALTER TABLE earlier_usage_new RENAME TO earlier_usage;
+"#;
+
+/// Sources whose next read is accepted even when the file did not change: another file of the same session
+/// lost messages that this one may still have. An empty table is right for an older archive.
+const SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS read_again (source_key TEXT PRIMARY KEY REFERENCES sources(source_key) ON DELETE CASCADE);
 "#;
