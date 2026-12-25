@@ -272,10 +272,13 @@ impl LiveDetector {
                     project_root.as_deref(),
                     &running_processes,
                 );
+                // Prefer the closest cwd so a parent project leaves a nested
+                // project's process available. Equal depths keep scanner order.
                 let matching_process = candidates
                     .iter()
                     .copied()
-                    .find(|p| !claimed_pids.contains(&p.pid));
+                    .filter(|p| !claimed_pids.contains(&p.pid))
+                    .min_by_key(|p| p.cwd.as_ref().map(|cwd| cwd.components().count()));
                 if matching_process.is_none() && !candidates.is_empty() {
                     // Every process that fits this file is busy with a newer session, so this
                     // file is neither live nor known to be finished: do not list it.
@@ -2305,5 +2308,24 @@ mod tests {
         let list = detector.scan(ms(now) + 1000);
         let waiting = list.iter().find(|l| l.state == LiveState::Waiting).unwrap();
         assert_eq!(waiting.session_id, expected_session_id(&detector, &side, "7c1"));
+    }
+
+    #[test]
+    fn nested_project_keeps_its_waiting_process() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                                         now - Duration::from_secs(30));
+        for procs in [
+            vec![claude_proc(11, "/proj/sub"), claude_proc(12, "/proj")],
+            vec![claude_proc(12, "/proj"), claude_proc(11, "/proj/sub")],
+        ] {
+            let mut detector = claim_detector(dir.path(), procs);
+            let list = detector.scan(ms(now));
+            let id = expected_session_id(&detector, &child, "inner");
+            assert!(list.iter().any(|l| l.session_id == id && l.state == LiveState::Waiting
+                && l.process.as_ref().map(|p| p.pid) == Some(11)), "{list:?}");
+        }
     }
 }
