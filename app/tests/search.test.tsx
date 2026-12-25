@@ -117,6 +117,18 @@ describe("Search View (SPEC 2.7)", () => {
     expect(quoted.textContent).toBe("zzzq");
   });
 
+  it("removes clickable hits while a replacement filter is pending", async () => {
+    const { client } = fakeClient(1);
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    expect(await screen.findByTestId("search-hit-item")).toBeInTheDocument();
+
+    client.search = () => new Promise(() => {});
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Date" }), "Today");
+    expect(screen.getByText("Searching")).toBeInTheDocument();
+    expect(screen.queryByTestId("search-hit-item")).toBeNull();
+  });
+
   it("clears stale hits after a failed search and recovers on success", async () => {
     const { client } = fakeClient(2);
     const search = client.search;

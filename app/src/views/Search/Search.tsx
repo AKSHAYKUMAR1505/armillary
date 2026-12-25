@@ -351,7 +351,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
           </div>
         )}
 
-        {hasQuery && hits.length > 0 &&
+        {hasQuery && !loading && hits.length > 0 &&
           groups.map((group) => {
             const project = group.projectRoot ? getProjectBasename(group.projectRoot) : null;
             const date = formatSessionDate(group.startedAt);
