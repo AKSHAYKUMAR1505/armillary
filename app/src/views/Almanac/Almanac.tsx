@@ -19,6 +19,7 @@ import {
   type SessionFilter,
 } from "../../api/archive";
 import { agents_list, type Agent } from "../../api/agents";
+import { useAccess } from "../../access";
 import { useProjectRoots } from "../../api/hooks";
 import { useDisplayPath } from "../../api/paths";
 import { calculateVariableRange, useScrollWindow } from "./useVirtualList";
@@ -299,16 +300,25 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
     initialViewportHeight: 600,
   });
 
-  // Load agents list once for the dropdown
+  // Archive reads remain available after Not now, but detection requires consent.
+  const { granted } = useAccess();
+  const [agentError, setAgentError] = useState<string | null>(null);
   useEffect(() => {
+    setAgentError(null);
+    if (!granted) {
+      setAgents([]);
+      setSelectedAgent("");
+      return;
+    }
     let active = true;
-    agents_list().then((list) => {
-      if (active) setAgents(list);
-    });
+    agents_list().then(
+      (list) => { if (active) setAgents(list); },
+      (err: unknown) => { if (active) setAgentError(err instanceof Error ? err.message : String(err)); },
+    );
     return () => {
       active = false;
     };
-  }, []);
+  }, [granted]);
 
   // The status group becomes a server filter only when it is exactly one raw status in the data.
   // Several raw statuses are queried unfiltered and matched by group on the client.
@@ -651,6 +661,12 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
         {loading && (
           <p className="almanac-note" role="status">
             Loading sessions...
+          </p>
+        )}
+
+        {agentError && (
+          <p className="almanac-note almanac-note--error" role="alert">
+            Could not load the agent filter. {agentError}
           </p>
         )}
 

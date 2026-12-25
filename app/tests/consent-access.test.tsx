@@ -84,12 +84,33 @@ describe("no access after Not now (R2-REV-1)", () => {
     for (const c of READS) expect(commands()).not.toContain(c);
   });
 
+  it("opens archived history without requesting agent detection after Not now", async () => {
+    core({ consented: false, completed: true });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /^Almanac/ }));
+    expect(await screen.findByText(/No sessions yet/)).toBeInTheDocument();
+    expect(commands()).toContain("sessions_query");
+    expect(commands()).not.toContain("agents_list");
+  });
+
   it("the Give access button replays the consent plaque", async () => {
     core({ consented: false, completed: true });
     mount();
     fireEvent.click(await screen.findByRole("button", { name: "Give access" }));
     expect(await screen.findByTestId("firstrun-stub")).toBeInTheDocument();
     expect(commands()).toContain("firstrun_reset");
+  });
+});
+
+describe("Almanac agent filter", () => {
+  it("reports detection errors while keeping archived history available", async () => {
+    core({ consented: true, completed: true }, {
+      agents_list: () => { throw new Error("Detection unavailable"); },
+    });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /^Almanac/ }));
+    expect(await screen.findByText(/No sessions yet/)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Detection unavailable");
   });
 });
 
