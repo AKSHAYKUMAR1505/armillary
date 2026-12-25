@@ -75,3 +75,76 @@ fn aider_history_that_grows_imports_as_a_new_revision_of_the_same_source() {
     assert!(a.import_batch(&second).unwrap().applied);
     assert_eq!(a.search("second", &SearchFilter::default()).unwrap().len(), 1);
 }
+
+#[test]
+fn cline_family_tool_results_without_ids_import() {
+    let mut failures = Vec::new();
+    for (id, cli) in [
+        ("cline", false),
+        ("roo-code", false),
+        ("kilo-code", false),
+        ("cline", true),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let messages = serde_json::json!([
+            {"role": "user", "content": "Synthetic question"},
+            {"role": "user", "content": [{"type": "tool_result", "content": "synthetic output"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": null, "call_id": "fallback"}]}
+        ]);
+        if cli {
+            let session = root.join("sessions/invented-cli");
+            fs::create_dir_all(&session).unwrap();
+            fs::write(
+                session.join("invented-cli.json"),
+                r#"{"session_id":"invented-cli","started_at":1791816000000}"#,
+            )
+            .unwrap();
+            fs::write(
+                session.join("invented-cli.messages.json"),
+                serde_json::json!({"messages": messages}).to_string(),
+            )
+            .unwrap();
+        } else {
+            let task = root.join("tasks/invented-task");
+            fs::create_dir_all(&task).unwrap();
+            fs::write(
+                task.join("api_conversation_history.json"),
+                messages.to_string(),
+            )
+            .unwrap();
+        }
+        let a = Archive::in_memory().unwrap();
+        a.register_agent(&agent(id)).unwrap();
+        let def = get_builtin_adapter(id).unwrap();
+        let batches = AdapterEngine::fixture_batches(&def, root).unwrap();
+        assert_eq!(batches.len(), 1);
+        match a.import_batch(&batches[0]) {
+            Ok(outcome) => {
+                assert!(outcome.applied);
+                assert_eq!(a.stats().unwrap().sessions, 1);
+                let session_id = &batches[0].sessions[0].session.id;
+                let saved = a.session_messages(session_id).unwrap();
+                assert_eq!(saved.len(), 3);
+                assert_eq!(
+                    saved[1].blocks,
+                    vec![ContentBlock::ToolResult {
+                        call_id: "call_1".into(),
+                        output: serde_json::json!("synthetic output"),
+                        is_error: None,
+                    }]
+                );
+                assert_eq!(
+                    saved[2].blocks,
+                    vec![ContentBlock::ToolResult {
+                        call_id: "fallback".into(),
+                        output: serde_json::Value::Null,
+                        is_error: None,
+                    }]
+                );
+            }
+            Err(err) => failures.push(format!("{id} (cli={cli}): {err}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
