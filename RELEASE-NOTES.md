@@ -1,14 +1,16 @@
-# Armillary 0.1.3: release notes
+# Armillary 0.1.4: release notes
 
-Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.3, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.3.dmg` and `Armillary-0.1.3.app.zip` from the [v0.1.3 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.3).
+Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.4, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.4.dmg` and `Armillary-0.1.4.app.zip` from the [v0.1.4 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.4).
 
 macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
 
-## Changed after 0.1.3 (not released yet)
+## What changed since 0.1.3
 
 - **T3 Code threads are imported when Armillary does not already read the agent.** T3 Code runs other agents in threads and keeps all of them in one SQLite database, `~/.t3/userdata/statev2.sqlite`. Most of those agents also write history files of their own, which Armillary imports from there. So a T3 Code thread is imported only when every agent it used is known and none of them is one that Armillary reads: for example Devin, Auggie, Junie, Grok Build, Kiro, Mistral Vibe or Poolside. Threads of Claude Code, Codex, Cursor, OpenCode, Copilot, Antigravity, Factory Droid, Kimi Code, Qwen Code and the others that Armillary imports are left out, also when they ran through the ACP registry. So are threads whose agent is not known: your own ACP commands, an agent that is no longer in T3 Code's settings, and threads brought over from T3 Code's first version or from another computer. Sessions are filed under the agent when it is in the catalogue (Devin, not T3 Code). Reasoning, notices, approvals, attached files, token counts and deleted threads are not imported. The database can be larger than 64 MiB on a Mac disk formatted as APFS; the limits then count for each thread. Which agent a registry thread used is only in T3 Code's `settings.json`: see PRIVACY.md for what is read there. Tested with invented data made after T3 Code's public source, not with a real T3 Code history.
+- **A task that went on during an update gets its newer messages.** A new version of Armillary can count the same file differently. When its count was smaller, it took a Cline, Roo Code or Kilo Code task for a cut-off one and refused its newer messages at every import. This could happen to a task that went on between the last import by 0.1.2 and the first one by 0.1.3. Armillary now compares the messages. Tasks that were stuck get their messages at the next import.
+- **An agent that never stops writing does not hold up the import.** Armillary waited for a quiet moment before it read new messages. Now it waits two seconds at most.
 
-## What changed since 0.1.2
+## What changed in 0.1.3
 
 - **A replaced history file with the same messages is imported again.** When a history file was replaced by a new file, by a backup or by an agent that saves a new file and renames it, sessions of Aider, Antigravity CLI, Factory Droid, Gemini CLI, GitHub Copilot CLI, Kimi Code CLI, Open Interpreter and Qwen Code stopped being imported for good, also when nothing in them had changed.
 - **Forked Codex sessions are imported.** Codex copies the history of the first session into the file of a fork, with the header of the first session. Such a file was refused as "multiple native sessions". It is imported now, under the fork's own id.
@@ -34,7 +36,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **An honest duration in the Folio.** A session that has no end says "still open" only when the agent says that it still works or waits, otherwise "duration unknown". A short one says "less than 1 min", and a round hour has no "0 min" behind it. Thanks to @KaranDev316 (#30), @TariQMah (#39) and @Adihtya (#46).
 - **Headings keep long words.** A web address or another very long word at the start of a prompt vanished from the heading. It is cut now, and the full text is below. Thanks to @Poda204 (#41).
 - **"Needs you" labels do not overlap in the Orrery.** Their room was measured without the waiting time. Thanks to @atirupati7 (#35).
-- **The archive has a new version.** An archive from 0.1.2 or earlier opens with its content unchanged. An older version of the app cannot open an archive that 0.1.3 has opened. It says so and offers to move the archive aside.
+- **The archive has a new version.** An archive from 0.1.2 or earlier opens with its content unchanged. An older version of the app cannot open an archive that 0.1.3 or later has opened. It says so and offers to move the archive aside.
 
 ## What changed in 0.1.2
 
@@ -46,7 +48,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 - **A failed search says so.** It clears the old results and shows a message. Thanks to @KaranDev316 (#28).
 - **The archive has one new table.** An archive from 0.1.1 or earlier opens with its content unchanged. An older version of the app cannot open an archive that 0.1.2 has opened. It says so and offers to move the archive aside.
 
-## What is in 0.1.3
+## What is in 0.1.4
 
 - **The first run, "the observatory opens".** A WebGL2 title sequence: night falls, an armillary sphere assembles ring by ring, a consent plaque lists what Armillary reads and never does, each agent it finds ignites as a star while its history imports, constellations form around your projects, and the view hands over to the Orrery. Driven by the real detection and import. Skip with Escape. Replay any time from the rail. Nothing is scanned until you consent.
 - **Seven views:** Orrery (live sessions as planets around project suns, with a "needs you" state), Almanac (history by day), Folio (a session read as a parchment document), Field Guide (81 built-in agents, with where each keeps its data and how much Armillary can do), Switchboard (MCP servers and rules files side by side, read-only), Launchpad (start a command-line agent or a shell in an embedded terminal in a project), Search (one full-text search over every imported session).
@@ -60,7 +62,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 16 MB). It is 
 ## Known limits
 
 - **Not externally audited.** Internal safety reviews found consent, link, export and deletion problems that this version fixes; no independent third-party audit has been done.
-- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.3 because saving the file was not finished.
+- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.4 because saving the file was not finished.
 - **64 MiB and 250,000 records per file.** Each history file, and each SQLite database or write-ahead log, is read whole and skipped above 64 MiB or 250,000 records, for every imported agent except T3 Code, where the limits count for each thread; the Field Guide shows "Skipped, too large" with the limit and the file's name. Very long sessions in one file are not imported. For Roo Code, Kilo Code and Cline, whose conversation spans several files, a task whose conversation file is too large can appear with fewer messages.
 - **Not now, a later decline and Delete archive and reset.** Choosing "Not now", declining on a Replay, or choosing Delete archive and reset stops the watcher, the live detector and any import: a running live-detector pass and an import that is about to start stop immediately; a file already being read finishes and nothing new is read. After "Not now" or a later decline, sessions imported earlier stay in the archive (and in the Almanac, Folio and Search) until Delete archive and reset.
 - **The archive keeps deleted transcripts.** When an agent deletes or prunes its own transcript, the archive keeps its copy until you use Delete archive and reset. There is no per-session delete.
