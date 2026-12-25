@@ -494,6 +494,18 @@ fn skipped_message(reader_message: &str, path: &str) -> String {
     }
 }
 
+/// The diagnostics that the Field Guide shows: a file too large to read, and one that is damaged.
+pub(crate) const NOTICES: [&str; 2] = ["limit", "parse"];
+
+/// The plain words for a file that cannot be understood. Only the JSONL reader names a line.
+fn damaged_message(reader_message: &str, path: &str) -> String {
+    if reader_message.starts_with("Parse error: line ") {
+        format!("Not updated, damaged line in {path}")
+    } else {
+        format!("Not updated, cannot read {path}")
+    }
+}
+
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
         id: adapter.id.clone(),
@@ -745,14 +757,18 @@ impl Importer {
                 }
             }
         }
-        // The run read every source of its agents: a skip notice for a file it did not see (removed,
+        // The run read every source of its agents: a notice for a file it did not see (removed,
         // or its agent folder gone) is stale (R-3 / RR1-1).
         if every_agent_ran && !self.cancelled() {
             let mut seen: std::collections::HashSet<String> = seen.into_iter().collect();
-            let notices = self.archive.recent_diagnostics_keeping(1, "limit").map_err(|e| e.to_string())?;
-            // Only a size notice names its file; the list can begin with a newer one of another kind.
-            seen.extend(notices.into_iter().filter(|d| d.code == "limit" && not_read(d)).map(|d| d.source_key));
-            let _ = self.archive.retain_diagnostics_with_code("limit", &seen);
+            let notices = self.archive.recent_diagnostics_keeping(1, &NOTICES).map_err(|e| e.to_string())?;
+            // Only a notice names its file; the list can begin with a newer diagnostic of another kind.
+            seen.extend(
+                notices.into_iter().filter(|d| NOTICES.contains(&d.code.as_str()) && not_read(d)).map(|d| d.source_key),
+            );
+            for code in NOTICES {
+                let _ = self.archive.retain_diagnostics_with_code(code, &seen);
+            }
         }
         event("", "finished", summary.sessions, total_known, None, Vec::new());
         Ok(summary)
@@ -1021,12 +1037,16 @@ impl Importer {
 
                             // R2-RC-3: each source file is read whole and refused above 64 MiB or
                             // 250,000 records; say so in plain words with the file it was (R-2: which
-                            // limit). The archive keeps the same text, so the Field Guide can show it
-                            // after the run (P2-2).
+                            // limit). A file that cannot be understood is named in the same way. The archive
+                            // keeps the same text, so the Field Guide can show it after the run (P2-2).
                             if batch.read_status == ReadStatus::Failed {
                                 let path = batch.source.source_path.clone();
-                                if let Some(d) = batch.diagnostics.first_mut().filter(|d| d.code == "limit") {
-                                    d.message = skipped_message(&d.message, &path);
+                                if let Some(d) = batch.diagnostics.first_mut() {
+                                    match d.code.as_str() {
+                                        "limit" => d.message = skipped_message(&d.message, &path),
+                                        "parse" => d.message = damaged_message(&d.message, &path),
+                                        _ => {}
+                                    }
                                 }
                             }
 
@@ -2956,6 +2976,56 @@ mod skip_notices {
         std::fs::copy(small, &big).unwrap();
         run(&archive, &targets);
         assert!(limit_rows(&archive).is_empty(), "a fixed file keeps its notice");
+    }
+
+    /// What the Field Guide is told: the texts of its notices.
+    fn notices(archive: &Archive) -> Vec<String> {
+        let listed = crate::archive_api::import_diagnostics_core(archive, None).unwrap();
+        listed.into_iter().filter(|d| NOTICES.contains(&d.code.as_str())).map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn a_damaged_line_is_told_until_the_file_is_repaired_or_removed() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".gemini/antigravity-cli");
+        let log = dir.join("brain/u1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let line = |text: &str| format!(r#"{{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"{text}"}}"#);
+        let (one, two) = (line("one"), line("two"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir] }];
+        let told = "Not updated, damaged line in brain/u1/.system_generated/logs/transcript.jsonl";
+        let damage = || std::fs::write(&log, format!("{one}\n{{cut{two}\n{two}\n")).unwrap();
+
+        damage();
+        for _ in 0..2 {
+            let (errors, _) = run(&archive, &targets);
+            assert!(errors.iter().any(|e| e == told), "{errors:?}");
+            assert_eq!(notices(&archive), [told]);
+        }
+        std::fs::write(&log, format!("{one}\n{two}\n")).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+        assert_eq!(notices(&archive), [""; 0], "a repaired file keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, 2);
+
+        damage();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [told]);
+        std::fs::remove_file(&log).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [""; 0], "a removed file keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, 2);
+    }
+
+    #[test]
+    fn a_damaged_file_without_lines_is_told_by_its_name() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join("amp");
+        std::fs::create_dir_all(dir.join("threads")).unwrap();
+        std::fs::write(dir.join("threads/T-a.json"), "{cut").unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        run(&archive, &[ImportTarget { adapter: adapter("amp"), data_dirs: vec![dir] }]);
+        assert_eq!(notices(&archive), ["Not updated, cannot read threads/T-a.json"]);
     }
 
     #[test]

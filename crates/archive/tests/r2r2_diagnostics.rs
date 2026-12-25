@@ -56,9 +56,12 @@ fn a_listing_keeps_every_row_of_a_code_behind_newer_rows() {
         a.import_batch(&failed(&format!("f{i}"), "parse")).unwrap();
     }
     assert!(a.recent_diagnostics(100).unwrap().iter().all(|d| d.code != "limit"), "control: pushed out");
-    let listed = a.recent_diagnostics_keeping(100, "limit").unwrap();
+    let listed = a.recent_diagnostics_keeping(100, &["limit"]).unwrap();
     assert_eq!(listed.iter().filter(|d| d.code == "limit").count(), 1);
     assert_eq!(listed.len(), 101);
     assert_eq!(listed[0].code, "incomplete", "still newest first");
     assert_eq!(listed.last().unwrap().code, "limit");
+    let both = a.recent_diagnostics_keeping(1, &["limit", "parse"]).unwrap();
+    assert_eq!(both.iter().filter(|d| d.code == "parse").count(), 120);
+    assert_eq!(both.last().unwrap().code, "limit");
 }

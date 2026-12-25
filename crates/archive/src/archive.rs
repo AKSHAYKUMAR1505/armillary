@@ -709,9 +709,9 @@ impl Archive {
         }
         Ok(dropped)
     }
-    /// Like `recent_diagnostics`, plus every older row with `code`, newest first: the Field Guide's
-    /// skip notices never fall out of its list behind newer diagnostics.
-    pub fn recent_diagnostics_keeping(&self, limit: u32, code: &str) -> Result<Vec<ImportDiagnostic>> {
+    /// Like `recent_diagnostics`, plus every older row with one of `codes`, newest first: the Field
+    /// Guide's notices never fall out of its list behind newer diagnostics.
+    pub fn recent_diagnostics_keeping(&self, limit: u32, codes: &[&str]) -> Result<Vec<ImportDiagnostic>> {
         let limit = limit.clamp(1, 500) as usize;
         let conn = self.conn.lock().unwrap();
         let mut s = conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC")?;
@@ -719,7 +719,7 @@ impl Archive {
         Ok(all
             .into_iter()
             .enumerate()
-            .filter(|(i, d)| *i < limit || d.code == code)
+            .filter(|(i, d)| *i < limit || codes.contains(&d.code.as_str()))
             .map(|(_, d)| d)
             .collect())
     }

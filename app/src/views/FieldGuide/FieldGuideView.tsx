@@ -206,6 +206,17 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** The importer's plain words for a file it did not take in, as opposed to a reader's raw error. */
+const isFileNotice = (text: string) => text.startsWith("Skipped, too large") || text.startsWith("Not updated, ");
+
+/** The file notices the archive has now, newest last, at most five; null when the core has no list. */
+async function keptNotices(): Promise<string[] | null> {
+  const items = await importDiagnostics(null);
+  if (!Array.isArray(items)) return null;
+  const texts = items.filter((d) => d && (d.code === "limit" || d.code === "parse")).map((d) => d.message);
+  return [...new Set(texts.filter(isFileNotice))].slice(0, 5).reverse();
+}
+
 export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents }) => {
   const displayPath = useDisplayPath();
   const [agents, setAgents] = useState<AgentModel[]>(initialAgents || []);
@@ -221,8 +232,8 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  // Files the importer refused for size (R2-RC-3), newest last, at most five.
-  const [skippedTooLarge, setSkippedTooLarge] = useState<string[]>([]);
+  // Files the importer refused for size (R2-RC-3) or could not understand, newest last, at most five.
+  const [fileNotices, setFileNotices] = useState<string[]>([]);
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -268,9 +279,9 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
     let mounted = true;
     let unlisten: (() => void) | undefined;
     onImportProgress((p) => {
-      const skipped = p.error;
-      if (skipped && skipped.startsWith("Skipped, too large")) {
-        setSkippedTooLarge((prev) => (prev.includes(skipped) ? prev : [...prev, skipped].slice(-5)));
+      const notice = p.error;
+      if (notice && isFileNotice(notice)) {
+        setFileNotices((prev) => (prev.includes(notice) ? prev : [...prev, notice].slice(-5)));
       }
       if (p.agentId === "") {
         // Run-level events: the run starts and ends here.
@@ -282,6 +293,13 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
           setIsImporting(false);
           setImportProgress(null);
           setImportFraction(null);
+          // The archive dropped the notices of the files that are repaired or gone.
+          keptNotices().then(
+            (kept) => {
+              if (mounted && kept) setFileNotices(kept);
+            },
+            () => {},
+          );
         }
         return;
       }
@@ -306,23 +324,14 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   }, []);
 
   // P2-2: the launch import and the first-run import run while this view is closed, so read the
-  // skips the archive kept (newest first) once when it opens.
+  // notices the archive kept once when it opens.
   useEffect(() => {
     if (!isCoreAvailable()) return;
     let mounted = true;
-    importDiagnostics(null).then(
-      (items) => {
-        if (!mounted || !Array.isArray(items)) return;
-        const kept: string[] = [];
-        for (const d of items) {
-          const text = d && d.code === "limit" ? d.message : null;
-          if (text && text.startsWith("Skipped, too large") && !kept.includes(text)) kept.push(text);
-        }
-        if (kept.length === 0) return;
-        setSkippedTooLarge((prev) => {
-          const merged = [...kept.slice(0, 5).reverse(), ...prev.filter((n) => !kept.includes(n))];
-          return merged.slice(-5);
-        });
+    keptNotices().then(
+      (kept) => {
+        if (!mounted || !kept) return;
+        setFileNotices((prev) => [...kept, ...prev.filter((n) => !kept.includes(n))].slice(-5));
       },
       () => {},
     );
@@ -554,7 +563,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
           </Mark>
         </p>
       )}
-      {skippedTooLarge.map((note) => (
+      {fileNotices.map((note) => (
         <p key={note} role="status" className="fg-notice">
           <Mark tone="gilt" shape="diamond">
             {note}
