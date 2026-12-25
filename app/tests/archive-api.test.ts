@@ -107,17 +107,20 @@ describe("Archive API Client and Mock Data", () => {
     );
   });
 
-  it("stops retrying when the archive keeps growing", async () => {
-    const client = new MockArchiveClient(generateSyntheticSessions(MAX_PAGE + 1), []);
-    const query = client.sessions_query.bind(client);
+  it("returns the sessions it read, each of them once, when the archive keeps growing", async () => {
+    const rows = generateSyntheticSessions(MAX_PAGE + 1);
+    const client = new MockArchiveClient(rows, []);
+    let added: typeof rows = [];
     let calls = 0;
     client.sessions_query = async (filter) => {
-      if (++calls > 6) throw new Error("Too many attempts");
-      const page = await query(filter);
-      return { ...page, total: page.total + calls };
+      if (++calls > 9) throw new Error("Too many attempts");
+      added = [{ ...rows[0], id: `new-${calls}`, started_at: rows[0].started_at! + calls }, ...added];
+      return new MockArchiveClient([...added, ...rows], []).sessions_query(filter);
     };
     setArchiveClient(client);
-    await expect(sessionsQueryAll()).rejects.toThrow(/archive changed/i);
+    const ids = (await sessionsQueryAll()).items.map((s) => s.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const row of rows) expect(ids).toContain(row.id);
   });
 
   it("searches prompts, tools, and files with ranked snippets", async () => {

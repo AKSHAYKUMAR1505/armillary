@@ -795,26 +795,27 @@ export async function sessionsQueryAll(filter: SessionFilter = {}, max = 5000): 
   const start = filter.offset ?? 0;
   const client = getArchiveClient();
   // An import can shift offset boundaries between calls. Restart from the original
-  // offset on a changed count or repeated row, but never loop through a busy import.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const items: SessionRow[] = [];
-    const seen = new Set<string>();
+  // offset on a changed count or repeated row, but never loop through a busy import:
+  // the last attempt keeps the rows it read, each of them once.
+  for (let attempt = 1; ; attempt++) {
+    const last = attempt === 3;
+    const items = new Map<string, SessionRow>();
+    let read = 0;
     let total: number | undefined;
     for (;;) {
-      const offset = start + items.length;
-      const page = await client.sessions_query({ ...filter, limit: MAX_PAGE, offset });
-      if (total !== undefined && total !== page.total) break;
+      const page = await client.sessions_query({ ...filter, limit: MAX_PAGE, offset: start + read });
+      if (!last && total !== undefined && total !== page.total) break;
       total = page.total;
-      for (const row of page.items) seen.add(row.id);
-      items.push(...page.items);
-      if (seen.size !== items.length) break;
-      if (start + items.length >= total || items.length >= max) {
-        return { items: items.slice(0, max), total, limit: items.length, offset: start };
-      }
-      if (!page.items.length) break;
+      read += page.items.length;
+      for (const row of page.items) items.set(row.id, row);
+      if (!last && items.size !== read) break;
+      const done = start + read >= total || read >= max;
+      if (!done && page.items.length) continue;
+      if (!done && !last) break;
+      const rows = [...items.values()].slice(0, max);
+      return { items: rows, total, limit: rows.length, offset: start };
     }
   }
-  throw new Error("The archive changed while loading sessions. Please try again.");
 }
 
 export async function sessionGet(id: string): Promise<SessionRow | null> {
