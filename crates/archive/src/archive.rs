@@ -1280,10 +1280,15 @@ fn drop_misread_sessions(
             continue;
         }
         let accepted = load_messages(tx, id)?;
-        let Some(same) = batch.sessions.iter().find(|n| holds_all(&n.messages, &accepted)) else {
+        let Some(dropped) = stored_session(tx, id)? else {
             continue;
         };
-        let Some(dropped) = stored_session(tx, id)? else {
+        // Nothing says that a session with its own id and no messages is one of these: Cline's database lists
+        // several, each read on its own.
+        if accepted.is_empty() && dropped.native_id.is_some() {
+            continue;
+        }
+        let Some(same) = batch.sessions.iter().find(|n| holds_all(&n.messages, &accepted)) else {
             continue;
         };
         // Two of them would mix their counts, and then neither can be told from the other.
@@ -1312,8 +1317,22 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
     let mut new = new.iter();
     old.iter().all(|o| {
         let wanted = content(o);
-        new.any(|n| content(n) == wanted)
+        new.any(|n| {
+            let mut found = content(n);
+            for (now, before) in found.blocks.iter_mut().zip(&wanted.blocks) {
+                if matches!(now, ContentBlock::ToolCall { .. }) && is_empty_copilot_call(before) {
+                    now.clone_from(before);
+                }
+            }
+            found == wanted
+        })
     })
+}
+/// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
+/// of its event as the name. Any tool call says at least as much.
+fn is_empty_copilot_call(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolCall { name, input, files, .. }
+        if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
