@@ -15,7 +15,7 @@ use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
-use crate::model::{ContentBlock, ImportBatch, Message};
+use crate::model::{ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -120,10 +120,10 @@ pub fn parse_batches(
             if let Ok(db_batches) =
                 parse_sqlite_sessions(adapter, source, context, boundary, root, path)
             {
-                for b in db_batches {
-                    // A Failed batch (R2-RC-4) has no session to de-duplicate on.
-                    let fresh = b.sessions.first().map(|s| seen_ids.insert(s.session.id.clone())).unwrap_or(true);
-                    if fresh {
+                for mut b in db_batches {
+                    // Prefer transcripts over database summaries, even in the same batch.
+                    b.sessions.retain(|s| seen_ids.insert(s.session.id.clone()));
+                    if b.read_status != ReadStatus::Complete || !b.sessions.is_empty() {
                         batches.push(b);
                     }
                 }
@@ -599,7 +599,10 @@ fn parse_sqlite_sessions(
         .to_string_lossy()
         .replace('\\', "/");
 
-    let mut batches = Vec::new();
+    // All rows share the database checkpoint. A second batch at that checkpoint
+    // would be a replay, which cannot add a session.
+    let provenance = make_provenance(context, adapter, source, &rel_path, safe_db.offset, 1, &safe_db.digest);
+    let mut sessions = Vec::new();
     for row in rows.flatten() {
         let (raw_id, cwd, prompt, started_str, ended_str, model) = row;
         let started_at = started_str
@@ -607,19 +610,9 @@ fn parse_sqlite_sessions(
         let ended_at = ended_str
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|d| d.timestamp_millis()));
 
-        let provenance = make_provenance(
-            context,
-            adapter,
-            source,
-            &rel_path,
-            safe_db.offset,
-            1,
-            &safe_db.digest,
-        );
-
         let session = build_session(
             &adapter.id,
-            provenance,
+            provenance.clone(),
             Some(raw_id),
             cwd,
             prompt,
@@ -632,8 +625,15 @@ fn parse_sqlite_sessions(
             Vec::new(),
         );
 
-        batches.push(make_batch(session));
+        sessions.push(session);
     }
 
-    Ok(batches)
+    Ok(vec![ImportBatch {
+        source: provenance,
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        sessions,
+        diagnostics: vec![],
+        live_updates: vec![],
+    }])
 }

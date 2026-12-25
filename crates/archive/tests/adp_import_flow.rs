@@ -148,3 +148,35 @@ fn cline_family_tool_results_without_ids_import() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn cline_imports_every_database_session_at_one_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT,
+                               started_at TEXT, ended_at TEXT, model TEXT);
+         INSERT INTO sessions(session_id, prompt) VALUES
+             ('cli', 'summary'), ('one', 'first'), ('two', 'second');",
+    )
+    .unwrap();
+    drop(db);
+
+    // The CLI transcript takes precedence over its summary in the database.
+    fs::write(dir.path().join("cli.json"), r#"{"session_id":"cli"}"#).unwrap();
+    fs::write(
+        dir.path().join("cli.messages.json"),
+        r#"{"messages":[{"role":"user","content":"transcriptcanary"}]}"#,
+    )
+    .unwrap();
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("cline")).unwrap();
+    let first = import_all(&archive, "cline", dir.path());
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|o| o.applied));
+    assert_eq!(first.iter().map(|o| o.sessions).sum::<u64>(), 3);
+    let again = import_all(&archive, "cline", dir.path());
+    assert!(again.iter().all(|o| o.reason.as_deref() == Some("replay")));
+    assert_eq!(archive.stats().unwrap().sessions, 3);
+    assert_eq!(archive.search("transcriptcanary", &SearchFilter::default()).unwrap().len(), 1);
+}
