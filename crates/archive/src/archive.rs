@@ -1186,7 +1186,12 @@ fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUs
     let from_earlier = earlier.is_some_and(|e| last.is_some_and(|last| e.observations.contains(last)));
     let lower = part.last().and_then(running_total) < last.and_then(running_total);
     if from_earlier && lower && part.last().is_some_and(|o| running_total(o).is_some()) {
-        std::mem::swap(&mut observations, &mut part);
+        // Repeated events alone must not move any accepted observation. Still pass them
+        // to from_observations so a changed count for the same id is refused.
+        let accepted: BTreeSet<_> = observations.iter().map(|o| &o.event_id).collect();
+        if part.iter().any(|o| !accepted.contains(&o.event_id)) {
+            std::mem::swap(&mut observations, &mut part);
+        }
     }
     observations.append(&mut part);
     session.usage = Usage::from_observations(observations).map_err(ArchiveError::Invalid)?;

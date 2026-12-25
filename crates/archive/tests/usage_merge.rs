@@ -259,3 +259,163 @@ fn a_file_that_goes_past_the_last_total_is_later_than_the_clock_says() {
     assert!(archive.import_batch(&second).unwrap().applied);
     assert_eq!(input_total(&archive, &first), Some(250));
 }
+
+/// Repeating an earlier observation must not change its position or the last running total.
+#[test]
+fn an_append_repeating_an_earlier_alias_can_be_replayed() {
+    let archive = archive();
+    let mut first = batch(3, 1, "p");
+    let earlier = cumulative_input("earlier-200", 200, 200);
+    let low = cumulative_input("current-100", 100, 100);
+    let high = cumulative_input("current-200", 200, 200);
+    set_usage(&mut first, vec![earlier.clone()]);
+    assert!(archive.import_batch(&first).unwrap().applied);
+    let second = new_generation(&first, vec![low.clone(), high.clone()]);
+    assert!(archive.import_batch(&second).unwrap().applied);
+    let append = appended(&second, 4, 2, vec![earlier.clone(), low.clone()]);
+    assert!(archive.import_batch(&append).unwrap().applied);
+
+    let id = &first.sessions[0].session.id;
+    let accepted = archive.get_session(id).unwrap().unwrap();
+    assert_eq!(accepted.usage.observations, vec![low, high, earlier]);
+    assert_eq!(accepted.usage.input_tokens, Some(200));
+    assert_unchanged_replay(&archive, &append);
+}
+
+fn assert_unchanged_replay(archive: &Archive, append: &ImportBatch) {
+    let id = &append.sessions[0].session.id;
+    let accepted = archive.get_session(id).unwrap().unwrap();
+    let checkpoint = archive.source_checkpoint(&append.source.key()).unwrap();
+    let messages = archive.session_messages(id).unwrap();
+    let search = archive.search("synthetic", &Default::default()).unwrap();
+
+    let replay = archive.import_batch(append).unwrap();
+    assert!(!replay.applied);
+    assert_eq!(replay.reason.as_deref(), Some("replay"));
+    assert_eq!(archive.get_session(id).unwrap().unwrap(), accepted);
+    assert_eq!(
+        archive.source_checkpoint(&append.source.key()).unwrap(),
+        checkpoint
+    );
+    assert_eq!(archive.session_messages(id).unwrap(), messages);
+    assert_eq!(
+        archive.search("synthetic", &Default::default()).unwrap(),
+        search
+    );
+}
+
+fn append_after_importer_change(
+    archive: &Archive,
+) -> (ImportBatch, UsageObservation, UsageObservation) {
+    let mut first = batch(3, 1, "p");
+    let low = cumulative_input("a", 10, 10);
+    let high = cumulative_input("b", 20, 20);
+    set_usage(&mut first, vec![high.clone()]);
+    assert!(archive.import_batch(&first).unwrap().applied);
+    let mut second = new_generation(&first, vec![low.clone()]);
+    second.source.adapter_version = "2".into();
+    revision(&mut second, 1);
+    assert!(archive.import_batch(&second).unwrap().applied);
+
+    let mut append = appended(&second, 4, 2, vec![high.clone(), low.clone()]);
+    append.source.adapter_version = "2".into();
+    revision(&mut append, 2);
+    assert!(archive.import_batch(&append).unwrap().applied);
+    let accepted = archive
+        .get_session(&append.sessions[0].session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.usage.observations, vec![low.clone(), high.clone()]);
+    assert_eq!(accepted.usage.input_tokens, Some(20));
+    assert_eq!(archive.session_messages(&accepted.id).unwrap().len(), 4);
+    (append, low, high)
+}
+
+#[test]
+fn an_append_repeating_an_older_importers_event_can_be_replayed() {
+    let archive = archive();
+    let (append, _, _) = append_after_importer_change(&archive);
+    assert_unchanged_replay(&archive, &append);
+}
+
+#[test]
+fn changing_an_accepted_append_is_still_refused() {
+    let archive = archive();
+    let (append, low, _) = append_after_importer_change(&archive);
+    let id = &append.sessions[0].session.id;
+    let accepted = archive.get_session(id).unwrap().unwrap();
+    let checkpoint = archive.source_checkpoint(&append.source.key()).unwrap();
+    let messages = archive.session_messages(id).unwrap();
+    let search = archive.search("synthetic", &Default::default()).unwrap();
+
+    let mut altered = append.clone();
+    set_usage(&mut altered, vec![cumulative_input("b", 21, 20), low]);
+    assert!(
+        matches!(archive.import_batch(&altered), Err(ArchiveError::Invalid(reason)) if reason == "conflicting usage event b")
+    );
+
+    altered = append.clone();
+    altered.sessions[0].session.title = Some("Different title".into());
+    assert!(
+        matches!(archive.import_batch(&altered), Err(ArchiveError::Invalid(reason)) if reason == "checkpoint replay changes session metadata")
+    );
+
+    altered = append.clone();
+    altered.sessions[0].messages[0].blocks = vec![ContentBlock::Text {
+        text: "different message".into(),
+    }];
+    assert!(
+        matches!(archive.import_batch(&altered), Err(ArchiveError::Invalid(reason)) if reason == "checkpoint replay changes accepted message")
+    );
+
+    assert_eq!(archive.get_session(id).unwrap().unwrap(), accepted);
+    assert_eq!(
+        archive.source_checkpoint(&append.source.key()).unwrap(),
+        checkpoint
+    );
+    assert_eq!(archive.session_messages(id).unwrap(), messages);
+    assert_eq!(
+        archive.search("synthetic", &Default::default()).unwrap(),
+        search
+    );
+}
+
+#[test]
+fn a_new_append_with_only_known_events_preserves_their_order() {
+    let archive = archive();
+    let (append, low, high) = append_after_importer_change(&archive);
+    let mut next = appended(&append, 5, 3, vec![high.clone(), low.clone()]);
+    next.source.adapter_version = "2".into();
+    revision(&mut next, 3);
+    assert!(archive.import_batch(&next).unwrap().applied);
+    let accepted = archive
+        .get_session(&next.sessions[0].session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.usage.observations, vec![low, high]);
+    assert_eq!(accepted.usage.input_tokens, Some(20));
+    assert_eq!(archive.session_messages(&accepted.id).unwrap().len(), 5);
+    assert_unchanged_replay(&archive, &next);
+}
+
+#[test]
+fn a_lower_append_with_a_new_event_keeps_the_earlier_higher_total() {
+    let archive = archive();
+    let mut first = batch(3, 1, "p");
+    let low = cumulative_input("a", 100, 10);
+    let high = cumulative_input("b", 200, 20);
+    let middle = cumulative_input("c", 150, 5);
+    set_usage(&mut first, vec![low.clone(), high.clone()]);
+    assert!(archive.import_batch(&first).unwrap().applied);
+    let second = new_generation(&first, vec![low.clone()]);
+    assert!(archive.import_batch(&second).unwrap().applied);
+    let append = appended(&second, 4, 2, vec![low.clone(), middle.clone()]);
+    assert!(archive.import_batch(&append).unwrap().applied);
+    let accepted = archive
+        .get_session(&append.sessions[0].session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.usage.observations, vec![low, middle, high]);
+    assert_eq!(accepted.usage.input_tokens, Some(200));
+    assert_unchanged_replay(&archive, &append);
+}
