@@ -123,7 +123,7 @@ pub fn parse_batches(
                 for mut b in db_batches {
                     // Prefer transcripts over database summaries, even in the same batch.
                     b.sessions.retain(|s| seen_ids.insert(s.session.id.clone()));
-                    if b.read_status != ReadStatus::Complete || !b.sessions.is_empty() {
+                    if b.read_status != ReadStatus::Complete || !b.sessions.is_empty() || !b.diagnostics.is_empty() {
                         batches.push(b);
                     }
                 }
@@ -603,12 +603,13 @@ fn parse_sqlite_sessions(
     // would be a replay, which cannot add a session.
     let provenance = make_provenance(context, adapter, source, &rel_path, safe_db.offset, 1, &safe_db.digest);
     let mut sessions = Vec::new();
-    for row in rows.flatten() {
-        let (raw_id, cwd, prompt, started_str, ended_str, model) = row;
+    let mut unreadable = 0;
+    for row in rows {
         // The archive refuses a whole batch for one session without an id.
-        if raw_id.is_empty() {
+        let Some((raw_id, cwd, prompt, started_str, ended_str, model)) = row.ok().filter(|r| !r.0.is_empty()) else {
+            unreadable += 1;
             continue;
-        }
+        };
         let started_at = started_str
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|d| d.timestamp_millis()));
         let ended_at = ended_str
@@ -632,12 +633,21 @@ fn parse_sqlite_sessions(
         sessions.push(session);
     }
 
+    let mut diagnostics = Vec::new();
+    if unreadable > 0 {
+        diagnostics.push(armillary_model::ImportDiagnostic {
+            source_key: provenance.key(),
+            code: "partial".into(),
+            message: format!("{rel_path}: left out {unreadable} of {} sessions, their rows cannot be read", unreadable + sessions.len()),
+            retryable: false,
+        });
+    }
     Ok(vec![ImportBatch {
         source: provenance,
         mode: ImportMode::Snapshot,
         read_status: ReadStatus::Complete,
         sessions,
-        diagnostics: vec![],
+        diagnostics,
         live_updates: vec![],
     }])
 }

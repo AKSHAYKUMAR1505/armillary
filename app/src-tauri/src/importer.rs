@@ -988,7 +988,11 @@ impl Importer {
                                 }
                             }
 
-                            if unchanged && batch.sessions.is_empty() && batch.read_status == ReadStatus::Complete {
+                            if unchanged
+                                && batch.sessions.is_empty()
+                                && batch.diagnostics.is_empty()
+                                && batch.read_status == ReadStatus::Complete
+                            {
                                 // The adapter saw from the checkpoint that nothing changed and did not read the
                                 // source again. The archive has it, and nothing is written.
                                 seen.push(key.clone());
@@ -2860,6 +2864,33 @@ mod skip_notices {
         let stored = archive.recent_diagnostics(100).unwrap();
         assert!(stored.iter().all(|d| d.code != "rejected"), "{stored:?}");
         assert_eq!(limit_rows(&archive).len(), 1, "{stored:?}");
+    }
+
+    #[test]
+    fn cline_rows_that_cannot_be_read_are_told_until_they_are_gone() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".cline/data");
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        let sql = |text: &str| rusqlite::Connection::open(dir.join("db/sessions.db")).unwrap().execute_batch(text).unwrap();
+        sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT, started_at TEXT, ended_at TEXT, model TEXT);
+             INSERT INTO sessions(session_id) VALUES (NULL), (x'ff'), ('');");
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let told = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(told(), ["partial: db/sessions.db: left out 3 of 3 sessions, their rows cannot be read"]);
+        }
+        sql("INSERT INTO sessions(session_id) VALUES ('one'), ('two');");
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(told(), ["partial: db/sessions.db: left out 3 of 5 sessions, their rows cannot be read"]);
+            assert_eq!(archive.stats().unwrap().sessions, 2, "the other rows come in");
+        }
+        sql("DELETE FROM sessions WHERE session_id IS NULL OR session_id IN ('', x'ff');");
+        run(&archive, &targets);
+        assert_eq!(told(), [""; 0]);
+        assert_eq!(archive.stats().unwrap().sessions, 2);
     }
 
     #[test]
