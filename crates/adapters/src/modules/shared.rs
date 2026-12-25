@@ -327,6 +327,31 @@ pub fn reader_error_code(e: &crate::readers::jsonl::ReaderError) -> &'static str
     }
 }
 
+/// What is said about a file of `source` that could not be read or understood. A file over a limit and
+/// one with a damaged line get plain words with their name, which the Field Guide shows.
+pub fn failure_diagnostic(
+    source: &SourceProvenance,
+    file: &str,
+    error: &crate::readers::jsonl::ReaderError,
+) -> armillary_model::ImportDiagnostic {
+    use crate::readers::jsonl::ReaderError;
+    let message = match error {
+        ReaderError::Limit(why) if why.starts_with("too many") => {
+            let cap = crate::boundary::MAX_SOURCE_RECORDS;
+            format!("Skipped, too large (over {},{:03} records): {file}", cap / 1000, cap % 1000)
+        }
+        ReaderError::Limit(_) => format!("Skipped, too large (over 64 MiB): {file}"),
+        ReaderError::DamagedLine(_) => format!("Not updated, damaged line in {file}"),
+        other => other.to_string(),
+    };
+    armillary_model::ImportDiagnostic {
+        source_key: source.key(),
+        code: reader_error_code(error).into(),
+        message,
+        retryable: matches!(error, ReaderError::Io(_) | ReaderError::Changed(_)),
+    }
+}
+
 /// A Failed batch for one source file that could not be read or understood. CONTRACT.md: a failed
 /// or incomplete read is never reported as a complete snapshot; it carries a diagnostic and never
 /// changes the archive.
@@ -337,25 +362,10 @@ pub fn failed_file_batch(
     relative_path: &str,
     error: &crate::readers::jsonl::ReaderError,
 ) -> ImportBatch {
-    use crate::readers::jsonl::ReaderError;
-    let provenance = make_provenance(context, adapter, source, relative_path, 0, 0, &"0".repeat(64));
-    let diagnostic = armillary_model::ImportDiagnostic {
-        source_key: provenance.key(),
-        code: reader_error_code(error).into(),
-        message: error.to_string(),
-        retryable: matches!(error, ReaderError::Io(_) | ReaderError::Changed(_)),
-    };
-    ImportBatch {
-        source: provenance,
-        mode: ImportMode::Snapshot,
-        read_status: ReadStatus::Failed,
-        sessions: vec![],
-        diagnostics: vec![diagnostic],
-        live_updates: vec![],
-    }
+    failed_part_batch(adapter, source, context, relative_path, relative_path, error)
 }
 
-/// `failed_file_batch` for a source of more than one file: the message ends with the one that failed.
+/// `failed_file_batch` for a source of more than one file, of which `part` is the one that failed.
 pub fn failed_part_batch(
     adapter: &AdapterDef,
     source: &HistorySourceDef,
@@ -364,14 +374,16 @@ pub fn failed_part_batch(
     part: &str,
     error: &crate::readers::jsonl::ReaderError,
 ) -> ImportBatch {
-    let mut batch = failed_file_batch(adapter, source, context, relative_path, error);
-    batch.diagnostics[0].message = format!("{error} (in {part})");
-    batch
-}
-
-/// The file that a message of `failed_part_batch` names.
-pub fn failed_part(message: &str) -> Option<&str> {
-    message.strip_suffix(')')?.rsplit_once(" (in ").map(|(_, part)| part)
+    let provenance = make_provenance(context, adapter, source, relative_path, 0, 0, &"0".repeat(64));
+    let diagnostic = failure_diagnostic(&provenance, part, error);
+    ImportBatch {
+        source: provenance,
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Failed,
+        sessions: vec![],
+        diagnostics: vec![diagnostic],
+        live_updates: vec![],
+    }
 }
 
 /// Wraps a NormalizedSession in a snapshot ImportBatch.

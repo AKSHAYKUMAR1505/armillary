@@ -79,6 +79,7 @@ pub fn process(
                 Ok(bytes) => Some(bytes),
                 Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
+                    boundary.forget_refusal(&wire_path);
                     batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
                     continue;
                 }

@@ -475,25 +475,6 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
     out
 }
 
-/// Last folder name of a project root (either separator, trailing separators ignored).
-/// The plain-words notice for a source refused by a read limit: by record count when the reader
-/// said so (`ReaderError::Limit("too many ...")`), otherwise by size.
-fn skipped_message(reader_message: &str, path: &str) -> String {
-    if reader_message.contains("too many") {
-        let cap = orrery_adapters::boundary::MAX_SOURCE_RECORDS.to_string();
-        let mut grouped = String::new();
-        for (i, c) in cap.chars().enumerate() {
-            if i > 0 && (cap.len() - i) % 3 == 0 {
-                grouped.push(',');
-            }
-            grouped.push(c);
-        }
-        format!("Skipped, too large (over {grouped} records): {path}")
-    } else {
-        format!("Skipped, too large (over 64 MiB): {path}")
-    }
-}
-
 /// The diagnostics that the Field Guide shows: a file too large to read, and one with a damaged line.
 pub(crate) const NOTICES: [&str; 2] = ["limit", "damaged_line"];
 
@@ -507,6 +488,7 @@ fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     }
 }
 
+/// Last folder name of a project root (either separator, trailing separators ignored).
 fn project_basename(root: &str) -> String {
     let trimmed = root.trim_end_matches(['/', '\\']);
     match trimmed.rsplit(['/', '\\']).next() {
@@ -1025,22 +1007,6 @@ impl Importer {
 
                             let batch_sessions = batch.sessions.len() as u32;
                             let batch_messages: u32 = batch.sessions.iter().map(|s| s.messages.len() as u32).sum();
-
-                            // R2-RC-3: each source file is read whole and refused above 64 MiB or
-                            // 250,000 records; say so in plain words with the file it was (R-2: which
-                            // limit). A file with a damaged line is named in the same way. The archive
-                            // keeps the same text, so the Field Guide can show it after the run (P2-2).
-                            if batch.read_status == ReadStatus::Failed {
-                                if let Some(d) = batch.diagnostics.first_mut() {
-                                    let part = orrery_adapters::modules::shared::failed_part(&d.message);
-                                    let path = part.unwrap_or(&batch.source.source_path).to_string();
-                                    match d.code.as_str() {
-                                        "limit" => d.message = skipped_message(&d.message, &path),
-                                        "damaged_line" => d.message = format!("Not updated, damaged line in {path}"),
-                                        _ => {}
-                                    }
-                                }
-                            }
 
                             // The rows for a source describe its latest read only (R-3): a fixed file
                             // loses its skip notice, and a still-too-large one keeps a single notice.
@@ -2925,6 +2891,29 @@ mod skip_notices {
         run(&archive, &targets);
         assert!(archive.recent_diagnostics(100).unwrap().is_empty());
         assert_eq!(archive.stats().unwrap().sessions, 1);
+    }
+
+    #[test]
+    fn a_folder_name_changes_nothing_in_a_notice() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let session = dir.join("sessions/w/too many (in here)");
+        std::fs::create_dir_all(session.join("agents/main")).unwrap();
+        std::fs::write(session.join("state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        let log = session.join("agents/main/wire.jsonl");
+        let name = "sessions/w/too many (in here)/agents/main/wire.jsonl";
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+
+        sparse(&log);
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [format!("Skipped, too large (over 64 MiB): {name}")]);
+        std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [format!("Not updated, damaged line in {name}")]);
+        std::fs::write(&log, "{}\n").unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
     }
 
     #[cfg(unix)]

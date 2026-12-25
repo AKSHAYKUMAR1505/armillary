@@ -172,6 +172,10 @@ impl ReadBoundary {
             .map(|(path, why)| (path, why.error()))
             .collect()
     }
+    /// Forget the refusals of one file: its module reports it itself, under another source.
+    pub fn forget_refusal(&self, path: &Path) {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+    }
     pub fn read(&self, path: &Path) -> Result<SourceBytes, ReaderError> {
         self.unless_stopped(path, || self.read_checked(path))
     }

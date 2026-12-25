@@ -335,12 +335,7 @@ pub fn dispatch_sqlite_module_batches(
                 });
             }
             Err(e) => {
-                let diag = armillary_model::ImportDiagnostic {
-                    source_key: provenance.key(),
-                    code: shared::reader_error_code(&e).into(),
-                    message: e.to_string(),
-                    retryable: matches!(e, ReaderError::Io(_) | ReaderError::Changed(_)),
-                };
+                let diag = shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
                 batches.push(ImportBatch {
                     source: provenance,
                     mode: crate::model::ImportMode::Snapshot,
@@ -411,10 +406,7 @@ fn report_size_refusals(
     let mut reported: Vec<String> = batches
         .iter()
         .filter(|b| b.read_status != ReadStatus::Complete)
-        .flat_map(|b| {
-            let parts = b.diagnostics.iter().filter_map(|d| shared::failed_part(&d.message));
-            parts.chain([b.source.source_path.as_str()]).map(str::to_owned).collect::<Vec<_>>()
-        })
+        .map(|b| b.source.source_path.clone())
         .collect();
     for (path, error) in boundary.take_read_refusals() {
         let relative = path

@@ -304,12 +304,7 @@ impl AdapterEngine {
                 live_updates: vec![],
             },
             Err(e) => {
-                let d = ImportDiagnostic {
-                    source_key: provenance.key(),
-                    code: crate::modules::shared::reader_error_code(&e).into(),
-                    message: e.to_string(),
-                    retryable: matches!(e, ReaderError::Io(_) | ReaderError::Changed(_)),
-                };
+                let d = crate::modules::shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
                 ImportBatch {
                     source: provenance,
                     mode: ImportMode::Snapshot,

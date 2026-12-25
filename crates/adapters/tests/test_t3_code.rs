@@ -674,6 +674,6 @@ fn a_thread_with_too_many_messages_is_reported_alone() {
     let failed: Vec<_> = batches.iter().filter(|b| b.read_status == ReadStatus::Failed).collect();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].source.source_path, "statev2.sqlite#thread-1");
-    assert!(failed[0].diagnostics[0].message.contains("too many"));
+    assert_eq!(failed[0].diagnostics[0].message, "Skipped, too large (over 250,000 records): statev2.sqlite#thread-1");
     assert_eq!(batches.iter().filter(|b| !b.sessions.is_empty()).count(), 2);
 }
