@@ -73,11 +73,11 @@ pub fn extract_text_from_content(content: &Value) -> String {
 
 /// Normalize a tool result from a Cline-family history content block.
 pub fn tool_result_from_block(block: &Value) -> ContentBlock {
-    let call_id = block
-        .get("tool_use_id")
-        .or_else(|| block.get("call_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
+    let call_id = ["tool_use_id", "call_id"]
+        .into_iter()
+        .filter_map(|key| block.get(key).and_then(Value::as_str))
+        .find(|id| !id.is_empty())
+        .unwrap_or("call_1")
         .to_string();
     let output = block
         .get("content")
