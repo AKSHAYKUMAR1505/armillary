@@ -37,16 +37,11 @@ export const Launchpad: React.FC = () => {
   const [hasCore] = useState<boolean>(() => isCoreAvailable());
   const [agents, setAgents] = useState<CliAgentInfo[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string>("claude");
-  const [projectFolder, setProjectFolder] = useState<string>("");
-  const [folderTouched, setFolderTouched] = useState<boolean>(false);
+  // null until the user picks or types a folder. The first real project root is only the default: worked out here
+  // and not in an effect, because an effect that runs late would overwrite a click on another project.
+  const [chosenFolder, setChosenFolder] = useState<string | null>(null);
   const projectRoots = useProjectRoots();
-
-  // Default to the first real project root, unless the user already chose a folder
-  useEffect(() => {
-    if (!folderTouched && projectRoots.length > 0) {
-      setProjectFolder(projectRoots[0].root);
-    }
-  }, [projectRoots, folderTouched]);
+  const projectFolder = chosenFolder ?? projectRoots[0]?.root ?? "";
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [showConfig, setShowConfig] = useState<boolean>(true);
@@ -290,10 +285,7 @@ export const Launchpad: React.FC = () => {
           selectedAgentId={selectedAgentId}
           onSelectAgent={setSelectedAgentId}
           projectFolder={projectFolder}
-          onChangeProjectFolder={(value) => {
-            setFolderTouched(true);
-            setProjectFolder(value);
-          }}
+          onChangeProjectFolder={setChosenFolder}
           projectRoots={projectRoots}
           onLaunch={handleLaunch}
           isLaunching={isLaunching}
@@ -301,8 +293,7 @@ export const Launchpad: React.FC = () => {
           recentLaunches={recentLaunches}
           onSelectRecentLaunch={(item) => {
             setSelectedAgentId(item.agentId);
-            setFolderTouched(true);
-            setProjectFolder(item.projectFolder);
+            setChosenFolder(item.projectFolder);
           }}
           onClearRecentLaunches={() => {
             try {

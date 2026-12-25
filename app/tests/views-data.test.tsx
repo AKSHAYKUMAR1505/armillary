@@ -740,6 +740,45 @@ describe("Home-relative paths", () => {
     // the logic still uses the absolute folder
     expect(callsOf("pty_open")[0].cwd).toBe(`${HOME}/work/same`);
   });
+
+  it("the Launchpad keeps a project that is clicked the moment its chip appears", async () => {
+    let answer!: () => void;
+    const drawn = new Promise<void>((resolve) => (answer = resolve));
+    homeCore((command) => {
+      if (command === "agents_list") return [agent(1, { id: "claude", name: "Claude Code", kind: "cli", installed: true })];
+      if (command === "sessions_query") {
+        const items = [
+          session(sid(1), { project_root: "/srv/first" }),
+          session(sid(2), { project_root: "/srv/second" }),
+        ];
+        return drawn.then(() => ({ items, total: 2, limit: 200, offset: 0 }));
+      }
+      return null;
+    });
+    // A clock that jumps 10 ms at every look: React then takes a break after each step, as on a slow computer, and
+    // the click lands after the chips are drawn and before the effects of that drawing have run.
+    let clock = performance.now();
+    const slow = vi.spyOn(performance, "now").mockImplementation(() => (clock += 10));
+    const { container } = render(<Launchpad />);
+    const clicked = new Promise<void>((resolve) => {
+      const observer = new MutationObserver(() => {
+        const chip = [...container.querySelectorAll("button")].find((b) => b.textContent === "second");
+        if (!chip) return;
+        observer.disconnect();
+        chip.click();
+        resolve();
+      });
+      observer.observe(container, { childList: true, subtree: true });
+    });
+    // Outside act, so that React draws and runs effects in its own time, as it does in the app.
+    answer();
+    await clicked;
+    await waitFor(() => expect(screen.getByRole("button", { name: "Launch Claude Code" })).toBeEnabled());
+    // Everything React still had to do for that drawing is done after this.
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+    slow.mockRestore();
+    expect(screen.getByLabelText("Project folder")).toHaveValue("/srv/second");
+  });
 });
 
 describe("Display titles and activity spans in the views", () => {
