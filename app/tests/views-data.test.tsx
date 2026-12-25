@@ -3,7 +3,7 @@
  * the Rust core: Orrery, Field Guide, Switchboard, Almanac (plus its date picker) and Launchpad.
  * With a core there is no mock data anywhere and errors are shown, not hidden.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -759,6 +759,7 @@ describe("Home-relative paths", () => {
     // the click lands after the chips are drawn and before the effects of that drawing have run.
     let clock = performance.now();
     const slow = vi.spyOn(performance, "now").mockImplementation(() => (clock += 10));
+    onTestFinished(() => slow.mockRestore());
     const { container } = render(<Launchpad />);
     const clicked = new Promise<void>((resolve) => {
       const observer = new MutationObserver(() => {
@@ -769,6 +770,7 @@ describe("Home-relative paths", () => {
         resolve();
       });
       observer.observe(container, { childList: true, subtree: true });
+      onTestFinished(() => observer.disconnect());
     });
     // Outside act, so that React draws and runs effects in its own time, as it does in the app.
     answer();
@@ -776,8 +778,33 @@ describe("Home-relative paths", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Launch Claude Code" })).toBeEnabled());
     // Everything React still had to do for that drawing is done after this.
     await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
-    slow.mockRestore();
     expect(screen.getByLabelText("Project folder")).toHaveValue("/srv/second");
+  });
+
+  it("the Launchpad keeps a recent launch that is picked before the agents are listed", async () => {
+    localStorage.setItem(
+      "armillary:recent_launches",
+      JSON.stringify([{ id: "launch-1", agentId: "aider", agentName: "Aider", family: "other", projectFolder: "/srv/recent", timestamp: 1 }])
+    );
+    onTestFinished(() => localStorage.removeItem("armillary:recent_launches"));
+    let list!: () => void;
+    const asked = new Promise<void>((resolve) => (list = resolve));
+    homeCore((command) => {
+      if (command === "agents_list") {
+        const agents = [
+          agent(1, { id: "codex", name: "Codex", kind: "cli", installed: true }),
+          agent(2, { id: "aider", name: "Aider", kind: "cli", installed: true }),
+        ];
+        return asked.then(() => agents);
+      }
+      if (command === "sessions_query") return { items: [], total: 0, limit: 200, offset: 0 };
+      return null;
+    });
+    render(<Launchpad />);
+    fireEvent.click(within(await screen.findByTestId("recent-launches-list")).getByRole("button"));
+    await act(async () => list());
+    expect(await screen.findByRole("button", { name: "Launch Aider" })).toBeEnabled();
+    expect(screen.getByLabelText("Project folder")).toHaveValue("/srv/recent");
   });
 });
 

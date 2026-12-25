@@ -91,11 +91,12 @@ export const Launchpad: React.FC = () => {
           ];
           setAgents(list);
           setAgentsLoaded(true);
-          // Only an installed agent can be selected: fall back to the first one that is
-          if (!list.some((a) => a.id === selectedAgentId && a.installed)) {
-            const firstInstalled = list.find((a) => a.installed);
-            if (firstInstalled) setSelectedAgentId(firstInstalled.id);
-          }
+          // Only an installed agent can be selected: fall back to the first one that is. The current choice counts,
+          // because a recent launch can be picked before this list arrives.
+          const firstInstalled = list.find((a) => a.installed);
+          setSelectedAgentId((current) =>
+            list.some((a) => a.id === current && a.installed) ? current : (firstInstalled?.id ?? current)
+          );
         }
       })
       .catch(() => {});
