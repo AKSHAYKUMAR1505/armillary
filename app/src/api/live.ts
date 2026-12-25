@@ -428,14 +428,22 @@ export async function fetchLiveList(): Promise<LiveListResult> {
   return liveModelFor(await liveList());
 }
 
-/**
- * Keep the Orrery's model current: calls onModel with each new model built from `live:update`.
- * A no-op without a core.
- */
-export function watchLiveModel(onModel: (model: LiveListResult) => void): Promise<Unsubscribe> {
-  return onLiveUpdate((lives) => {
-    liveModelFor(lives).then(onModel, () => {});
-  });
+/** Subscribe before reading the initial list. Only the newest list may finish the archive join. */
+export async function watchLiveModel(
+  onModel: (model: LiveListResult) => void,
+  onError: (error: unknown) => void,
+): Promise<Unsubscribe> {
+  let latest = 0;
+  const publish = (request: Promise<LiveListResult>) => {
+    const generation = ++latest;
+    request.then(
+      (model) => { if (generation === latest) onModel(model); },
+      (error) => { if (generation === latest) onError(error); },
+    );
+  };
+  const off = await onLiveUpdate((lives) => publish(liveModelFor(lives)));
+  if (!latest) publish(fetchLiveList());
+  return off;
 }
 
 /** Test helper. */

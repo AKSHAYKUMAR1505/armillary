@@ -12,7 +12,7 @@ import {
   type AgentFamily,
 } from "@orrery/design";
 import { OrreryView as CanvasOrrery, Session, type Orrery as OrreryController, type OrreryLayout } from "@orrery/orrery";
-import { fetchLiveList, getMockLiveList, watchLiveModel, LiveListResult } from "../../api/live";
+import { getMockLiveList, watchLiveModel, LiveListResult } from "../../api/live";
 import { appNow, dataMode, isCoreAvailable } from "../../api/client";
 import { useNavigation } from "../../navigation";
 import "./orrery-view.css";
@@ -74,24 +74,20 @@ export const OrreryView: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     let unsubscribe: (() => void) | null = null;
-    fetchLiveList()
-      .then((res) => {
-        if (mounted) setLiveData(res);
-      })
-      .catch((err: unknown) => {
-        if (mounted) setLoadError(isConsentRequired(err) ? NO_ACCESS : err instanceof Error ? err.message : String(err));
-      });
+    const showError = (err: unknown) => {
+      if (mounted) setLoadError(isConsentRequired(err) ? NO_ACCESS : err instanceof Error ? err.message : String(err));
+    };
     watchLiveModel((model) => {
       if (mounted) {
         setLiveData(model);
         setLoadError(null);
       }
-    }).then(
+    }, showError).then(
       (off) => {
         if (mounted) unsubscribe = off;
         else off();
       },
-      () => {},
+      showError,
     );
     return () => {
       mounted = false;
