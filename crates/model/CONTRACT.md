@@ -283,7 +283,7 @@ source: `source_path` is the database's path, `#` and the thread id, `file_ident
 that path and not from the inode, and the checkpoint has offset 0, records 1 and a digest of the
 metadata of the thread's items. An importer that passes its accepted checkpoints gets a complete
 batch without sessions for a thread that did not change; it writes nothing for it. T3 Code can delete
-or shorten old tool steps, so the importer adds what the archive has of them to the new reading.
+or shorten old tool steps, so the importer adds to the new reading what the archive has and it lacks.
 Only the temp database is opened by SQLite, read-only with query-only enforcement.
 SELECT/WITH are permitted; write and ATTACH queries are refused. `file:` URI paths
 encode reserved bytes, including '?', '#', '%' and spaces. No immutable open of an

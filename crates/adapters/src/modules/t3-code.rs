@@ -735,7 +735,8 @@ fn agent_of(
 /// agent that is set now: unknown.
 fn registry_agent(agent: &str, instance: &str) -> Option<Reads> {
     /// Words that say nothing about which agent it is.
-    const COMMON: &[&str] = &["acp", "agent", "ai", "cli", "code", "id", "legacy", "v"];
+    const COMMON: &[&str] =
+        &["acp", "agent", "ai", "build", "cli", "code", "fast", "github", "google", "id", "legacy", "v"];
     let words = |s: &str| -> BTreeSet<String> {
         s.split(|c: char| !c.is_ascii_alphanumeric())
             .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase())
@@ -908,6 +909,7 @@ mod tests {
         assert_eq!(registry_agent("devin", "acpRegistry_claude"), None);
         assert_eq!(registry_agent("devin", "acpRegistry_my-Claude_2"), None);
         assert_eq!(registry_agent("devin", "acpRegistry_copilot"), None);
+        assert_eq!(registry_agent("devin", "acpRegistry_devin_fast_build"), Some(Not(Some("devin"))));
         assert_eq!(registry_agent("grok-build", "acpRegistry_grok_build"), Some(Not(Some("grok-build-cli"))));
         // Every agent under the name it gets by itself.
         for (id, name, reads) in REGISTRY {

@@ -657,15 +657,17 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), agent_filter.is_none(), env, emit)
+        let not_read = |_: &ImportDiagnostic| agent_filter.is_some();
+        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), &not_read, env, emit)
     }
 
-    /// `run_reporting` for the agents that `wanted` names; `all` when those are all there are.
+    /// `run_reporting` for the agents that `wanted` names. `not_read` tells the notices about files of the
+    /// other agents; they stay as they are.
     fn run_selected(
         &self,
         targets: &[ImportTarget],
         wanted: &dyn Fn(&str) -> bool,
-        all: bool,
+        not_read: &dyn Fn(&ImportDiagnostic) -> bool,
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
@@ -743,10 +745,12 @@ impl Importer {
                 }
             }
         }
-        // A full run read every source there is: a skip notice for a file it did not see (removed,
+        // The run read every source of its agents: a skip notice for a file it did not see (removed,
         // or its agent folder gone) is stale (R-3 / RR1-1).
-        if all && every_agent_ran && !self.cancelled() {
-            let seen: std::collections::HashSet<String> = seen.into_iter().collect();
+        if every_agent_ran && !self.cancelled() {
+            let mut seen: std::collections::HashSet<String> = seen.into_iter().collect();
+            let notices = self.archive.recent_diagnostics_keeping(1, "limit").map_err(|e| e.to_string())?;
+            seen.extend(notices.into_iter().filter(|d| not_read(d)).map(|d| d.source_key));
             let _ = self.archive.retain_diagnostics_with_code("limit", &seen);
         }
         event("", "finished", summary.sessions, total_known, None, Vec::new());
@@ -809,12 +813,13 @@ impl Importer {
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = orrery_adapters::env::SystemEnvironment;
         let wanted = |id: &str| (id == T3_CODE) == t3;
-        let all = targets.iter().all(|t| wanted(&t.adapter.id));
+        // A notice names its file, and T3 Code's always its database.
+        let not_read = |d: &ImportDiagnostic| d.message.contains("statev2.sqlite") != t3;
         let _ = match infer_home_dir(targets, &base_env) {
             Some(home) => {
-                self.run_selected(targets, &wanted, all, &ScopedEnvironment { base: &base_env, home }, emit)
+                self.run_selected(targets, &wanted, &not_read, &ScopedEnvironment { base: &base_env, home }, emit)
             }
-            None => self.run_selected(targets, &wanted, all, &base_env, emit),
+            None => self.run_selected(targets, &wanted, &not_read, &base_env, emit),
         };
     }
 
@@ -1180,9 +1185,10 @@ fn change_of(paths: &[PathBuf], ignored: &[PathBuf], t3_dirs: &[PathBuf]) -> Cha
 }
 
 /// T3 Code can delete the tool steps of a thread that was idle for a while, and shorten what tools gave
-/// back before a compaction, to save space. The archive keeps what it has: steps that are gone stay
-/// behind the message they followed, and a step that says less than before stays as it was. A step is read
-/// only when it is done, so it does not get shorter for another reason.
+/// back before a compaction, to save space. The archive keeps what it has: whatever is gone stays behind
+/// the message it followed, also a message that is missing because the database came back from a backup,
+/// and a step that says less than before stays as it was. A step is read only when it is done, so today it
+/// gets shorter for no other reason. A reader that means to store less of a step has to say so here.
 fn keep_cleared_steps(accepted: Vec<Message>, now: &mut NormalizedSession) {
     let is_step = |m: &Message| m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolCall { .. }));
     let size = |m: &Message| serde_json::to_string(&m.blocks).map_or(0, |s| s.len());
@@ -3111,6 +3117,46 @@ mod t3_watching {
             assert_eq!(all(), before, "deleted");
             assert!(archive.recent_diagnostics(100).unwrap().is_empty());
         }
+    }
+
+    /// The watcher reads T3 Code and the others in turn. Each run takes away the notices about files that
+    /// are gone, but only those of the agents it read.
+    #[test]
+    fn a_run_after_a_change_clears_only_its_own_old_notices() {
+        let home = crate::archive_api::testkit::tmp();
+        let target = |id: &str| ImportTarget {
+            adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
+            data_dirs: stage_history_adapter_to_home(home.path(), id),
+        };
+        let targets = vec![target("continue"), target(T3_CODE)];
+        let big = targets[0].data_dirs[0].join("big-session.json");
+        let too_large = orrery_adapters::boundary::MAX_SOURCE_BYTES + 1024;
+        std::fs::File::create(&big).unwrap().set_len(too_large).unwrap();
+        let db = rusqlite::Connection::open(targets[1].data_dirs[0].join("statev2.sqlite")).unwrap();
+        let grown = db
+            .execute(
+                "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.text',hex(zeroblob(?1)))
+                 WHERE rowid=(SELECT min(rowid) FROM orchestration_v2_projection_turn_items WHERE thread_id='thread-1' AND type='user_message')",
+                [too_large as i64 / 2],
+            )
+            .unwrap();
+        assert_eq!(grown, 1);
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let notices = || {
+            let all = archive.recent_diagnostics(100).unwrap();
+            let of = |name: &str| all.iter().filter(|d| d.code == "limit" && d.message.contains(name)).count();
+            (of("big-session.json"), of("statev2.sqlite"))
+        };
+        assert_eq!(notices(), (1, 1));
+
+        std::fs::remove_file(&big).unwrap();
+        db.execute("UPDATE orchestration_v2_projection_threads SET deleted_at=created_at WHERE thread_id='thread-1'", []).unwrap();
+        importer.run_after_change(&targets, true, &|_| {});
+        assert_eq!(notices(), (1, 0), "T3 Code was read");
+        importer.run_after_change(&targets, false, &|_| {});
+        assert_eq!(notices(), (0, 0), "the others were read");
     }
 
     /// Another agent that writes is imported once it pauses, also while T3 Code never does.
