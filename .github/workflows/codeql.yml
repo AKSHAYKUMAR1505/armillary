@@ -49,10 +49,10 @@ jobs:
       security-events: write
 
     steps:
-      # The Rust code takes in more than .rs files, so the scan is left out only when every changed file is in a listed
-      # folder that it never reads (the web code, the design and the docs) or is a Markdown
-      # file at the top. A .rs or .toml file is scanned wherever it is. A run on main, the weekly run and a pull request
-      # whose list of files cannot be read always do the whole scan.
+      # The scan reads more than .rs files, so it is left out only when every changed file is in a listed folder that
+      # holds no Rust code and that the scan does not read (the web code, the design and the docs),
+      # or is a Markdown file at the top. Rust and Cargo files are scanned wherever they are. A run on main, the weekly
+      # run and a pull request whose list of files cannot be read always do the whole scan.
       - name: Look for Rust changes
         id: rust
         env:
@@ -62,7 +62,7 @@ jobs:
           changed=true
           # GitHub lists at most 3,000 files, so a longer list counts as unreadable too.
           if [ -n "$PULL" ] && files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files" -q '.[] | .filename, (.previous_filename // empty)') && [ -n "$files" ] && [ "$(printf '%s\n' "$files" | wc -l)" -lt 3000 ]; then
-            printf '%s\n' "$files" | awk '$0 !~ "^(app/(src|tests|screenshots|scripts)/|design/|ui/|docs/|[^/]+\\.md$)" || /\.(rs|toml)$|rust-project\.json$/ { scan = 1 } END { exit scan }' && changed=false
+            printf '%s\n' "$files" | awk '$0 !~ "^(app/(src|tests|screenshots|scripts)/|design/|ui/|docs/|[^/]+\\.md$)" || /\.(rs|toml)$|Cargo\.lock$|rust-project\.json$/ { scan = 1 } END { exit scan }' && changed=false
           fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
       - name: Checkout repository
