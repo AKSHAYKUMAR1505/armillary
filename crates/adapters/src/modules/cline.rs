@@ -633,15 +633,7 @@ fn parse_sqlite_sessions(
         sessions.push(session);
     }
 
-    let mut diagnostics = Vec::new();
-    if unreadable > 0 {
-        diagnostics.push(armillary_model::ImportDiagnostic {
-            source_key: provenance.key(),
-            code: "partial".into(),
-            message: format!("{rel_path}: left out {unreadable} of {} sessions, their rows cannot be read", unreadable + sessions.len()),
-            retryable: false,
-        });
-    }
+    let diagnostics = if unreadable > 0 { vec![super::shared::left_out_diagnostic(&provenance, unreadable)] } else { vec![] };
     Ok(vec![ImportBatch {
         source: provenance,
         mode: ImportMode::Snapshot,

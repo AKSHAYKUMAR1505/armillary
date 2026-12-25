@@ -207,7 +207,7 @@ function errorText(err: unknown): string {
 }
 
 /** The diagnostics about history files that this view shows; their messages are plain words. */
-const FILE_NOTICES = ["limit", "damaged_line"];
+const FILE_NOTICES = ["limit", "damaged_line", "left_out"];
 
 /** The file notices the archive has now, newest last, at most five; null when the core has no list. */
 async function keptNotices(): Promise<string[] | null> {
@@ -232,7 +232,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  // Files the importer refused for size (R2-RC-3) or that have a damaged line, newest last, at most five.
+  // Files the importer refused for size (R2-RC-3) or that have damage, newest last, at most five.
   const [fileNotices, setFileNotices] = useState<string[]>([]);
   const noticeRequest = useRef(0);
   const [focusedId, setFocusedId] = useState<string | null>(null);

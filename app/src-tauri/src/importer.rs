@@ -475,8 +475,9 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
     out
 }
 
-/// The diagnostics that the Field Guide shows: a file too large to read, and one with a damaged line.
-pub(crate) const NOTICES: [&str; 2] = ["limit", "damaged_line"];
+/// The diagnostics that the Field Guide shows: a file too large to read, one with a damaged line, and a
+/// database with sessions that cannot be read.
+pub(crate) const NOTICES: [&str; 3] = ["limit", "damaged_line", "left_out"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -2857,17 +2858,32 @@ mod skip_notices {
         let told = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
         for _ in 0..2 {
             run(&archive, &targets);
-            assert_eq!(told(), ["partial: db/sessions.db: left out 3 of 3 sessions, their rows cannot be read"]);
+            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
         }
         sql("INSERT INTO sessions(session_id) VALUES ('one'), ('two');");
         for _ in 0..2 {
             run(&archive, &targets);
-            assert_eq!(told(), ["partial: db/sessions.db: left out 3 of 5 sessions, their rows cannot be read"]);
+            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
             assert_eq!(archive.stats().unwrap().sessions, 2, "the other rows come in");
         }
         sql("DELETE FROM sessions WHERE session_id IS NULL OR session_id IN ('', x'ff');");
         run(&archive, &targets);
         assert_eq!(told(), [""; 0]);
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+
+        // Also when nothing is left to import from the database, and when it is deleted.
+        for gone in [true, false] {
+            sql("DELETE FROM sessions; INSERT INTO sessions(session_id) VALUES (NULL);");
+            run(&archive, &targets);
+            assert_eq!(told(), ["left_out: Left out 1 session, cannot read its row in db/sessions.db"]);
+            if gone {
+                sql("DELETE FROM sessions;");
+            } else {
+                std::fs::remove_file(dir.join("db/sessions.db")).unwrap();
+            }
+            run(&archive, &targets);
+            assert_eq!(told(), [""; 0], "deleted rows: {gone}");
+        }
         assert_eq!(archive.stats().unwrap().sessions, 2);
     }
 

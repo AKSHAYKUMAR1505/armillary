@@ -352,6 +352,17 @@ pub fn failure_diagnostic(
     }
 }
 
+/// What is said about a database that was read without `count` of its sessions.
+pub fn left_out_diagnostic(source: &SourceProvenance, count: usize) -> armillary_model::ImportDiagnostic {
+    let what = if count == 1 { "1 session, cannot read its row" } else { &format!("{count} sessions, cannot read their rows") };
+    armillary_model::ImportDiagnostic {
+        source_key: source.key(),
+        code: "left_out".into(),
+        message: format!("Left out {what} in {}", source.source_path),
+        retryable: false,
+    }
+}
+
 /// A Failed batch for one source file that could not be read or understood. CONTRACT.md: a failed
 /// or incomplete read is never reported as a complete snapshot; it carries a diagnostic and never
 /// changes the archive.

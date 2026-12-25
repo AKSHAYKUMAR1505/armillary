@@ -245,6 +245,19 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
     await waitFor(() => expect(screen.queryByText(other)).toBeNull());
   });
 
+  it("shows sessions left out of a database", async () => {
+    const text = "Left out 3 sessions, cannot read their rows in db/sessions.db";
+    const row = (code: string, message: string) => ({ source_key: "a".repeat(64), code, message, retryable: false });
+    core(
+      { consented: true, completed: true },
+      { import_diagnostics: [row("left_out", text), row("partial", "statev2.sqlite: 4 threads are left for the next import")] },
+    );
+    const { FieldGuideView } = await import("../src/views/FieldGuide");
+    render(<FieldGuideView initialAgents={[]} />);
+    expect((await screen.findByText(text)).closest(".fg-notice")).toHaveAttribute("role", "status");
+    expect(screen.queryByText(/threads are left/)).toBeNull();
+  });
+
   it.each(["newest", "oldest"])("counts only the newest list of notices when the %s one is answered first", async (first) => {
     const text = (file: string) => `Not updated, damaged line in ${file}.jsonl`;
     const rows = (...files: string[]) =>
