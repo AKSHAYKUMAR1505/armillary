@@ -643,17 +643,14 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        let not_read = |_: &ImportDiagnostic| agent_filter.is_some();
-        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), &not_read, env, emit)
+        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), env, emit)
     }
 
-    /// `run_reporting` for the agents that `wanted` names. `not_read` tells the notices about files of the
-    /// other agents; they stay as they are.
+    /// `run_reporting` for the agents that `wanted` names. The notices of the other agents stay as they are.
     fn run_selected(
         &self,
         targets: &[ImportTarget],
         wanted: &dyn Fn(&str) -> bool,
-        not_read: &dyn Fn(&ImportDiagnostic) -> bool,
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
@@ -734,15 +731,10 @@ impl Importer {
         // The run read every source of its agents: a notice for a file it did not see (removed,
         // or its agent folder gone) is stale (R-3 / RR1-1).
         if every_agent_ran && !self.cancelled() {
-            let mut seen: std::collections::HashSet<String> = seen.into_iter().collect();
-            let notices = self.archive.recent_diagnostics_keeping(1, &NOTICES).map_err(|e| e.to_string())?;
-            // Only a notice names its file; the list can begin with a newer diagnostic of another kind.
-            seen.extend(
-                notices.into_iter().filter(|d| NOTICES.contains(&d.code.as_str()) && not_read(d)).map(|d| d.source_key),
-            );
-            for code in NOTICES {
-                let _ = self.archive.retain_diagnostics_with_code(code, &seen);
-            }
+            let seen = seen.into_iter().collect();
+            // A notice of an earlier build does not tell its agent, and waits for a run over all of them.
+            let all = targets.iter().all(|t| wanted(&t.adapter.id));
+            let _ = self.archive.retain_diagnostics(&NOTICES, &seen, &|agent| agent.map_or(all, wanted));
         }
         event("", "finished", summary.sessions, total_known, None, Vec::new());
         Ok(summary)
@@ -804,13 +796,9 @@ impl Importer {
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = orrery_adapters::env::SystemEnvironment;
         let wanted = |id: &str| (id == T3_CODE) == t3;
-        // A notice names its file, and T3 Code's always its database.
-        let not_read = |d: &ImportDiagnostic| d.message.contains("statev2.sqlite") != t3;
         let _ = match infer_home_dir(targets, &base_env) {
-            Some(home) => {
-                self.run_selected(targets, &wanted, &not_read, &ScopedEnvironment { base: &base_env, home }, emit)
-            }
-            None => self.run_selected(targets, &wanted, &not_read, &base_env, emit),
+            Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
+            None => self.run_selected(targets, &wanted, &base_env, emit),
         };
     }
 
@@ -3326,6 +3314,34 @@ mod t3_watching {
         assert_eq!(notices(), (1, 0), "T3 Code was read");
         importer.run_after_change(&targets, false, &|_| {});
         assert_eq!(notices(), (0, 0), "the others were read");
+    }
+
+    /// The agent of a notice comes from its source, whatever the file is called.
+    #[test]
+    fn a_notice_belongs_to_the_agent_of_its_source() {
+        let home = crate::archive_api::testkit::tmp();
+        let target = |id: &str| ImportTarget {
+            adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
+            data_dirs: stage_history_adapter_to_home(home.path(), id),
+        };
+        let targets = vec![target("continue"), target("antigravity-cli"), target(T3_CODE)];
+        let logs = targets[1].data_dirs[0].join("brain/statev2.sqlite/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), "{}\n{cut\n{}\n").unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let notices = || archive.recent_diagnostics(100).unwrap().iter().filter(|d| d.code == "damaged_line").count();
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        assert_eq!(notices(), 1);
+        importer.run_after_change(&targets, true, &|_| {});
+        assert_eq!(notices(), 1, "the file is still damaged, only T3 Code was read");
+
+        // A run over one agent clears the notices of its own removed files, and of no other's.
+        std::fs::remove_file(logs.join("transcript.jsonl")).unwrap();
+        importer.run_reporting_inferred(&targets, Some("continue"), &|_| {}).unwrap();
+        assert_eq!(notices(), 1);
+        importer.run_reporting_inferred(&targets, Some("antigravity-cli"), &|_| {}).unwrap();
+        assert_eq!(notices(), 0);
     }
 
     /// Another agent that writes is imported once it pauses, also while T3 Code never does.
