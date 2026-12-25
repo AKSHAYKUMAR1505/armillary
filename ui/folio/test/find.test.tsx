@@ -11,6 +11,19 @@ function total() {
 }
 
 describe("find in session", () => {
+  it("keeps hits separate for two tools and diffs in the same message", async () => {
+    const source = mockSessions.refactor;
+    const toolCalls = ["needle", "absent"].map((word) => ({
+      session_id: source.session.id, seq: 2, name: "Edit", input_summary: word,
+      result_summary: "", files: [], edits: [{ path: word + ".ts", diff: "+" + word }],
+    }));
+    const { page } = renderFolio({ ...source, toolCalls });
+    await user.type(findInput(), "needle");
+    expect(total()).toBe(2);
+    expect(Array.from(page().querySelectorAll("mark"), (mark) => mark.textContent)).toEqual(["needle", "needle"]);
+    expect(page().querySelectorAll("[data-diff-for]")).toHaveLength(1);
+  });
+
   it("counts matches across the whole session", async () => {
     const { page } = renderFolio(mockSessions.refactor);
     await user.type(findInput(), "adapter");

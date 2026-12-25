@@ -187,7 +187,7 @@ export function Marginalia({
         <DiffView
           key={index}
           edit={edit}
-          seq={note.seq}
+          seq={note.id}
           editIndex={index}
           find={find}
           defaultOpen={diffDefaultOpen}
