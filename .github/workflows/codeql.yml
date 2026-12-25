@@ -75,13 +75,6 @@ jobs:
         with:
           languages: rust
           build-mode: none
-          # These count how consistent CodeQL's own model of the code is. They never raise an alert, and
-          # they took up to a minute of every scan.
-          config: |
-            query-filters:
-              - exclude:
-                  id: /^rust\/(diagnostics\/(ssa|ast|cfg|data-flow|type-inference)-consistency-counts|summary\/nodes-at-type-path-length-limit)$/
-
       - name: Perform CodeQL analysis
         if: steps.rust.outputs.changed == 'true'
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
