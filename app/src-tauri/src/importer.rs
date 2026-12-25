@@ -792,10 +792,11 @@ impl Importer {
         }
     }
 
-    /// What the watcher runs after a change: T3 Code alone, or all the others.
+    /// What the watcher runs after a change: T3 Code alone, or all the others. Its targets are those of the
+    /// app's start, so an agent that was set up later is not read here, and its notices stay.
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = orrery_adapters::env::SystemEnvironment;
-        let wanted = |id: &str| (id == T3_CODE) == t3;
+        let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
         let _ = match infer_home_dir(targets, &base_env) {
             Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
             None => self.run_selected(targets, &wanted, &base_env, emit),
@@ -3335,6 +3336,8 @@ mod t3_watching {
         assert_eq!(notices(), 1);
         importer.run_after_change(&targets, true, &|_| {});
         assert_eq!(notices(), 1, "the file is still damaged, only T3 Code was read");
+        importer.run_after_change(&targets[..1], false, &|_| {});
+        assert_eq!(notices(), 1, "the file is still damaged, the watcher does not know its agent");
 
         // A run over one agent clears the notices of its own removed files, and of no other's.
         std::fs::remove_file(logs.join("transcript.jsonl")).unwrap();
