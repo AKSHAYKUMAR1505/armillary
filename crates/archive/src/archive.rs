@@ -286,10 +286,12 @@ impl Archive {
             }
             new_generation = p.generation > old.generation;
             newer_reading = !new_generation && p.adapter_version != old.adapter_version;
+            let shorter = p.checkpoint.offset < old.checkpoint.offset || p.checkpoint.records < old.checkpoint.records;
+            // Another importer can count the same file differently. Its smaller numbers are no sign of a
+            // truncation when the reading still has every accepted message.
             if !new_generation
                 && (p.file_identity != old.file_identity
-                    || p.checkpoint.offset < old.checkpoint.offset
-                    || p.checkpoint.records < old.checkpoint.records)
+                    || (shorter && !(newer_reading && holds_accepted(&tx, &key, p.generation, &batch.sessions)?)))
             {
                 return invalid("rotation or truncation requires a new observed generation");
             }
@@ -557,6 +559,11 @@ impl Archive {
         )?;
         let out = s.query_map(params![adapter_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(out)
+    }
+    /// Whether this reading still has every message and token accepted from its source in `generation`. An importer
+    /// asks before it takes the smaller numbers of a newer reader for a truncated file.
+    pub fn reading_holds_accepted(&self, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
+        holds_accepted(&self.conn.lock().unwrap(), key, generation, sessions)
     }
     pub fn confirm_source_deleted(&self, deletion: &ConfirmedSourceDeletion) -> Result<()> {
         if deletion.evidence.kind != "confirmed_source_deletion"
@@ -1348,6 +1355,42 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
             found == wanted
         })
     })
+}
+/// Whether a reading has every message that was accepted from this source in this generation: in the same
+/// session, in the same order, by the same role, with every block. A newer importer can add blocks and
+/// messages, and it numbers them anew, so ids and numbers do not count. What it says about the session takes
+/// the place of the accepted details, so no token total may be lower, and no name, project, model or time gone.
+fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
+    for new in sessions {
+        let old: Option<String> = conn
+            .query_row("SELECT payload FROM sessions WHERE id=?1", params![new.session.id], |r| r.get(0))
+            .optional()?;
+        let Some(old) = old else { continue };
+        let (old, new) = (serde_json::from_str::<Session>(&old)?, &new.session);
+        if new.usage.input_tokens < old.usage.input_tokens
+            || new.usage.output_tokens < old.usage.output_tokens
+            || (old.title.is_some() && new.title.is_none())
+            || (old.project_root.is_some() && new.project_root.is_none())
+            || (old.model.is_some() && new.model.is_none())
+            || (old.started_at.is_some() && new.started_at.is_none())
+        {
+            return Ok(false);
+        }
+    }
+    let mut stmt =
+        conn.prepare("SELECT payload FROM messages WHERE source_key=?1 AND source_generation=?2 ORDER BY session_id,seq")?;
+    let accepted: Vec<Message> = decode_rows(&mut stmt, params![key, generation as i64])?;
+    let has_blocks = |new: &Message, old: &Message| {
+        let mut blocks = new.blocks.iter();
+        old.blocks.iter().all(|o| blocks.any(|n| n == o))
+    };
+    Ok(accepted.chunk_by(|a, b| a.session_id == b.session_id).all(|old| {
+        let Some(new) = sessions.iter().find(|s| s.session.id == old[0].session_id) else {
+            return false;
+        };
+        let mut new = new.messages.iter();
+        old.iter().all(|o| new.any(|n| n.role == o.role && (n.at.is_some() || o.at.is_none()) && has_blocks(n, o)))
+    }))
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
 /// of its event as the name. Any tool call says at least as much.
