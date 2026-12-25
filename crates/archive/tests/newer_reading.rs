@@ -124,3 +124,43 @@ fn a_newer_reading_that_finds_less_takes_nothing_away() {
     assert!(archive.import_batch(&new).unwrap().applied);
     assert_eq!(archive.search("canary2", &Default::default()).unwrap().len(), 1);
 }
+
+fn call(name: &str, input: serde_json::Value) -> Vec<ContentBlock> {
+    vec![ContentBlock::ToolCall { call_id: format!("{name}-id"), native_id: Some(format!("{name}-id")), name: name.into(), input, files: vec![] }]
+}
+
+/// Armillary 0.1.2 found neither the name of a GitHub Copilot CLI session nor what its tool calls did.
+#[test]
+fn a_named_session_takes_the_place_of_one_with_empty_copilot_tool_calls() {
+    for (before, sessions) in [("tool.execution_start", 1), ("list_tabs", 2)] {
+        let archive = archive();
+        let mut old = nameless(batch(3, 1, "p"));
+        old.sessions[0].messages.remove(0);
+        old.sessions[0].messages[0].blocks = call(before, serde_json::Value::Null);
+        archive.import_batch(&old).unwrap();
+        let mut new = batch(3, 2, "p");
+        new.source.adapter_version = "2".into();
+        new.source.checkpoint.digest = old.source.checkpoint.digest.clone();
+        new.sessions[0].session.provenance = new.source.clone();
+        new.sessions[0].messages[1].blocks = call("grep", serde_json::json!({"command": "rg canary"}));
+        assert!(archive.import_batch(&new).unwrap().applied);
+        let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+        assert_eq!(page.total, sessions, "{before}");
+        assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 1);
+    }
+}
+
+/// An empty tool call does not stand for a message that is no tool call.
+#[test]
+fn an_empty_copilot_tool_call_needs_a_tool_call_in_the_new_reading() {
+    let archive = archive();
+    let mut old = nameless(batch(2, 1, "p"));
+    old.sessions[0].messages[1].blocks = call("tool.execution_start", serde_json::Value::Null);
+    archive.import_batch(&old).unwrap();
+    let mut new = batch(2, 2, "p");
+    new.source.adapter_version = "2".into();
+    new.source.checkpoint.digest = old.source.checkpoint.digest.clone();
+    new.sessions[0].session.provenance = new.source.clone();
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, 2);
+}

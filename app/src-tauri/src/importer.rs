@@ -2157,6 +2157,15 @@ mod tests {
             let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
             let env = scoped_env(&home);
             let archive = Arc::new(Archive::in_memory().unwrap());
+            archive
+                .register_agent(&armillary_model::Agent {
+                    id: adapter.id.clone(),
+                    name: adapter.name.clone(),
+                    vendor: adapter.vendor.clone(),
+                    family: adapter.family.clone(),
+                    kind: adapter.kind.clone(),
+                })
+                .unwrap();
 
             // What 0.1.2 stored for this task.
             let context = orrery_adapters::engine::SourceContext {
