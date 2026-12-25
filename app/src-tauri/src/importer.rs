@@ -11,7 +11,9 @@ use std::time::Duration;
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
 
-use armillary_model::{Agent, ImportBatch, ImportDiagnostic, ReadStatus};
+use armillary_model::{
+    Agent, ContentBlock, ImportBatch, ImportDiagnostic, Message, NormalizedSession, ReadStatus,
+};
 use orrery_adapters::detection::detect_agent;
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::env::{Environment, FileSystem};
@@ -655,6 +657,18 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
+        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), agent_filter.is_none(), env, emit)
+    }
+
+    /// `run_reporting` for the agents that `wanted` names; `all` when those are all there are.
+    fn run_selected(
+        &self,
+        targets: &[ImportTarget],
+        wanted: &dyn Fn(&str) -> bool,
+        all: bool,
+        env: &dyn Environment,
+        emit: &dyn Fn(ImportPayload),
+    ) -> Result<ImportSummary, String> {
         // Fail early, and quietly, when the archive cannot be read at all.
         self.archive.agents().map_err(|e| e.to_string())?;
 
@@ -675,7 +689,7 @@ impl Importer {
         let ids: Vec<&str> = targets
             .iter()
             .map(|t| t.adapter.id.as_str())
-            .filter(|id| agent_filter.is_none_or(|f| f == *id))
+            .filter(|id| wanted(id))
             .collect();
 
         event("", "started", 0, 0, None, Vec::new());
@@ -731,7 +745,7 @@ impl Importer {
         }
         // A full run read every source there is: a skip notice for a file it did not see (removed,
         // or its agent folder gone) is stale (R-3 / RR1-1).
-        if agent_filter.is_none() && every_agent_ran && !self.cancelled() {
+        if all && every_agent_ran && !self.cancelled() {
             let seen: std::collections::HashSet<String> = seen.into_iter().collect();
             let _ = self.archive.retain_diagnostics_with_code("limit", &seen);
         }
@@ -789,6 +803,19 @@ impl Importer {
         } else {
             self.run_reporting(targets, agent_filter, &base_env, emit)
         }
+    }
+
+    /// What the watcher runs after a change: T3 Code alone, or all the others.
+    fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
+        let base_env = orrery_adapters::env::SystemEnvironment;
+        let wanted = |id: &str| (id == T3_CODE) == t3;
+        let all = targets.iter().all(|t| wanted(&t.adapter.id));
+        let _ = match infer_home_dir(targets, &base_env) {
+            Some(home) => {
+                self.run_selected(targets, &wanted, all, &ScopedEnvironment { base: &base_env, home }, emit)
+            }
+            None => self.run_selected(targets, &wanted, all, &base_env, emit),
+        };
     }
 
     /// Like `run_with_env`, and also reports a `BatchProgress` for each listed source (sessions
@@ -927,6 +954,16 @@ impl Importer {
                                         // Incremental advance orders attempts within this generation
                                         batch.source.generation = old.generation;
                                         batch.source.checkpoint.revision = old.checkpoint.revision + 1;
+                                    }
+                                }
+
+                                if target.adapter.id == T3_CODE {
+                                    for s in &mut batch.sessions {
+                                        let accepted = self
+                                            .archive
+                                            .session_messages(&s.session.id)
+                                            .map_err(|e| e.to_string())?;
+                                        keep_cleared_steps(accepted, s);
                                     }
                                 }
 
@@ -1110,40 +1147,79 @@ impl Importer {
 /// T3 Code files most of its sessions under the agent it ran, and its database changes all the time.
 const T3_CODE: &str = "t3-code";
 
-/// Quiet time after which a burst of changes is over, and the longest wait for it.
+/// Quiet time after which a burst of changes is over.
 const DEBOUNCE: Duration = Duration::from_millis(150);
-const DEBOUNCE_MAX: Duration = Duration::from_secs(2);
 /// T3 Code writes while an agent types. Its threads are imported at most this often, and so that the
 /// import takes no more than a small part of the time (`T3_REST` times as long as the last one).
 const T3_GAP: Duration = Duration::from_secs(5);
 const T3_REST: u32 = 20;
 
-/// What a change asks for.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Change {
-    Nothing,
-    /// The database or the settings of T3 Code.
-    T3,
-    Agents,
+/// What a change asks for: an import of T3 Code, of the other agents, of both or of nothing.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+struct Change {
+    t3: bool,
+    agents: bool,
 }
 
 fn change_of(paths: &[PathBuf], ignored: &[PathBuf], t3_dirs: &[PathBuf]) -> Change {
     if paths.is_empty() {
-        return Change::Agents;
+        return Change { t3: !t3_dirs.is_empty(), agents: true };
     }
-    let mut found = Change::Nothing;
+    let mut found = Change::default();
     for path in paths.iter().filter(|p| !is_watcher_ignored(p, ignored)) {
         if !t3_dirs.iter().any(|d| path.starts_with(d)) {
-            return Change::Agents;
+            found.agents = true;
+            continue;
         }
         // The folder also has logs, caches and attachments, which are not read. The folder itself is
         // named when the system lost count of the changes in it.
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with("statev2.sqlite") || name == "settings.json" || t3_dirs.contains(path) {
-            found = Change::T3;
-        }
+        found.t3 |= name.starts_with("statev2.sqlite") || name == "settings.json" || t3_dirs.contains(path);
     }
     found
+}
+
+/// T3 Code can delete the tool steps of a thread that was idle for a while, and shorten what tools gave
+/// back before a compaction, to save space. The archive keeps what it has: steps that are gone stay
+/// behind the message they followed, and a step that says less than before stays as it was. A step is read
+/// only when it is done, so it does not get shorter for another reason.
+fn keep_cleared_steps(accepted: Vec<Message>, now: &mut NormalizedSession) {
+    let is_step = |m: &Message| m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolCall { .. }));
+    let size = |m: &Message| serde_json::to_string(&m.blocks).map_or(0, |s| s.len());
+    let place: std::collections::HashMap<String, usize> = now
+        .messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| Some((m.native_id.clone()?, i)))
+        .collect();
+    let mut gone: std::collections::BTreeMap<Option<usize>, Vec<Message>> = Default::default();
+    let mut behind = None;
+    for old in accepted {
+        let Some(id) = &old.native_id else { continue };
+        match place.get(id) {
+            Some(&i) => {
+                behind = Some(i);
+                let new = &mut now.messages[i];
+                if is_step(new) && is_step(&old) && size(new) < size(&old) {
+                    new.blocks = old.blocks;
+                }
+            }
+            None => gone.entry(behind).or_default().push(old),
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    let mut all = gone.remove(&None).unwrap_or_default();
+    for (i, message) in std::mem::take(&mut now.messages).into_iter().enumerate() {
+        all.push(message);
+        all.extend(gone.remove(&Some(i)).unwrap_or_default());
+    }
+    for (i, message) in all.iter_mut().enumerate() {
+        message.seq = i as u32 + 1;
+    }
+    now.session.turns = all.iter().filter(|m| m.role == "user").count() as u32;
+    now.messages = all;
 }
 
 /// Keeps notify watchers alive for the imported data folders and re-imports
@@ -1297,15 +1373,15 @@ pub fn spawn_watcher_with_ignores(
     std::thread::spawn(move || {
         let change = |e: &notify::Event| change_of(&e.paths, &thread_ignore_list, &t3_dirs);
         // An import that is due, with the epoch of the first change it is for (PRIV-1): a stop after
-        // that change cancels it.
+        // that change cancels it. The other agents wait for silence among their own changes, whatever
+        // T3 Code writes in the meantime.
         let mut agents: Option<u64> = None;
+        let mut agents_after = std::time::Instant::now();
         let mut t3: Option<u64> = None;
         let mut t3_after = std::time::Instant::now();
         loop {
-            let timer = match t3 {
-                Some(_) => crossbeam_channel::at(t3_after),
-                None => crossbeam_channel::never(),
-            };
+            let due = [agents.map(|_| agents_after), t3.map(|_| t3_after)].into_iter().flatten().min();
+            let timer = due.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             crossbeam_channel::select! {
                 recv(stop_rx) -> _ => {
                     break;
@@ -1313,26 +1389,16 @@ pub fn spawn_watcher_with_ignores(
                 recv(timer) -> _ => {}
                 recv(notify_rx) -> event => {
                     let Ok(event) = event else { break };
-                    let mut note = |c: Change| {
-                        let epoch = IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
-                        match c {
-                            Change::Nothing => {}
-                            Change::T3 => { t3.get_or_insert(epoch); }
-                            Change::Agents => { agents.get_or_insert(epoch); }
-                        }
-                    };
-                    let first = change(&event);
-                    if first == Change::Nothing {
-                        continue;
+                    let change = change(&event);
+                    let now = std::time::Instant::now();
+                    let epoch = IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+                    if change.agents {
+                        agents.get_or_insert(epoch);
+                        agents_after = now + DEBOUNCE;
                     }
-                    note(first);
-                    // Debounce: drain events until silence. T3 Code can keep on writing, so not for ever.
-                    let until = std::time::Instant::now() + DEBOUNCE_MAX;
-                    while std::time::Instant::now() < until {
-                        match notify_rx.recv_timeout(DEBOUNCE) {
-                            Ok(more) => note(change(&more)),
-                            Err(_) => break,
-                        }
+                    if change.t3 && t3.is_none() {
+                        t3 = Some(epoch);
+                        t3_after = t3_after.max(now + DEBOUNCE);
                     }
                 }
             }
@@ -1341,28 +1407,25 @@ pub fn spawn_watcher_with_ignores(
             if !matches!(stop_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
                 break;
             }
-            // Re-import. A change of another agent runs all of them, T3 Code included.
-            let (epoch, filter) = if let Some(epoch) = agents.take() {
-                t3 = None;
-                (epoch, None)
-            } else if std::time::Instant::now() < t3_after {
-                continue;
-            } else if let Some(epoch) = t3.take() {
-                (epoch, Some(T3_CODE))
+            let now = std::time::Instant::now();
+            let (epoch, only_t3) = if let Some(epoch) = agents.take_if(|_| now >= agents_after) {
+                (epoch, false)
+            } else if let Some(epoch) = t3.take_if(|_| now >= t3_after) {
+                (epoch, true)
             } else {
                 continue;
             };
+            // Re-import
             let importer = Importer::with_epoch(watcher_archive.clone(), epoch);
             if importer.cancelled() {
                 continue;
             }
-            let began = std::time::Instant::now();
-            let _ = importer.run_reporting_inferred(&watcher_targets, filter, &|p| {
+            importer.run_after_change(&watcher_targets, only_t3, &|p| {
                 let _ = watcher_progress_tx.send(p);
             });
-            // How long T3 Code took is known only when it ran alone.
-            let rest = if filter.is_some() { began.elapsed() * T3_REST } else { T3_GAP };
-            t3_after = std::time::Instant::now() + T3_GAP.max(rest);
+            if only_t3 {
+                t3_after = std::time::Instant::now() + T3_GAP.max(now.elapsed() * T3_REST);
+            }
         }
     });
 
@@ -2933,13 +2996,155 @@ mod t3_watching {
     fn only_the_database_and_the_settings_ask_for_an_import() {
         let t3 = [PathBuf::from("/home/.t3/userdata")];
         let of = |paths: &[&str]| change_of(&paths.iter().map(PathBuf::from).collect::<Vec<_>>(), &[], &t3);
-        assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite-wal"]), Change::T3);
-        assert_eq!(of(&["/home/.t3/userdata/settings.json"]), Change::T3);
-        assert_eq!(of(&["/home/.t3/userdata"]), Change::T3);
-        assert_eq!(of(&["/home/.t3/userdata/logs/server.log"]), Change::Nothing);
-        assert_eq!(of(&["/home/.claude/projects/a/b.jsonl"]), Change::Agents);
-        assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite", "/home/.claude/projects/a/b.jsonl"]), Change::Agents);
-        assert_eq!(of(&[]), Change::Agents, "no path: anything can have changed");
+        let (nothing, only_t3) = (Change::default(), Change { t3: true, agents: false });
+        let (agents, both) = (Change { t3: false, agents: true }, Change { t3: true, agents: true });
+        assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite-wal"]), only_t3);
+        assert_eq!(of(&["/home/.t3/userdata/settings.json"]), only_t3);
+        assert_eq!(of(&["/home/.t3/userdata"]), only_t3);
+        assert_eq!(of(&["/home/.t3/userdata/logs/server.log"]), nothing);
+        assert_eq!(of(&["/home/.claude/projects/a/b.jsonl"]), agents);
+        assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite", "/home/.claude/projects/a/b.jsonl"]), both);
+        assert_eq!(of(&[]), both, "no path: anything can have changed");
+    }
+
+    /// Changes of the thread's messages: (id, text, is a tool step).
+    fn session(messages: &[(&str, &str, bool)]) -> NormalizedSession {
+        let home = crate::archive_api::testkit::tmp();
+        let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
+        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter, data_dirs }];
+        Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        let session = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap().items.remove(0);
+        let messages = messages
+            .iter()
+            .enumerate()
+            .map(|(i, (id, text, step))| Message {
+                id: String::new(),
+                session_id: session.id.clone(),
+                native_id: Some(id.to_string()),
+                seq: i as u32 + 1,
+                role: if id.starts_with('u') { "user" } else { "assistant" }.into(),
+                at: None,
+                blocks: if *step {
+                    vec![
+                        ContentBlock::ToolCall {
+                            call_id: id.to_string(),
+                            native_id: None,
+                            name: "command_execution".into(),
+                            input: serde_json::Value::Null,
+                            files: vec![],
+                        },
+                        ContentBlock::ToolResult {
+                            call_id: id.to_string(),
+                            output: (*text).into(),
+                            is_error: None,
+                        },
+                    ]
+                } else {
+                    vec![ContentBlock::Text { text: text.to_string() }]
+                },
+            })
+            .collect();
+        NormalizedSession { session, messages }
+    }
+
+    #[test]
+    fn cleared_steps_keep_their_place() {
+        let old = session(&[
+            ("t0", "first", true),
+            ("u1", "question", false),
+            ("t1", "long output", true),
+            ("t2", "more output", true),
+            ("a1", "a longer answer", false),
+            ("t3", "last", true),
+        ]);
+        let mut now = session(&[("u1", "question", false), ("t2", "more", true), ("a1", "answer", false), ("u2", "next", false)]);
+        keep_cleared_steps(old.messages.clone(), &mut now);
+        let ids: Vec<_> = now.messages.iter().map(|m| m.native_id.as_deref().unwrap()).collect();
+        assert_eq!(ids, ["t0", "u1", "t1", "t2", "a1", "t3", "u2"]);
+        assert_eq!(now.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(now.session.turns, 2);
+        assert_eq!(now.messages[3].blocks, old.messages[3].blocks, "a step that was shortened stays whole");
+        assert_eq!(now.messages[4].blocks, [ContentBlock::Text { text: "answer".into() }], "an edited message is new");
+
+        // Nothing is gone: the reading stays as it is.
+        let mut grown = session(&[("u1", "question", false), ("t1", "output", true), ("a1", "answer", false)]);
+        let before = grown.clone();
+        keep_cleared_steps(before.messages[..2].to_vec(), &mut grown);
+        assert_eq!(grown, before);
+    }
+
+    /// The setting "delete old tool calls" of T3 Code, and its shortening of old output.
+    #[test]
+    fn steps_that_t3_code_clears_stay_in_the_archive() {
+        let home = crate::archive_api::testkit::tmp();
+        let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
+        let db = data_dirs[0].join("statev2.sqlite");
+        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        let targets = vec![ImportTarget { adapter, data_dirs }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let run = || Importer::new(archive.clone()).run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        run();
+        let sessions = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap().items;
+        let all = || {
+            let messages = |s: &armillary_model::Session| archive.session_messages(&s.id).unwrap();
+            sessions.iter().flat_map(messages).map(|m| (m.native_id, m.seq, m.blocks)).collect::<Vec<_>>()
+        };
+        let before = all();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let table = "orchestration_v2_projection_turn_items";
+        let shortened = conn
+            .execute(
+                &format!("UPDATE {table} SET payload_json=json_remove(payload_json,'$.output') WHERE json_type(payload_json,'$.output') IS NOT NULL"),
+                [],
+            )
+            .unwrap();
+        assert!(shortened > 0);
+        run();
+        assert_eq!(all(), before, "shortened");
+        let steps = "'command_execution','file_change','file_search','web_search','dynamic_tool'";
+        let gone = conn.execute(&format!("DELETE FROM {table} WHERE type IN ({steps})"), []).unwrap();
+        assert!(gone > 0);
+        for _ in 0..2 {
+            run();
+            assert_eq!(all(), before, "deleted");
+            assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+        }
+    }
+
+    /// Another agent that writes is imported once it pauses, also while T3 Code never does.
+    #[test]
+    fn t3_code_does_not_hold_up_the_other_agents() {
+        let home = crate::archive_api::testkit::tmp();
+        let mut targets = staged_targets(home.path());
+        let other = targets[0].clone();
+        let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
+        let noisy = data_dirs[0].join("statev2.sqlite-noise");
+        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        targets.push(ImportTarget { adapter, data_dirs });
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = spawn_watcher(Arc::new(Archive::in_memory().unwrap()), targets, tx).unwrap();
+        std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
+        while rx.try_recv().is_ok() {}
+
+        std::fs::write(other.data_dirs[0].join("touched.txt"), "x").unwrap();
+        let (began, mut run, mut found) = (Instant::now(), Vec::new(), None);
+        while found.is_none() && began.elapsed() < Duration::from_secs(60) {
+            std::fs::write(&noisy, format!("{:?}", began.elapsed())).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            for event in rx.try_iter() {
+                match (event.agent_id.as_str(), event.phase.as_str()) {
+                    ("", "started") => run.clear(),
+                    ("", "finished") if run.contains(&other.adapter.id) => found = Some(run.clone()),
+                    (id, "started") => run.push(id.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        drop(watcher);
+        let found = found.expect("no import of the other agent while T3 Code was writing");
+        assert!(!found.contains(&T3_CODE.to_string()), "T3 Code has its own pace: {found:?}");
     }
 
     /// The writer never pauses for as long as the quiet time. The imports come all the same, but not one
