@@ -688,6 +688,10 @@ pub struct SessionHeader {
 struct ClaudeRecordHeader {
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: Option<serde_json::Value>,
+    #[serde(rename = "agentId")]
+    agent_id: Option<serde_json::Value>,
     cwd: Option<String>,
 }
 
@@ -724,7 +728,15 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
         if agent_id == "claude-code" {
             if let Ok(parsed) = serde_json::from_str::<ClaudeRecordHeader>(trimmed) {
                 if header.session_id.is_none() && parsed.session_id.is_some() {
-                    header.session_id = parsed.session_id;
+                    // Claude 2.0 sidechains carry the parent's sessionId. Match the
+                    // importer's choice on the first record that names the session.
+                    let sidechain = matches!(parsed.is_sidechain, Some(serde_json::Value::Bool(true)));
+                    let child = parsed.agent_id.filter(|_| sidechain);
+                    header.session_id = match child {
+                        Some(serde_json::Value::String(id)) if !id.is_empty() => Some(id),
+                        Some(serde_json::Value::Number(id)) if id.is_i64() => Some(id.to_string()),
+                        _ => parsed.session_id,
+                    };
                 }
                 if header.cwd.is_none() && parsed.cwd.is_some() {
                     header.cwd = parsed.cwd;
@@ -2277,5 +2289,21 @@ mod tests {
             detector.scan_until(ms(now), &stop).is_none(),
             "a live scan pass must stop immediately when stop is set during the pass"
         );
+    }
+
+    #[test]
+    fn waiting_sidechain_uses_its_archived_id() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "f0.jsonl", "f0", "/proj", false,
+                             now - Duration::from_secs(30));
+        let side = write_claude_session(dir.path(), "agent-7c1.jsonl", "f0", "/proj", true, now);
+        let body = fs::read_to_string(&side).unwrap()
+            .replacen('{', r#"{"isSidechain":true,"agentId":"7c1","#, 1);
+        fs::write(&side, body).unwrap();
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(10, "/proj")]);
+        let list = detector.scan(ms(now) + 1000);
+        let waiting = list.iter().find(|l| l.state == LiveState::Waiting).unwrap();
+        assert_eq!(waiting.session_id, expected_session_id(&detector, &side, "7c1"));
     }
 }
