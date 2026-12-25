@@ -1047,11 +1047,24 @@ fn tool_block(
                 .or_else(|| v.get("call_id")),
         )
         .ok_or_else(|| ReaderError::Parse("tool result missing call id".into()))?;
-        let output = pointer(v, tc.result_output_pointer.as_ref())
+        let mut output = pointer(v, tc.result_output_pointer.as_ref())
             .or_else(|| v.get("content"))
             .or_else(|| v.get("output"))
             .cloned()
             .unwrap_or(Value::Null);
+        // Preserve the result's JSON shape, but retain only reference metadata for
+        // inline image and document sources, as with ordinary attachment blocks.
+        if let Some(parts) = output.as_array_mut() {
+            for part in parts {
+                if matches!(part.get("type").and_then(Value::as_str), Some("image" | "document")) {
+                    if let Some(source) = part.get_mut("source").and_then(Value::as_object_mut) {
+                        if source.get("type").and_then(Value::as_str) == Some("base64") {
+                            source.remove("data");
+                        }
+                    }
+                }
+            }
+        }
         return Ok(Some(ContentBlock::ToolResult {
             call_id,
             output,
