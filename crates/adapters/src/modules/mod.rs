@@ -419,7 +419,10 @@ fn report_size_refusals(
     let mut reported: Vec<String> = batches
         .iter()
         .filter(|b| b.read_status != ReadStatus::Complete)
-        .map(|b| b.source.source_path.clone())
+        .flat_map(|b| {
+            let parts = b.diagnostics.iter().filter_map(|d| shared::failed_part(&d.message));
+            parts.chain([b.source.source_path.as_str()]).map(str::to_owned).collect::<Vec<_>>()
+        })
         .collect();
     for (path, error) in boundary.take_read_refusals() {
         let relative = path

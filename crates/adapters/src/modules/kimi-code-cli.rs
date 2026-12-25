@@ -74,11 +74,12 @@ pub fn process(
             // accepted. The digest covers state.json too.
             let wire_path = path.with_file_name("agents/main/wire.jsonl");
             let wire_name = wire_path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            // The checkpoint belongs to state.json, and so does a failure: the next good read clears it.
             let wire = match boundary.read(&wire_path) {
                 Ok(bytes) => Some(bytes),
                 Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
-                    batches.push(super::shared::failed_file_batch(adapter, source, context, &wire_name, &e));
+                    batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
                     continue;
                 }
             };
@@ -107,7 +108,6 @@ pub fn process(
                 let wire_content = match wire.map(|b| parse_jsonl(&b.bytes[..])).transpose() {
                     Ok(records) => records,
                     Err(e) => {
-                        // The checkpoint for this conversation belongs to state.json.
                         batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
                         continue;
                     }

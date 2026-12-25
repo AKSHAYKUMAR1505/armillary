@@ -2936,6 +2936,32 @@ mod skip_notices {
         assert_eq!(archive.stats().unwrap().sessions, 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_kimi_log_that_cannot_be_opened_is_told_once_until_it_can() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::archive_api::testkit::tmp();
+        let data_dirs = stage_history_adapter_to_home(home.path(), "kimi-code-cli");
+        let log = files_under(&data_dirs[0]).into_iter().find(|p| p.ends_with("wire.jsonl")).unwrap();
+        let mode = |bits| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(bits)).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }];
+        let codes = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect::<Vec<_>>();
+
+        run(&archive, &targets);
+        let messages = archive.stats().unwrap().messages;
+        assert!(messages > 0 && codes().is_empty(), "control: {:?}", codes());
+        mode(0o000);
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(codes(), ["incomplete", "io"]);
+        }
+        mode(0o644);
+        run(&archive, &targets);
+        assert_eq!(codes(), [""; 0], "a log that can be read again keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, messages);
+    }
+
     #[test]
     fn an_empty_kimi_folder_imports_without_an_error() {
         let home = crate::archive_api::testkit::tmp();
