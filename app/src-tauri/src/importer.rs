@@ -941,9 +941,17 @@ impl Importer {
                                 batch.source.generation = old.generation;
                                 batch.source.checkpoint.revision = old.checkpoint.revision;
                             } else {
-                                let rotated_or_truncated = batch.source.checkpoint.offset < old.checkpoint.offset
-                                    || batch.source.checkpoint.records < old.checkpoint.records
-                                    || batch.source.file_identity != old.file_identity;
+                                let shorter = batch.source.checkpoint.offset < old.checkpoint.offset
+                                    || batch.source.checkpoint.records < old.checkpoint.records;
+                                // A newer reader can count the same file differently. When its reading still has
+                                // every accepted message and token, smaller numbers do not mean a truncated file.
+                                let rotated_or_truncated = batch.source.file_identity != old.file_identity
+                                    || (shorter
+                                        && !(batch.source.adapter_version != old.adapter_version
+                                            && self
+                                                .archive
+                                                .reading_holds_accepted(&key, old.generation, &batch.sessions)
+                                                .map_err(|e| e.to_string())?));
 
                                 if rotated_or_truncated {
                                     batch.source.generation = old.generation + 1;
@@ -2225,6 +2233,146 @@ mod tests {
                     assert_eq!(archive.search(answer, &SearchFilter::default()).unwrap().len(), 1, "{agent}: {answer}");
                 }
             }
+        }
+    }
+
+    /// A Cline-family task folder as Armillary 0.1.2 (reader 1.0.0) last read it, with exactly
+    /// what 0.1.2 stored in the archive: the tool result message was left out, so the reply
+    /// after it took its place at seq 3. The metadata file feeds the checkpoint offset.
+    /// Returns the tempdir (keeps the folder alive), the data folder, the adapter, the archive
+    /// and the environment.
+    fn a_task_as_0_1_2_left_it(
+        agent: &str,
+        extension: &str,
+    ) -> (tempfile::TempDir, PathBuf, AdapterDef, Arc<Archive>, MockEnvironment) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let storage = match TargetOs::current() {
+            TargetOs::Macos => "Library/Application Support/Code/User/globalStorage",
+            _ => ".config/Code/User/globalStorage",
+        };
+        let data = home.join(storage).join(extension);
+        let task = data.join("tasks").join("t1");
+        std::fs::create_dir_all(&task).unwrap();
+        let (meta_name, meta) = match agent {
+            "roo-code" => (
+                "history_item.json",
+                r#"{"id":"t1","task":"Read the notes","workspace":"/work","ts":1791816000000,"tokensIn":100,"tokensOut":10,"pad":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            ),
+            _ => (
+                "task_metadata.json",
+                r#"{"taskId":"t1","task":"Read the notes","workspace":"/work","timestamp":1791816000000,"tokensIn":100,"tokensOut":10,"pad":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            ),
+        };
+        std::fs::write(task.join(meta_name), meta).unwrap();
+        let api = r#"[
+            {"role":"user","content":"Read the notes","ts":1791816000000},
+            {"role":"assistant","content":[{"type":"text","text":"Reading"},{"type":"tool_use","id":"c1","name":"read_file","input":{"path":"notes.md"}}],"ts":1791816001000},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"quillfern"}],"ts":1791816002000},
+            {"role":"assistant","content":"Done","ts":1791816003000}
+        ]"#;
+        std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
+
+        let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+        let env = scoped_env(&home);
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        archive
+            .register_agent(&armillary_model::Agent {
+                id: adapter.id.clone(),
+                name: adapter.name.clone(),
+                vendor: adapter.vendor.clone(),
+                family: adapter.family.clone(),
+                kind: adapter.kind.clone(),
+            })
+            .unwrap();
+
+        // What 0.1.2 stored for this task, after
+        // a_task_of_the_cline_family_gets_its_tool_results_after_an_update.
+        let context = orrery_adapters::engine::SourceContext {
+            store: store_identity(&adapter, &data),
+            approved_roots: vec![data.clone()],
+            installation_id: None,
+            generation: 1,
+            revision: 1,
+        };
+        let mut before = adapter.clone();
+        before.adapter_version = "1.0.0".into();
+        let mut stored = 0;
+        for source in &before.history_sources {
+            for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap() {
+                // Without the results, a message that had nothing else was not there and did not count.
+                let session = &mut batch.sessions[0];
+                for message in &mut session.messages {
+                    message.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
+                }
+                session.messages.retain(|m| !m.blocks.is_empty());
+                batch.source.checkpoint.records = session.messages.len() as u64;
+                session.session.provenance = batch.source.clone();
+                for (i, message) in session.messages.iter_mut().enumerate() {
+                    message.seq = i as u32 + 1;
+                    message.id = armillary_model::normalized_message_id(
+                        &session.session.id,
+                        None,
+                        &batch.source.key(),
+                        batch.source.generation,
+                        message.seq,
+                    );
+                }
+                stored += session.messages.len();
+                archive.import_batch(&batch).unwrap();
+            }
+        }
+        assert_eq!(stored, 3, "{agent}: user, call and Done");
+        assert_eq!(archive.search("Done", &SearchFilter::default()).unwrap().len(), 1, "{agent}");
+        assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty(), "{agent}");
+        (tmp, data, adapter, archive, env)
+    }
+
+    /// A task that went on between the last import by 0.1.2 and the first by a newer version, and whose
+    /// metadata file was rewritten shorter meanwhile. The new reader sees the tool result at
+    /// seq 3, where 0.1.2 stored the reply. The newer messages must come in, and what 0.1.2
+    /// stored must stay.
+    #[test]
+    fn a_task_that_went_on_during_the_update_gets_its_newer_messages() {
+        for (agent, extension) in [
+            ("cline", "saoudrizwan.claude-dev"),
+            ("roo-code", "rooveterinaryinc.roo-cline"),
+            ("kilo-code", "kilocode.kilo-code"),
+        ] {
+            let (_tmp, data, adapter, archive, env) = a_task_as_0_1_2_left_it(agent, extension);
+            let task = data.join("tasks").join("t1");
+            // The metadata file is rewritten shorter (the pad field is gone).
+            let (meta_name, meta) = match agent {
+                "roo-code" => (
+                    "history_item.json",
+                    r#"{"id":"t1","task":"Read the notes","workspace":"/work","ts":1791816000000,"tokensIn":100,"tokensOut":10}"#,
+                ),
+                _ => (
+                    "task_metadata.json",
+                    r#"{"taskId":"t1","task":"Read the notes","workspace":"/work","timestamp":1791816000000,"tokensIn":100,"tokensOut":10}"#,
+                ),
+            };
+            std::fs::write(task.join(meta_name), meta).unwrap();
+            let api = r#"[
+                {"role":"user","content":"Read the notes","ts":1791816000000},
+                {"role":"assistant","content":[{"type":"text","text":"Reading"},{"type":"tool_use","id":"c1","name":"read_file","input":{"path":"notes.md"}}],"ts":1791816001000},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"quillfern"}],"ts":1791816002000},
+                {"role":"assistant","content":"Done","ts":1791816003000},
+                {"role":"assistant","content":"zephyrwick","ts":1791816004000}
+            ]"#;
+            std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
+
+            let targets = vec![ImportTarget { adapter: adapter.clone(), data_dirs: vec![data.clone()] }];
+            let importer = Importer::new(archive.clone());
+            for _ in 0..2 {
+                importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+                for text in ["Done", "quillfern", "zephyrwick"] {
+                    assert_eq!(archive.search(text, &SearchFilter::default()).unwrap().len(), 1, "{agent}: {text}");
+                }
+                let diagnostics = archive.recent_diagnostics(100).unwrap();
+                assert!(diagnostics.is_empty(), "{agent}: {diagnostics:?}");
+            }
+            assert_eq!(archive.stats().unwrap().messages, 5, "{agent}");
         }
     }
 
