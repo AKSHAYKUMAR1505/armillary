@@ -227,3 +227,102 @@ fn claude_code_document_blocks_keep_references_without_pdf_data() {
     let serialized = serde_json::to_string(&sessions).unwrap();
     assert!(!serialized.contains("JVBERi0xPDFCANARY"), "{serialized}");
 }
+
+#[test]
+fn claude_code_tool_results_drop_only_inline_image_and_document_data() {
+    let adapter = get_builtin_adapter("claude-code").expect("builtin claude-code");
+    let image_data = "AAAA".repeat(512);
+    let pdf_data = "BBBB".repeat(512);
+    let nested_data = "CCCC".repeat(512);
+    let text_document = json!({"type": "document", "source": {
+        "type": "text", "media_type": "text/plain", "data": "Keep this document text."
+    }});
+    let url_image = json!({"type": "image", "source": {
+        "type": "url", "url": "https://example.com/image.png"
+    }});
+    let url_document = json!({"type": "document", "source": {
+        "type": "url", "url": "https://example.com/report.pdf"
+    }});
+    let text_part = json!({"type": "text", "text": "Tool output text."});
+    let other_part = json!({"type": "custom", "source": {
+        "type": "base64", "data": "Keep unrelated data."
+    }});
+    let mixed = json!([
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_data}},
+        text_part,
+        {"type": "document", "title": "Report", "source": {
+            "type": "base64", "media_type": "application/pdf", "data": pdf_data
+        }},
+        text_document,
+        url_image,
+        url_document,
+        other_part,
+        {"type": "document", "source": {"type": "content", "content": [
+            text_part,
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": nested_data}},
+        ]}},
+        {"type": "document", "source": {"type": "content", "content": "Plain inner text."}},
+    ]);
+
+    let assistant = assistant_line(
+        "a1",
+        json!([
+            tool_use("t1", "Read", json!({"file_path": "/tmp/report.pdf"})),
+            tool_use("t2", "Bash", json!({"command": "example"})),
+            tool_use("t3", "Read", json!({"file_path": "/tmp/note.txt"})),
+        ]),
+    );
+    let result = json!({
+        "type": "user", "uuid": "u2", "sessionId": "adp-sess-1",
+        "timestamp": "2026-10-12T14:10:06.000Z",
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": mixed, "is_error": false},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "plain output", "is_error": true},
+            {"type": "tool_result", "tool_use_id": "t3", "content": [text_part]},
+        ]}
+    });
+
+    let dir = tempdir().unwrap();
+    let proj = dir.path().join("projects/app");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("s.jsonl"), format!("{assistant}\n{result}\n")).unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&adapter, dir.path()).unwrap();
+    assert_eq!(sessions.len(), 1);
+
+    let serialized = serde_json::to_string(&sessions).unwrap();
+    assert!(!serialized.contains(&image_data), "inline image data survived in the saved session");
+    assert!(!serialized.contains(&pdf_data), "inline PDF data survived in the saved session");
+    assert!(!serialized.contains(&nested_data), "image data inside a document survived in the saved session");
+
+    let results: BTreeMap<_, _> = sessions[0]
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { call_id, output, is_error } => {
+                Some((call_id.as_str(), (output, *is_error)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    let expected = json!([
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png"}},
+        text_part,
+        {"type": "document", "title": "Report", "source": {
+            "type": "base64", "media_type": "application/pdf"
+        }},
+        text_document,
+        url_image,
+        url_document,
+        other_part,
+        {"type": "document", "source": {"type": "content", "content": [
+            text_part,
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg"}},
+        ]}},
+        {"type": "document", "source": {"type": "content", "content": "Plain inner text."}},
+    ]);
+    assert_eq!(results["t1"], (&expected, Some(false)));
+    assert_eq!(results["t2"], (&json!("plain output"), Some(true)));
+    assert_eq!(results["t3"], (&json!([text_part]), None));
+}
