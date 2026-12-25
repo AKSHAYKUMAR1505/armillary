@@ -121,7 +121,7 @@ const REGISTRY: &[(&str, &str, Reads)] = &[
 pub struct Limits {
     pub thread_rows: u64,
     pub thread_bytes: u64,
-    /// Items looked at and content read in one run.
+    /// Items of changed threads looked at, and content read, in one run.
     pub run_rows: u64,
     pub run_bytes: u64,
     /// Content and threads handed over at once: this, and one thread, is what is in memory.
@@ -297,7 +297,9 @@ impl Reader<'_> {
                 break;
             }
             let source_path = format!("{}#{}", self.relative, path_part(id));
-            let batch = match self.thread(conn, &tables, id, &mut rows) {
+            // Unchanged threads do not count, or those behind them would never have their turn.
+            let mut looked_at = 0;
+            let batch = match self.thread(conn, &tables, id, &mut looked_at) {
                 Ok(None) => continue,
                 Ok(Some(thread)) => {
                     let provenance = shared::make_provenance(
@@ -309,6 +311,7 @@ impl Reader<'_> {
                     if let Some(old) = accepted {
                         batch_of(old, Vec::new())
                     } else {
+                        rows += looked_at;
                         bytes += thread.bytes;
                         part_bytes += thread.bytes;
                         match self.content(conn, thread, &provenance) {
@@ -319,7 +322,10 @@ impl Reader<'_> {
                     }
                 }
                 // This thread is reported, the others are read.
-                Err(e) => self.failed(&source_path, &e),
+                Err(e) => {
+                    rows += looked_at;
+                    self.failed(&source_path, &e)
+                }
             };
             part.push(batch);
             if part.len() >= self.limits.part_threads || part_bytes >= self.limits.part_bytes {
@@ -423,8 +429,8 @@ impl Reader<'_> {
             if thread.bytes > self.limits.thread_bytes {
                 return Err(ReaderError::Limit(format!("thread exceeds {} bytes", self.limits.thread_bytes)));
             }
-            marks.push_str(&json!([item, run, ordinal, kind, status, updated_at, length]).to_string());
             let open = !matches!(run_state, Some(None));
+            marks.push_str(&json!([item, run, ordinal, kind, status, updated_at, length, open]).to_string());
             thread.items.push(Item { id: item, kind, failed: status == "failed", open, updated_at });
         }
         if thread.items.is_empty() {
@@ -723,23 +729,35 @@ fn agent_of(
     }
 }
 
-/// The registry agent of an instance. T3 Code names a new instance after its agent, for example
-/// `acpRegistry_devin`. When the name is that of another agent the instance was changed later, and its
-/// older threads are not from the agent that is set now: unknown.
+/// The registry agent of an instance. T3 Code names a new instance after its label, which is the agent's
+/// name unless the user gives it another, for example `acpRegistry_devin`. When the name is that of another
+/// agent, or has a word that only stands for another one, the instance was changed later, and its older
+/// threads are not from the agent that is set now: unknown.
 fn registry_agent(agent: &str, instance: &str) -> Option<Reads> {
-    let plain = |s: &str| -> String {
-        s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+    /// Words that say nothing about which agent it is.
+    const COMMON: &[&str] =
+        &["acp", "agent", "ai", "build", "cli", "code", "fast", "github", "google", "id", "legacy", "v"];
+    let words = |s: &str| -> BTreeSet<String> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase())
+            .filter(|w| !w.is_empty() && !COMMON.contains(&w.as_str()))
+            .collect()
     };
-    let (_, _, reads) = REGISTRY.iter().find(|(id, _, _)| *id == agent)?;
-    if let Some(slug) = instance.strip_prefix("acpRegistry_") {
-        let numbered = slug.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(['_', '-']);
-        let named = REGISTRY.iter().filter(|(id, name, _)| {
-            [slug, numbered].iter().any(|s| plain(s) == plain(id) || plain(s) == plain(name))
-        });
-        for (id, _, other) in named {
-            if *id != agent && other != reads {
-                return None;
-            }
+    let names = |id: &str, name: &str| -> BTreeSet<String> { words(id).into_iter().chain(words(name)).collect() };
+    let plain = |s: &str| -> String {
+        let letters: String = s.chars().filter(char::is_ascii_alphanumeric).collect();
+        letters.trim_end_matches(|c: char| c.is_ascii_digit()).to_ascii_lowercase()
+    };
+    let (id, name, reads) = REGISTRY.iter().find(|(id, _, _)| *id == agent)?;
+    if let Some(label) = instance.strip_prefix("acpRegistry_") {
+        let is_name = |id: &str, name: &str| [id, name].iter().any(|n| plain(n) == plain(label));
+        if REGISTRY.iter().any(|(id, name, other)| other != reads && is_name(id, name)) {
+            return None;
+        }
+        let own = names(id, name);
+        let label: BTreeSet<String> = words(label).difference(&own).cloned().collect();
+        if REGISTRY.iter().any(|(id, name, other)| other != reads && !names(id, name).is_disjoint(&label)) {
+            return None;
         }
     }
     Some(*reads)
@@ -896,6 +914,20 @@ mod tests {
         assert_eq!(registry_agent("devin", "acpRegistry_devin_2"), Some(Not(Some("devin"))));
         assert_eq!(registry_agent("devin", "work"), Some(Not(Some("devin"))));
         assert_eq!(registry_agent("devin", "acpRegistry_kimi_code"), None);
+        assert_eq!(registry_agent("devin", "acpRegistry_claude"), None);
+        assert_eq!(registry_agent("devin", "acpRegistry_my-Claude_2"), None);
+        assert_eq!(registry_agent("devin", "acpRegistry_copilot"), None);
+        for label in ["grokbuild", "kimicode", "KimiCode2", "factorydroid", "fast-agent", "fast_agent_2"] {
+            assert_eq!(registry_agent("devin", &format!("acpRegistry_{label}")), None, "{label}");
+        }
+        assert_eq!(registry_agent("devin", "acpRegistry_devin_fast_build"), Some(Not(Some("devin"))));
+        assert_eq!(registry_agent("grok-build", "acpRegistry_grok_build"), Some(Not(Some("grok-build-cli"))));
+        // Every agent under the name it gets by itself.
+        for (id, name, reads) in REGISTRY {
+            for label in [id.to_string(), name.replace(' ', "_"), format!("{name} 2")] {
+                assert_eq!(registry_agent(id, &format!("acpRegistry_{label}")), Some(*reads), "{id} as {label}");
+            }
+        }
         assert_eq!(registry_agent("something-new", "acpRegistry_something_new"), None);
     }
 }
