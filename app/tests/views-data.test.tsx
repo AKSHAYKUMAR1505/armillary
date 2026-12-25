@@ -3,7 +3,7 @@
  * the Rust core: Orrery, Field Guide, Switchboard, Almanac (plus its date picker) and Launchpad.
  * With a core there is no mock data anywhere and errors are shown, not hidden.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -739,6 +739,72 @@ describe("Home-relative paths", () => {
     expect(screen.getByTestId("terminal-cwd").textContent).not.toContain("/tmp/demo-home");
     // the logic still uses the absolute folder
     expect(callsOf("pty_open")[0].cwd).toBe(`${HOME}/work/same`);
+  });
+
+  it("the Launchpad keeps a project that is clicked the moment its chip appears", async () => {
+    let answer!: () => void;
+    const drawn = new Promise<void>((resolve) => (answer = resolve));
+    homeCore((command) => {
+      if (command === "agents_list") return [agent(1, { id: "claude", name: "Claude Code", kind: "cli", installed: true })];
+      if (command === "sessions_query") {
+        const items = [
+          session(sid(1), { project_root: "/srv/first" }),
+          session(sid(2), { project_root: "/srv/second" }),
+        ];
+        return drawn.then(() => ({ items, total: 2, limit: 200, offset: 0 }));
+      }
+      return null;
+    });
+    // A clock that jumps 10 ms at every look: React then takes a break after each step, as on a slow computer, and
+    // the click lands after the chips are drawn and before the effects of that drawing have run.
+    let clock = performance.now();
+    const slow = vi.spyOn(performance, "now").mockImplementation(() => (clock += 10));
+    onTestFinished(() => slow.mockRestore());
+    const { container } = render(<Launchpad />);
+    const clicked = new Promise<void>((resolve) => {
+      const observer = new MutationObserver(() => {
+        const chip = [...container.querySelectorAll("button")].find((b) => b.textContent === "second");
+        if (!chip) return;
+        observer.disconnect();
+        chip.click();
+        resolve();
+      });
+      observer.observe(container, { childList: true, subtree: true });
+      onTestFinished(() => observer.disconnect());
+    });
+    // Outside act, so that React draws and runs effects in its own time, as it does in the app.
+    answer();
+    await clicked;
+    await waitFor(() => expect(screen.getByRole("button", { name: "Launch Claude Code" })).toBeEnabled());
+    // Everything React still had to do for that drawing is done after this.
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+    expect(screen.getByLabelText("Project folder")).toHaveValue("/srv/second");
+  });
+
+  it("the Launchpad keeps a recent launch that is picked before the agents are listed", async () => {
+    localStorage.setItem(
+      "armillary:recent_launches",
+      JSON.stringify([{ id: "launch-1", agentId: "aider", agentName: "Aider", family: "other", projectFolder: "/srv/recent", timestamp: 1 }])
+    );
+    onTestFinished(() => localStorage.removeItem("armillary:recent_launches"));
+    let list!: () => void;
+    const asked = new Promise<void>((resolve) => (list = resolve));
+    homeCore((command) => {
+      if (command === "agents_list") {
+        const agents = [
+          agent(1, { id: "codex", name: "Codex", kind: "cli", installed: true }),
+          agent(2, { id: "aider", name: "Aider", kind: "cli", installed: true }),
+        ];
+        return asked.then(() => agents);
+      }
+      if (command === "sessions_query") return { items: [], total: 0, limit: 200, offset: 0 };
+      return null;
+    });
+    render(<Launchpad />);
+    fireEvent.click(within(await screen.findByTestId("recent-launches-list")).getByRole("button"));
+    await act(async () => list());
+    expect(await screen.findByRole("button", { name: "Launch Aider" })).toBeEnabled();
+    expect(screen.getByLabelText("Project folder")).toHaveValue("/srv/recent");
   });
 });
 
