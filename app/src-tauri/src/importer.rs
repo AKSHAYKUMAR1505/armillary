@@ -750,7 +750,8 @@ impl Importer {
         if every_agent_ran && !self.cancelled() {
             let mut seen: std::collections::HashSet<String> = seen.into_iter().collect();
             let notices = self.archive.recent_diagnostics_keeping(1, "limit").map_err(|e| e.to_string())?;
-            seen.extend(notices.into_iter().filter(|d| not_read(d)).map(|d| d.source_key));
+            // Only a size notice names its file; the list can begin with a newer one of another kind.
+            seen.extend(notices.into_iter().filter(|d| d.code == "limit" && not_read(d)).map(|d| d.source_key));
             let _ = self.archive.retain_diagnostics_with_code("limit", &seen);
         }
         event("", "finished", summary.sessions, total_known, None, Vec::new());
