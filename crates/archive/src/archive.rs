@@ -1190,6 +1190,13 @@ fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUs
         // to from_observations so a changed count for the same id is refused.
         let accepted: BTreeSet<_> = observations.iter().map(|o| &o.event_id).collect();
         if part.iter().any(|o| !accepted.contains(&o.event_id)) {
+            // If the part repeats the earlier total, keep that event at the
+            // end. Preserve the repeat for the usual conflict check.
+            if let Some(index) =
+                last.and_then(|last| part.iter().position(|o| o.event_id == last.event_id))
+            {
+                observations.push(part.remove(index));
+            }
             std::mem::swap(&mut observations, &mut part);
         }
     }
