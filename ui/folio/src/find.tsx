@@ -42,7 +42,7 @@ export const keys = {
   unitPrefix: (blockIndex: number) => `k-${blockIndex}`,
   title: (blockIndex: number) => `t-${blockIndex}`,
   note: (name: string, seq: number, part: string, extra = "") => `n-${name}-${seq}-${part}${extra}`,
-  diff: (seq: number, edit: number, line: number) => `d-${seq}-${edit}-${line}`,
+  diff: (seq: number | string, edit: number, line: number) => `d-${seq}-${edit}-${line}`,
 };
 
 function inlineUnits(nodes: Inline[], base: string, blockIndex: number, out: Unit[]): void {
@@ -108,7 +108,7 @@ function noteUnits(note: MarginalNote, blockIndex: number, out: Unit[]): void {
   });
   note.edits.forEach((edit, editIndex) => {
     edit.lines.forEach((line, lineIndex) => {
-      out.push({ key: keys.diff(note.seq, editIndex, lineIndex), text: line.text, blockIndex });
+      out.push({ key: keys.diff(note.id, editIndex, lineIndex), text: line.text, blockIndex });
     });
   });
 }

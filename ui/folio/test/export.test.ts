@@ -26,6 +26,14 @@ describe("session duration", () => {
 });
 
 describe("export to Markdown", () => {
+  it("exports a long first line once even when the reader shortens its heading", () => {
+    const first = "Please review " + "the next section ".repeat(6) + "before publishing";
+    const text = first + "\n\nKeep the examples.";
+    const out = exportMarkdown({ ...refactor, messages: [{ ...refactor.messages[0], text }], toolCalls: [] });
+    expect(out).toContain(`## ${first}\n\nKeep the examples.`);
+    expect(out.match(/before publishing/g)).toHaveLength(1);
+  });
+
   it("writes prompts as headings and replies as body text", () => {
     const out = exportMarkdown(refactor);
     expect(out).toContain("## Split `src/payments.ts` into an adapter");
