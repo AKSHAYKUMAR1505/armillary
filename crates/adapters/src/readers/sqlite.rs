@@ -90,9 +90,7 @@ pub fn open_sqlite_snapshot(
         if !stable {
             continue;
         }
-        let temp = tempfile::Builder::new()
-            .prefix("armillary-sqlite-")
-            .tempdir()?;
+        let temp = private_folder()?;
         let db = temp.path().join("snapshot.db");
         for (suffix, bytes) in ["", "-wal", "-shm"].iter().zip(&captured) {
             if let Some(b) = bytes {
@@ -108,13 +106,7 @@ pub fn open_sqlite_snapshot(
                 options.open(&p)?.write_all(&b.bytes)?;
             }
         }
-        let conn = Connection::open_with_flags(
-            file_uri(&db),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-        )
-        .map_err(|e| ReaderError::Parse(format!("SQLite snapshot: {e}")))?;
-        conn.pragma_update(None, "query_only", true)
-            .map_err(|e| ReaderError::Parse(e.to_string()))?;
+        let conn = open_private(&db)?;
         check_tables(&conn).map_err(|e| ReaderError::Parse(format!("SQLite database is damaged: {e}")))?;
 
         let main = captured[0].as_ref().unwrap();
@@ -141,6 +133,142 @@ pub fn open_sqlite_snapshot(
     ))
 }
 
+/// A folder that only this user can open, whatever the umask is.
+fn private_folder() -> std::io::Result<tempfile::TempDir> {
+    let mut folder = tempfile::Builder::new();
+    #[cfg(unix)]
+    folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    folder.prefix("armillary-sqlite-").tempdir()
+}
+
+fn open_private(db: &Path) -> Result<Connection, ReaderError> {
+    let conn = Connection::open_with_flags(
+        file_uri(db),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|e| ReaderError::Parse(format!("SQLite snapshot: {e}")))?;
+    conn.pragma_update(None, "query_only", true)
+        .map_err(|e| ReaderError::Parse(e.to_string()))?;
+    Ok(conn)
+}
+
+/// A private copy of a database that may be large and in use.
+pub struct LiveSnapshot {
+    // Before the folder, so that SQLite closes its files first.
+    pub conn: Connection,
+    /// Byte length of the main database file as captured.
+    pub main_len: u64,
+    _temp: tempfile::TempDir,
+}
+
+/// Open a private copy of a database of any size that its app may be writing to. On APFS the copy is
+/// a clone: it takes no time and no space, and nothing is read before a query asks for it. Where a
+/// clone is not possible the file is read whole as by `open_sqlite_snapshot`, with its size limit;
+/// gigabytes are never copied.
+///
+/// Unlike `open_sqlite_snapshot` this does not check the tables. The caller checks those it reads.
+pub fn open_live_sqlite(boundary: &ReadBoundary, path: &Path) -> Result<LiveSnapshot, ReaderError> {
+    #[cfg(target_os = "macos")]
+    if let Some(snapshot) = clone_live(boundary, path, &mut || {})? {
+        return Ok(snapshot);
+    }
+    let SqliteSnapshot { conn, main_len, _temp, .. } = open_sqlite_snapshot(boundary, path)?;
+    Ok(LiveSnapshot { conn, main_len, _temp })
+}
+
+/// How often a clone is tried again when a checkpoint of the app came in between, and the longest
+/// wait before the next try. All tries together take less than two seconds.
+#[cfg(target_os = "macos")]
+const CLONE_TRIES: u32 = 24;
+#[cfg(target_os = "macos")]
+const CLONE_WAIT_MS: u64 = 80;
+
+/// Clone the database and its write-ahead log so that both belong together, or `None` where the file
+/// system cannot clone.
+///
+/// The order matters. In WAL mode the app only appends to the log, until a checkpoint copies the log
+/// into the main file; only after a complete checkpoint may the log start over. So the main file is
+/// cloned first and the log second, and the pair is taken only if the main file is the same file with
+/// the same size and time of change before the first and after the second clone:
+/// - No checkpoint wrote to the main file in between, so the log cannot have started over with
+///   content that this copy of the main file lacks.
+/// - Commits appended in between are only more log. SQLite drops an unfinished one at its end, because
+///   its checksums or its commit record are missing.
+/// - A checkpoint that was half done before the first clone is harmless: the log still has every page.
+///
+/// So a log that grows does not need another try, and an app that never stops writing cannot keep
+/// this from succeeding. The shared memory file is not cloned; SQLite builds it from the log.
+///
+/// `between` runs between the two clones, for the tests.
+#[cfg(target_os = "macos")]
+fn clone_live(
+    boundary: &ReadBoundary,
+    path: &Path,
+    between: &mut dyn FnMut(),
+) -> Result<Option<LiveSnapshot>, ReaderError> {
+    // The boundary refuses a link that leads out of the approved folders. For one that stays inside,
+    // SQLite keeps the log beside the file it leads to.
+    let path = &boundary.open(path).and_then(|_| Ok(path.canonicalize()?))?;
+    let companion = |suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    let (wal, journal) = (companion("-wal"), companion("-journal"));
+    for attempt in 0..CLONE_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis((u64::from(attempt) * 10).min(CLONE_WAIT_MS)));
+        }
+        let temp = private_folder()?;
+        let db = temp.path().join("snapshot.db");
+        let main = boundary.open(path)?;
+        let before = (main.file_identity.clone(), main.metadata.len(), main.metadata.modified()?);
+        if !clone_file(&main.file, &db)? {
+            return Ok(None);
+        }
+        between();
+        match boundary.open(&wal) {
+            Ok(log) => {
+                if !clone_file(&log.file, &temp.path().join("snapshot.db-wal"))? {
+                    return Ok(None);
+                }
+            }
+            Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // A database in the older rollback mode is changed in place while this file exists.
+        let in_place = fs::symlink_metadata(&journal).is_ok_and(|m| m.len() > 0);
+        let after = match boundary.open(path) {
+            Ok(f) => (f.file_identity, f.metadata.len(), f.metadata.modified()?),
+            Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if in_place || before != after || fs::metadata(&db)?.len() != before.1 {
+            continue;
+        }
+        return Ok(Some(LiveSnapshot { conn: open_private(&db)?, main_len: before.1, _temp: temp }));
+    }
+    Err(ReaderError::Changed("SQLite source changed during snapshot; retry".into()))
+}
+
+/// Clone an open file to a path that does not exist yet. False where that is not supported.
+#[cfg(target_os = "macos")]
+fn clone_file(source: &fs::File, target: &Path) -> Result<bool, ReaderError> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt, unix::fs::PermissionsExt};
+    let name = std::ffi::CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| ReaderError::Boundary("NUL in path".into()))?;
+    // SAFETY: the descriptor stays open for the call and the absolute target path is NUL-terminated.
+    if unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOTSUP | libc::EXDEV | libc::ENOSYS) => Ok(false),
+            _ => Err(error.into()),
+        };
+    }
+    fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
+    Ok(true)
+}
+
 /// A damaged database can still give a part of its rows, which must not pass for the whole history. Virtual
 /// tables are left out: they can need a module that only their app has.
 fn check_tables(conn: &Connection) -> Result<(), String> {
@@ -149,12 +277,14 @@ fn check_tables(conn: &Connection) -> Result<(), String> {
         let names = tables.query_map([], |r| r.get(0))?.collect();
         names
     };
-    for table in find().map_err(|e| e.to_string())? {
-        let sql = format!("PRAGMA quick_check('{}')", table.replace('\'', "''"));
-        let found: String = conn.query_row(&sql, [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if found != "ok" {
-            return Err(format!("table {table} cannot be read"));
-        }
+    find().map_err(|e| e.to_string())?.iter().try_for_each(|table| check_table(conn, table))
+}
+
+pub(crate) fn check_table(conn: &Connection, table: &str) -> Result<(), String> {
+    let sql = format!("PRAGMA quick_check('{}')", table.replace('\'', "''"));
+    let found: String = conn.query_row(&sql, [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if found != "ok" {
+        return Err(format!("table {table} cannot be read"));
     }
     Ok(())
 }
@@ -221,4 +351,74 @@ pub fn read_sqlite_bounded(
     }
     let len = out.len() as u64;
     Ok((out, snapshot.file_identity, len, snapshot.checksum))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod live_tests {
+    use super::*;
+
+    fn count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM a", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Between the two clones the app writes everything into the main file and starts its log over. The
+    /// old main file and the new log do not belong together; the pair must not be taken.
+    #[test]
+    fn a_checkpoint_between_the_clones_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        let app = Connection::open(&path).unwrap();
+        app.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE a(x); CREATE TABLE b(x);
+             INSERT INTO a VALUES(1); INSERT INTO b VALUES(1);",
+        )
+        .unwrap();
+        let boundary = ReadBoundary::new(&[dir.path().to_path_buf()]).unwrap();
+        let mut calls = 0;
+        let mut between = || {
+            calls += 1;
+            if calls <= 3 {
+                app.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE);
+                     BEGIN; INSERT INTO a VALUES(2); INSERT INTO b VALUES(2); COMMIT;",
+                )
+                .unwrap();
+            }
+        };
+        let snapshot = clone_live(&boundary, &path, &mut between).unwrap().expect("this volume can clone");
+        assert_eq!(count(&snapshot.conn), 4);
+        assert_eq!(snapshot.conn.query_row("SELECT count(*) FROM b", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        drop(snapshot);
+        assert_eq!(calls, 4, "three pairs were refused");
+
+        // A log that only grows needs no other try.
+        let mut calls = 0;
+        let mut grow = || {
+            calls += 1;
+            app.execute_batch("INSERT INTO a VALUES(3)").unwrap();
+        };
+        clone_live(&boundary, &path, &mut grow).unwrap().unwrap();
+        assert_eq!(calls, 1);
+
+        // An app that never leaves the file alone ends in an error and not in a wrong copy.
+        let mut always = || app.execute_batch("INSERT INTO a VALUES(4); PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert!(matches!(clone_live(&boundary, &path, &mut always), Err(ReaderError::Changed(_))));
+    }
+
+    #[test]
+    fn a_copy_is_private_and_goes_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.db");
+        Connection::open(&path).unwrap().execute_batch("CREATE TABLE a(x)").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let boundary = ReadBoundary::new(&[dir.path().to_path_buf()]).unwrap();
+        let snapshot = clone_live(&boundary, &path, &mut || {}).unwrap().unwrap();
+        let folder = snapshot._temp.path().to_path_buf();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&folder), mode(&folder.join("snapshot.db"))), (0o700, 0o600));
+        assert!(snapshot.conn.execute_batch("INSERT INTO a VALUES(1)").is_err(), "read only");
+        drop(snapshot);
+        assert!(!folder.exists());
+    }
 }

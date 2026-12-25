@@ -138,6 +138,28 @@ impl AdapterEngine {
             &files.into_iter().collect::<Vec<_>>(),
         )
     }
+    /// `source_batches` for an importer that keeps what it has. The batches come in parts, so that a
+    /// large history is never in memory whole; `take` returns false to end the reading. `known` gives
+    /// the accepted provenance of a source key. A module that can tell from it that a source did not
+    /// change gives a complete batch with that checkpoint and no sessions instead of reading it again.
+    pub fn source_batches_in_parts(
+        adapter: &AdapterDef,
+        source: &HistorySourceDef,
+        context: &SourceContext,
+        env: &dyn crate::env::Environment,
+        known: &dyn Fn(&str) -> Option<SourceProvenance>,
+        take: &mut dyn FnMut(Vec<ImportBatch>) -> bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if source.module.as_deref() == Some("t3-code") {
+            adapter.validate()?;
+            let boundary = ReadBoundary::new(&context.approved_roots)?;
+            let root = Path::new(&context.store.canonical_root).canonicalize()?;
+            crate::modules::t3_code::read_batches(adapter, source, context, &boundary, &root, known, take);
+        } else {
+            take(Self::source_batches(adapter, source, context, env)?);
+        }
+        Ok(())
+    }
     /// Production callers pass the already-discovered manifest for ONE source.
     /// No global extension scan is ever used. All manifest reads use the supplied boundary.
     pub fn read_manifest(

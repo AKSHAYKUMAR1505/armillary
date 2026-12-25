@@ -1,499 +1,171 @@
 #!/usr/bin/env python3
-"""Regenerate the synthetic T3 Code fixture database at fixtures/t3-code/userdata/statev2.sqlite.
+"""Write the synthetic T3 Code data folder at fixtures/t3-code/userdata again.
 
-All names, paths, titles and message texts are invented. The schema follows
-apps/server/src/persistence/Migrations/055_OrchestrationV2.ts and
-OrchestrationV2/Foundation.ts from https://github.com/pingdotgg/t3code (MIT).
+All names, paths, titles and message texts are invented, and so is the key in settings.json, which
+must never turn up in the archive. The tables follow, in https://github.com/pingdotgg/t3code (MIT),
+apps/server/src/persistence/Migrations/055_OrchestrationV2.ts and OrchestrationV2/Foundation.ts, the
+payloads packages/contracts/src/orchestrationV2.ts, and settings.json
+packages/contracts/src/acpRegistry.ts.
 
 Usage: python3 fixtures/t3-code/make_fixture.py
 """
 import json
 import os
 import sqlite3
-import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(HERE, "userdata", "statev2.sqlite")
+USERDATA = os.path.join(HERE, "userdata")
 
 SCHEMA = """
 CREATE TABLE projection_projects (
-    project_id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    workspace_root TEXT NOT NULL,
-    default_model TEXT,
-    scripts_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    deleted_at TEXT
+    project_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_root TEXT NOT NULL,
+    default_model TEXT, scripts_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
 );
-
 CREATE TABLE orchestration_v2_projection_threads (
-    thread_id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL,
-    title TEXT NOT NULL,
-    default_provider TEXT NOT NULL,
-    runtime_mode TEXT NOT NULL,
-    interaction_mode TEXT NOT NULL,
-    active_provider_thread_id TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    archived_at TEXT,
-    deleted_at TEXT,
-    payload_json TEXT NOT NULL,
-    provider_instance_id TEXT
+    thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+    default_provider TEXT NOT NULL, runtime_mode TEXT NOT NULL, interaction_mode TEXT NOT NULL,
+    active_provider_thread_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL, provider_instance_id TEXT
 );
-
 CREATE TABLE orchestration_v2_projection_provider_threads (
-    provider_thread_id TEXT PRIMARY KEY,
-    thread_id TEXT,
-    owner_node_id TEXT,
-    provider TEXT NOT NULL,
-    provider_session_id TEXT,
-    status TEXT NOT NULL,
-    first_run_ordinal INTEGER,
-    last_run_ordinal INTEGER,
-    updated_at TEXT NOT NULL,
-    payload_json TEXT NOT NULL,
-    driver TEXT,
-    provider_instance_id TEXT
+    provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, owner_node_id TEXT, provider TEXT NOT NULL,
+    provider_session_id TEXT, status TEXT NOT NULL, first_run_ordinal INTEGER, last_run_ordinal INTEGER,
+    updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, driver TEXT, provider_instance_id TEXT
 );
-
 CREATE TABLE orchestration_v2_projection_runs (
-    run_id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    provider TEXT NOT NULL,
-    provider_thread_id TEXT,
-    status TEXT NOT NULL,
-    requested_at TEXT NOT NULL,
-    completed_at TEXT,
-    payload_json TEXT NOT NULL,
-    provider_instance_id TEXT
+    run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, provider TEXT NOT NULL,
+    provider_thread_id TEXT, status TEXT NOT NULL, requested_at TEXT NOT NULL, completed_at TEXT,
+    payload_json TEXT NOT NULL, provider_instance_id TEXT
 );
-
 CREATE TABLE orchestration_v2_projection_turn_items (
-    turn_item_id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL,
-    run_id TEXT,
-    node_id TEXT,
-    provider_thread_id TEXT,
-    provider_turn_id TEXT,
-    parent_item_id TEXT,
-    ordinal INTEGER NOT NULL,
-    type TEXT NOT NULL,
-    status TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    payload_json TEXT NOT NULL
+    turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, node_id TEXT,
+    provider_thread_id TEXT, provider_turn_id TEXT, parent_item_id TEXT, ordinal INTEGER NOT NULL,
+    type TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL
 );
+CREATE INDEX orchestration_v2_projection_provider_threads_thread_idx
+    ON orchestration_v2_projection_provider_threads (thread_id);
+CREATE INDEX orchestration_v2_projection_runs_thread_ordinal_idx
+    ON orchestration_v2_projection_runs (thread_id, ordinal);
+CREATE INDEX orchestration_v2_projection_turn_items_thread_ordinal_idx
+    ON orchestration_v2_projection_turn_items (thread_id, ordinal, turn_item_id);
 """
 
-
-def thread_payload(provider_instance_id, model):
-    return json.dumps({
-        "id": "thread-1",
-        "projectId": "proj-1",
-        "title": "Fix the login redirect",
-        "providerInstanceId": provider_instance_id,
-        "modelSelection": model,
-        "runtimeMode": "full-access",
-        "interactionMode": "default",
-        "createdAt": "2026-10-12T09:00:00Z",
-        "updatedAt": "2026-10-12T10:30:00Z",
-        "deletedAt": None,
-    })
-
-
-def provider_thread_payload(driver, provider_instance_id, native_id):
-    return json.dumps({
-        "id": "pt-1",
-        "driver": driver,
-        "providerInstanceId": provider_instance_id,
-        "providerSessionId": None,
-        "appThreadId": "thread-1",
-        "ownerNodeId": None,
-        "nativeThreadRef": {
-            "driver": driver,
-            "nativeId": native_id,
-            "strength": "strong",
+# A registry agent is named only here: the database has the instance id and "acpRegistry".
+SETTINGS = {
+    "providerInstances": {
+        "acpRegistry_devin": {
+            "driver": "acpRegistry",
+            "displayName": "Devin",
+            "environment": [{"name": "INVENTED_API_KEY", "value": "invented-secret-value", "sensitive": True}],
+            "config": {"source": "registry", "agentId": "devin"},
         },
-        "nativeConversationHeadRef": None,
-        "status": "idle",
-        "firstRunOrdinal": 1,
-        "lastRunOrdinal": 1,
-        "handoffIds": [],
-        "forkedFrom": None,
-        "createdAt": "2026-10-12T09:00:00Z",
-        "updatedAt": "2026-10-12T10:30:00Z",
-    })
+        "acpRegistry_factory_droid": {
+            "driver": "acpRegistry",
+            "displayName": "Factory Droid",
+            "config": {"agentId": "factory-droid"},
+        },
+    }
+}
 
 
-def run_payload(model):
-    return json.dumps({
-        "id": "run-1",
-        "threadId": "thread-1",
-        "ordinal": 1,
-        "providerInstanceId": "devin",
-        "modelSelection": model,
-        "providerThreadId": "pt-1",
-        "userMessageId": "msg-1",
-        "rootNodeId": "node-1",
-        "activeAttemptId": None,
-        "status": "completed",
-        "requestedAt": "2026-10-12T09:00:00Z",
-        "startedAt": "2026-10-12T09:00:05Z",
-        "completedAt": "2026-10-12T10:30:00Z",
-        "checkpointId": None,
-        "contextHandoffId": None,
-    })
-
-
-def main():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    if os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
-    conn = sqlite3.connect(DB_PATH)
-    conn.executescript(SCHEMA)
-
-    # Project
-    conn.execute(
-        "INSERT INTO projection_projects VALUES (?,?,?,?,?,?,?,?)",
-        (
-            "proj-1",
-            "web-app",
-            "/Users/developer/code/web-app",
-            None,
-            "[]",
-            "2026-10-01T00:00:00Z",
-            "2026-10-12T10:30:00Z",
-            None,
-        ),
-    )
-
-    # Thread 1: Devin (acpRegistry) -- IMPORTED (Armillary has no Devin history importer)
+def add_thread(conn, number, title, driver, instance, model, items, deleted_at=None):
+    thread, run, agent_thread = f"thread-{number}", f"run-{number}", f"pt-{number}"
+    created, updated = f"2026-10-1{number}T09:00:00.000Z", f"2026-10-1{number}T10:30:00.000Z"
+    selection = {"instanceId": instance, "model": model}
     conn.execute(
         "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            "thread-1",
-            "proj-1",
-            "Fix the login redirect",
-            "acpRegistry",
-            "full-access",
-            "default",
-            "pt-1",
-            "2026-10-12T09:00:00Z",
-            "2026-10-12T10:30:00Z",
-            None,
-            None,
-            thread_payload("devin", "devin-2.0"),
-            "devin",
-        ),
+        (thread, "proj-1", title, driver, "full-access", "default", agent_thread, created, updated, None,
+         deleted_at, json.dumps({
+             "id": thread, "createdBy": "user", "creationSource": "web", "projectId": "proj-1",
+             "title": title, "providerInstanceId": instance, "modelSelection": selection,
+             "runtimeMode": "full-access", "interactionMode": "default", "branch": None,
+             "worktreePath": None, "activeProviderThreadId": agent_thread, "historyOrigin": "native",
+             "lineage": {"parentThreadId": None, "relationshipToParent": None, "rootThreadId": thread},
+             "forkedFrom": None, "createdAt": created, "updatedAt": updated, "archivedAt": None,
+             "deletedAt": deleted_at,
+         }), instance),
     )
     conn.execute(
         "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            "pt-1",
-            "thread-1",
-            None,
-            "acpRegistry",
-            None,
-            "idle",
-            1,
-            1,
-            "2026-10-12T10:30:00Z",
-            provider_thread_payload("acpRegistry", "devin", "devin-session-abc123"),
-            "acpRegistry",
-            "devin",
-        ),
+        (agent_thread, thread, None, driver, None, "idle", 1, 1, updated, json.dumps({
+            "id": agent_thread, "driver": driver, "providerInstanceId": instance, "providerSessionId": None,
+            "appThreadId": thread, "ownerNodeId": None,
+            "nativeThreadRef": {"driver": driver, "nativeId": f"native-{number}", "strength": "strong"},
+            "status": "idle", "createdAt": created, "updatedAt": updated,
+        }), driver, instance),
     )
     conn.execute(
         "INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (
-            "run-1",
-            "thread-1",
-            1,
-            "acpRegistry",
-            "pt-1",
-            "completed",
-            "2026-10-12T09:00:00Z",
-            "2026-10-12T10:30:00Z",
-            run_payload("devin-2.0"),
-            "devin",
-        ),
+        (run, thread, 1, driver, agent_thread, "completed", created, updated, json.dumps({
+            "id": run, "threadId": thread, "ordinal": 1, "providerInstanceId": instance,
+            "modelSelection": selection, "providerThreadId": agent_thread, "status": "completed",
+            "requestedAt": created, "startedAt": created, "completedAt": updated,
+        }), instance),
     )
-
-    # Turn items for thread-1: a user message, an assistant message with a tool call,
-    # and a reasoning item that must NOT be imported.
-    items = [
-        (
-            "item-1",
-            "thread-1",
-            "run-1",
-            "node-1",
-            "pt-1",
-            None,
-            None,
-            1,
-            "user_message",
-            "completed",
-            "2026-10-12T09:00:00Z",
-            json.dumps({
-                "id": "item-1",
-                "threadId": "thread-1",
-                "runId": "run-1",
-                "nodeId": "node-1",
-                "ordinal": 1,
-                "status": "completed",
-                "type": "user_message",
-                "messageId": "msg-1",
-                "text": "The login page redirects to a 404 after sign-in. Fix it.",
-                "inputIntent": "turn_start",
-                "attachments": [],
-            }),
-        ),
-        (
-            "item-2",
-            "thread-1",
-            "run-1",
-            "node-2",
-            "pt-1",
-            None,
-            "item-1",
-            2,
-            "assistant_message",
-            "completed",
-            "2026-10-12T09:05:00Z",
-            json.dumps({
-                "id": "item-2",
-                "threadId": "thread-1",
-                "runId": "run-1",
-                "nodeId": "node-2",
-                "ordinal": 2,
-                "status": "completed",
-                "type": "assistant_message",
-                "messageId": "msg-2",
-                "text": "I will check the auth callback route.",
-                "streaming": False,
-            }),
-        ),
-        (
-            "item-3",
-            "thread-1",
-            "run-1",
-            "node-3",
-            "pt-1",
-            None,
-            "item-2",
-            3,
-            "reasoning",
-            "completed",
-            "2026-10-12T09:06:00Z",
-            json.dumps({
-                "id": "item-3",
-                "threadId": "thread-1",
-                "runId": "run-1",
-                "nodeId": "node-3",
-                "ordinal": 3,
-                "status": "completed",
-                "type": "reasoning",
-                "text": "The callback URL might be misconfigured in the OAuth provider settings.",
-                "streaming": False,
-            }),
-        ),
-        (
-            "item-4",
-            "thread-1",
-            "run-1",
-            "node-4",
-            "pt-1",
-            None,
-            "item-2",
-            4,
-            "command_execution",
-            "completed",
-            "2026-10-12T09:10:00Z",
-            json.dumps({
-                "id": "item-4",
-                "threadId": "thread-1",
-                "runId": "run-1",
-                "nodeId": "node-4",
-                "ordinal": 4,
-                "status": "completed",
-                "type": "command_execution",
-                "input": "cat src/auth/callback.ts",
-                "description": "Read the auth callback route",
-                "output": "export function callback() { return redirect('/dashboard'); }",
-                "exitCode": 0,
-            }),
-        ),
-        (
-            "item-5",
-            "thread-1",
-            "run-1",
-            "node-5",
-            "pt-1",
-            None,
-            "item-2",
-            5,
-            "file_change",
-            "completed",
-            "2026-10-12T09:30:00Z",
-            json.dumps({
-                "id": "item-5",
-                "threadId": "thread-1",
-                "runId": "run-1",
-                "nodeId": "node-5",
-                "ordinal": 5,
-                "status": "completed",
-                "type": "file_change",
-                "fileName": "src/auth/callback.ts",
-                "operation": "edit",
-                "additions": 3,
-                "deletions": 1,
-            }),
-        ),
-        (
-            "item-6",
-            "thread-1",
-            "run-1",
-            "node-6",
-            "pt-1",
-            None,
-            "item-2",
-            6,
-            "assistant_message",
-            "completed",
-            "2026-10-12T10:30:00Z",
-            json.dumps({
-                "id": "item-6",
-                "threadId": "thread-1",
-                "runId": "run-1",
-                "nodeId": "node-6",
-                "ordinal": 6,
-                "status": "completed",
-                "type": "assistant_message",
-                "messageId": "msg-3",
-                "text": "Fixed. The callback was redirecting to a route that did not exist.",
-                "streaming": False,
-            }),
-        ),
-    ]
-    for item in items:
+    for ordinal, (minute, kind, content) in enumerate(items, 1):
+        item = f"item-{number}-{ordinal}"
+        at = f"2026-10-1{number}T{9 + minute // 60:02}:{minute % 60:02}:00.000Z"
         conn.execute(
             "INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            item,
+            (item, thread, run, f"node-{ordinal}", agent_thread, None, None, ordinal, kind, "completed", at,
+             json.dumps({
+                 "id": item, "threadId": thread, "runId": run, "nodeId": f"node-{ordinal}",
+                 "providerThreadId": agent_thread, "providerTurnId": None, "nativeItemRef": None,
+                 "parentItemId": None, "ordinal": ordinal, "status": "completed", "title": None,
+                 "startedAt": at, "completedAt": at, "updatedAt": at, "type": kind, **content,
+             })),
         )
 
-    # Thread 2: Claude Code (claudeAgent) -- SKIPPED (Armillary imports claude-code itself)
-    conn.execute(
-        "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            "thread-2",
-            "proj-1",
-            "Refactor the API layer",
-            "claudeAgent",
-            "full-access",
-            "default",
-            "pt-2",
-            "2026-10-11T14:00:00Z",
-            "2026-10-11T16:00:00Z",
-            None,
-            None,
-            json.dumps({
-                "id": "thread-2",
-                "projectId": "proj-1",
-                "title": "Refactor the API layer",
-                "providerInstanceId": "claudeAgent",
-                "modelSelection": "claude-sonnet-4-5",
-                "runtimeMode": "full-access",
-                "interactionMode": "default",
-                "createdAt": "2026-10-11T14:00:00Z",
-                "updatedAt": "2026-10-11T16:00:00Z",
-                "deletedAt": None,
-            }),
-            "claudeAgent",
-        ),
-    )
-    conn.execute(
-        "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            "pt-2",
-            "thread-2",
-            None,
-            "claudeAgent",
-            None,
-            "idle",
-            1,
-            1,
-            "2026-10-11T16:00:00Z",
-            provider_thread_payload("claudeAgent", "claudeAgent", "claude-session-xyz"),
-            "claudeAgent",
-            "claudeAgent",
-        ),
-    )
-    conn.execute(
-        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            "item-7",
-            "thread-2",
-            "run-2",
-            "node-7",
-            "pt-2",
-            None,
-            None,
-            1,
-            "user_message",
-            "completed",
-            "2026-10-11T14:00:00Z",
-            json.dumps({
-                "id": "item-7",
-                "threadId": "thread-2",
-                "runId": "run-2",
-                "nodeId": "node-7",
-                "ordinal": 1,
-                "status": "completed",
-                "type": "user_message",
-                "messageId": "msg-4",
-                "text": "Refactor the API layer to use the new router.",
-                "inputIntent": "turn_start",
-                "attachments": [],
-            }),
-        ),
-    )
 
-    # Thread 3: deleted thread -- SKIPPED (deleted_at is set)
-    conn.execute(
-        "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            "thread-3",
-            "proj-1",
-            "Deleted thread",
-            "acpRegistry",
-            "full-access",
-            "default",
-            None,
-            "2026-10-10T10:00:00Z",
-            "2026-10-10T11:00:00Z",
-            None,
-            "2026-10-10T12:00:00Z",
-            json.dumps({
-                "id": "thread-3",
-                "projectId": "proj-1",
-                "title": "Deleted thread",
-                "providerInstanceId": "devin",
-                "modelSelection": "devin-2.0",
-                "runtimeMode": "full-access",
-                "interactionMode": "default",
-                "createdAt": "2026-10-10T10:00:00Z",
-                "updatedAt": "2026-10-10T11:00:00Z",
-                "deletedAt": "2026-10-10T12:00:00Z",
-            }),
-            "devin",
-        ),
-    )
+def user(message, text):
+    return ("user_message", {"createdBy": "user", "creationSource": "web", "messageId": message,
+                             "inputIntent": "turn_start", "text": text, "attachments": []})
 
+
+def main():
+    os.makedirs(USERDATA, exist_ok=True)
+    database = os.path.join(USERDATA, "statev2.sqlite")
+    if os.path.exists(database):
+        os.remove(database)
+    with open(os.path.join(USERDATA, "settings.json"), "w") as f:
+        json.dump(SETTINGS, f, indent=2)
+        f.write("\n")
+
+    conn = sqlite3.connect(database)
+    conn.executescript(SCHEMA)
+    conn.execute(
+        "INSERT INTO projection_projects VALUES (?,?,?,?,?,?,?,?)",
+        ("proj-1", "web-app", "/Users/developer/code/web-app", None, "[]",
+         "2026-10-01T00:00:00.000Z", "2026-10-12T10:30:00.000Z", None),
+    )
+    # Devin through the registry: read, because Armillary has no importer for Devin.
+    add_thread(conn, 1, "Fix the login redirect", "acpRegistry", "acpRegistry_devin", "devin-2.0", [
+        (0, *user("msg-1", "The login page redirects to a 404 after sign-in. Fix it.")),
+        (5, "assistant_message", {"messageId": "msg-2", "streaming": False,
+                                  "text": "I will check the auth callback route."}),
+        # Not read.
+        (6, "reasoning", {"text": "The callback URL might be wrong.", "streaming": False}),
+        (10, "command_execution", {
+            "input": "cat src/auth/callback.ts", "description": "Read the auth callback route",
+            "output": "export function callback() { return redirect('/dashboard'); }", "exitCode": 0}),
+        (30, "file_change", {
+            "fileName": "src/auth/callback.ts", "operation": "edit", "additions": 1, "deletions": 1,
+            "oldStr": "redirect('/dashboard')", "newStr": "redirect('/home')"}),
+        (90, "assistant_message", {"messageId": "msg-3", "streaming": False,
+                                   "text": "Fixed. The callback was redirecting to a route that did not exist."}),
+    ])
+    # Left out: Armillary reads Claude Code and Factory Droid from their own files.
+    add_thread(conn, 2, "Refactor the API layer", "claudeAgent", "claudeAgent", "claude-sonnet-4-5",
+               [(0, *user("msg-4", "Refactor the API layer to use the new router."))])
+    add_thread(conn, 3, "Update the changelog", "acpRegistry", "acpRegistry_factory_droid", "default",
+               [(0, *user("msg-5", "Write the changelog for the next version."))])
+    # Left out: deleted.
+    add_thread(conn, 4, "Deleted thread", "acpRegistry", "acpRegistry_devin", "devin-2.0",
+               [(0, *user("msg-6", "This thread was deleted."))], deleted_at="2026-10-14T12:00:00.000Z")
     conn.commit()
     conn.close()
-    print(f"Wrote {DB_PATH}")
+    print(f"Wrote {USERDATA}")
 
 
 if __name__ == "__main__":

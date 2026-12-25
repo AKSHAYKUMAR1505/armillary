@@ -50,9 +50,6 @@ pub fn read_source_module(
             hermes_agent_cli::read_from_snapshot(adapter, source, provenance, &snapshot.conn)?
         }
         "goose" => goose::read_from_snapshot(adapter, source, provenance, &snapshot.conn)?,
-        "t3-code" | "t3_code" => {
-            t3_code::read_from_snapshot(adapter, source, provenance, &snapshot.conn)?
-        }
         other => return Err(ReaderError::Parse(format!("Unknown history module: {}", other))),
     };
 
@@ -202,7 +199,6 @@ pub fn is_root_module(name: &str) -> bool {
             | "continue"
             | "cursor-cli"
             | "t3-code"
-            | "t3_code"
     )
 }
 
@@ -283,11 +279,6 @@ pub fn dispatch_sqlite_module_batches(
                     pats.push("sessions/sessions.db".into());
                     pats.push("sessions.db".into());
                     pats.push("**/sessions.db".into());
-                }
-                "t3-code" | "t3_code" => {
-                    pats.push("userdata/statev2.sqlite".into());
-                    pats.push("statev2.sqlite".into());
-                    pats.push("**/statev2.sqlite".into());
                 }
                 _ => {}
             }
@@ -464,9 +455,7 @@ fn dispatch_module_batches_unchecked(
         | "crush"
         | "hermes-agent-cli"
         | "hermes_agent_cli"
-        | "goose"
-        | "t3-code"
-        | "t3_code" => dispatch_sqlite_module_batches(module_name, adapter, source, context, boundary, root),
+        | "goose" => dispatch_sqlite_module_batches(module_name, adapter, source, context, boundary, root),
 
         // Aider and Amp read many independent files: one batch per file (RV-ADP), so one bad or
         // deleted file never changes another file's checkpoint and a failed read is reported.
@@ -483,6 +472,15 @@ fn dispatch_module_batches_unchecked(
         "kilo-code" => kilo_code::parse_batches(adapter, source, context, boundary, root),
         "continue" => continue_dev::parse_batches(adapter, source, context, boundary, root),
         "cursor-cli" => cursor_cli::parse_batches(adapter, source, context, boundary, root),
+
+        "t3-code" => {
+            let mut all = Vec::new();
+            t3_code::read_batches(adapter, source, context, boundary, root, &|_| None, &mut |batches| {
+                all.extend(batches);
+                true
+            });
+            Ok(all)
+        }
 
         _ => Err(format!("unknown history module: {}", module_name).into()),
     }

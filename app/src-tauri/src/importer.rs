@@ -492,6 +492,16 @@ fn skipped_message(reader_message: &str, path: &str) -> String {
     }
 }
 
+fn catalogue_agent(adapter: &AdapterDef) -> Agent {
+    Agent {
+        id: adapter.id.clone(),
+        name: adapter.name.clone(),
+        vendor: adapter.vendor.clone(),
+        family: adapter.family.clone(),
+        kind: adapter.kind.clone(),
+    }
+}
+
 fn project_basename(root: &str) -> String {
     let trimmed = root.trim_end_matches(['/', '\\']);
     match trimmed.rsplit(['/', '\\']).next() {
@@ -732,6 +742,10 @@ impl Importer {
     /// Sorted distinct project folder basenames of one agent's archived sessions.
     fn agent_projects(&self, agent_id: &str) -> Result<Vec<String>, String> {
         let mut projects: Vec<String> = Vec::new();
+        if agent_id == T3_CODE {
+            let roots = self.archive.projects_of_adapter(agent_id).map_err(|e| e.to_string())?;
+            projects.extend(roots.iter().map(|r| project_basename(r)));
+        }
         let mut offset = 0u32;
         loop {
             let page = self
@@ -828,14 +842,9 @@ impl Importer {
                 return Err(IMPORT_CANCELLED.to_string());
             }
             // Register adapter catalogue metadata in archive
-            let agent = Agent {
-                id: target.adapter.id.clone(),
-                name: target.adapter.name.clone(),
-                vendor: target.adapter.vendor.clone(),
-                family: target.adapter.family.clone(),
-                kind: target.adapter.kind.clone(),
-            };
-            let _ = self.archive.register_agent(&agent);
+            let _ = self.archive.register_agent(&catalogue_agent(&target.adapter));
+            // The other agents whose sessions came from this one and that are registered.
+            let mut named = std::collections::HashSet::new();
 
             let mut agent_known = 0u32;
             let mut agent_imported = 0u32;
@@ -869,149 +878,197 @@ impl Importer {
                     if self.cancelled() {
                         return Err(IMPORT_CANCELLED.to_string());
                     }
+                    // What the archive has of a source, so that an adapter need not read it again.
+                    let known = |key: &str| self.archive.source_checkpoint(key).ok().flatten();
+                    let mut import = |batches: Vec<ImportBatch>| -> Result<(), String> {
+                        agent_known += batches.iter().map(|b| b.sessions.len() as u32).sum::<u32>();
+                        observe(progress_for(agent_known, agent_imported, None));
+                        let mut skipped = false;
+
+                        for mut batch in batches {
+                            if self.cancelled() {
+                                return Err(IMPORT_CANCELLED.to_string());
+                            }
+                            let key = batch.source.key();
+                            let prior = self.archive.source_checkpoint(&key).map_err(|e| e.to_string())?;
+
+                            let mut unchanged = false;
+                            if let Some(old) = prior {
+                                // A newer importer can read the same bytes differently, so its reading replaces the
+                                // accepted one as the next revision; as a replay it would be refused.
+                                let file_unchanged = batch.source.adapter_version == old.adapter_version
+                                    && batch.source.checkpoint.offset == old.checkpoint.offset
+                                    && batch.source.checkpoint.records == old.checkpoint.records
+                                    && batch.source.checkpoint.digest == old.checkpoint.digest
+                                    && batch.source.file_identity == old.file_identity;
+
+                                if file_unchanged {
+                                    unchanged = true;
+                                    // Idempotent replay: retain the accepted generation and revision
+                                    batch.source.generation = old.generation;
+                                    batch.source.checkpoint.revision = old.checkpoint.revision;
+                                } else {
+                                    let rotated_or_truncated = batch.source.checkpoint.offset < old.checkpoint.offset
+                                        || batch.source.checkpoint.records < old.checkpoint.records
+                                        || batch.source.file_identity != old.file_identity;
+
+                                    if rotated_or_truncated {
+                                        batch.source.generation = old.generation + 1;
+                                        batch.source.checkpoint.revision = 1;
+                                    } else {
+                                        // Incremental advance orders attempts within this generation
+                                        batch.source.generation = old.generation;
+                                        batch.source.checkpoint.revision = old.checkpoint.revision + 1;
+                                    }
+                                }
+
+                                // Align session provenance and message IDs with the batch generation
+                                for s in &mut batch.sessions {
+                                    s.session.provenance = batch.source.clone();
+                                    for m in &mut s.messages {
+                                        m.id = armillary_model::normalized_message_id(
+                                            &s.session.id,
+                                            m.native_id.as_deref(),
+                                            &batch.source.key(),
+                                            batch.source.generation,
+                                            m.seq,
+                                        );
+                                    }
+                                }
+                            }
+
+                            if unchanged && batch.sessions.is_empty() && batch.read_status == ReadStatus::Complete {
+                                // The adapter saw from the checkpoint that nothing changed and did not read the
+                                // source again. The archive has it, and nothing is written.
+                                seen.push(key.clone());
+                                self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
+                                let (sessions, messages) =
+                                    self.archive.source_totals(&key).map_err(|e| e.to_string())?;
+                                agent_known += sessions;
+                                agent_imported += sessions;
+                                total_sessions += sessions;
+                                total_messages += messages;
+                                skipped = true;
+                                continue;
+                            }
+
+                            // A program that runs other agents files their sessions under the real agent.
+                            for id in batch.sessions.iter().map(|s| &s.session.agent_id) {
+                                if *id != target.adapter.id && named.insert(id.clone()) {
+                                    if let Some(real) = builtin_adapters().iter().find(|a| a.id == *id) {
+                                        self.archive.register_agent(&catalogue_agent(real)).map_err(|e| e.to_string())?;
+                                    }
+                                }
+                            }
+
+                            let batch_sessions = batch.sessions.len() as u32;
+                            let batch_messages: u32 = batch.sessions.iter().map(|s| s.messages.len() as u32).sum();
+
+                            // R2-RC-3: each source file is read whole and refused above 64 MiB or
+                            // 250,000 records; say so in plain words with the file it was (R-2: which
+                            // limit). The archive keeps the same text, so the Field Guide can show it
+                            // after the run (P2-2).
+                            if batch.read_status == ReadStatus::Failed {
+                                let path = batch.source.source_path.clone();
+                                if let Some(d) = batch.diagnostics.first_mut().filter(|d| d.code == "limit") {
+                                    d.message = skipped_message(&d.message, &path);
+                                }
+                            }
+
+                            // The rows for a source describe its latest read only (R-3): a fixed file
+                            // loses its skip notice, and a still-too-large one keeps a single notice.
+                            seen.push(key.clone());
+                            self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
+                            let outcome = match self.archive.import_batch(&batch) {
+                                Ok(outcome) => outcome,
+                                // The archive kept what it had and stored the reason. The other sessions of the
+                                // agent still come in; only a fault of the archive itself ends the run.
+                                Err(ArchiveError::Invalid(reason)) => {
+                                    observe(progress_for(agent_known, agent_imported, Some(reason)));
+                                    continue;
+                                }
+                                Err(e) => return Err(e.to_string()),
+                            };
+
+                            if outcome.applied || outcome.reason.as_deref() == Some("replay") {
+                                total_sessions += batch_sessions;
+                                total_messages += batch_messages;
+                                agent_imported += batch_sessions;
+                            }
+                            // A source the adapter could not read still yields a Failed batch with a
+                            // diagnostic; surface it so a corrupt file never looks like a clean import.
+                            let read_error = if batch.read_status == ReadStatus::Failed {
+                                batch.diagnostics.first().map(|d| d.message.clone())
+                            } else {
+                                None
+                            };
+                            observe(progress_for(agent_known, agent_imported, read_error));
+                        }
+                        if skipped {
+                            observe(progress_for(agent_known, agent_imported, None));
+                        }
+                        Ok(())
+                    };
                     // Every file read checks the stop, so a stop mid-source ends the reading too.
-                    let read = self.reading(|| AdapterEngine::source_batches(&target.adapter, source, &context, env));
+                    let mut ended = Ok(());
+                    let read = self.reading(|| {
+                        AdapterEngine::source_batches_in_parts(
+                            &target.adapter,
+                            source,
+                            &context,
+                            env,
+                            &known,
+                            &mut |batches| {
+                                if self.cancelled() {
+                                    return false;
+                                }
+                                ended = import(batches);
+                                ended.is_ok()
+                            },
+                        )
+                    });
                     if self.cancelled() {
                         return Err(IMPORT_CANCELLED.to_string());
                     }
-                    let batches = match read {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let source_id = source.id.clone().unwrap_or_else(|| source.format.clone());
-                            // The batch is keyed by (store, source_path), so give the unreadable
-                            // source a placeholder path of its own and key the diagnostic with the
-                            // same value; otherwise the archive rejects the pair as a mismatch.
-                            let provenance = armillary_model::SourceProvenance {
-                                store: store.clone(),
-                                source_id: source_id.clone(),
-                                adapter_id: target.adapter.id.clone(),
-                                adapter_version: target.adapter.adapter_version.clone(),
-                                source_path: format!("source:{source_id}"),
-                                file_identity: "read_error".into(),
-                                generation: 1,
-                                checkpoint: armillary_model::Checkpoint {
-                                    revision: 1,
-                                    offset: 0,
-                                    records: 0,
-                                    digest: "0000000000000000000000000000000000000000000000000000000000000000".into(),
-                                },
-                            };
-                            let source_key = provenance.key();
-                            seen.push(source_key.clone());
-                            // The rows for a source describe its latest read only (R-3).
-                            let _ = self.archive.clear_diagnostics(&source_key);
-                            let _ = self.archive.import_batch(&ImportBatch {
-                                source: provenance,
-                                mode: armillary_model::ImportMode::Snapshot,
-                                read_status: ReadStatus::Failed,
-                                sessions: vec![],
-                                diagnostics: vec![ImportDiagnostic {
-                                    source_key,
-                                    code: "read_error".into(),
-                                    message: e.to_string(),
-                                    retryable: false,
-                                }],
-                                live_updates: vec![],
-                            });
-                            observe(progress_for(agent_known, agent_imported, Some(e.to_string())));
-                            continue;
-                        }
-                    };
-                    agent_known += batches.iter().map(|b| b.sessions.len() as u32).sum::<u32>();
-                    observe(progress_for(agent_known, agent_imported, None));
-
-                    for mut batch in batches {
-                        if self.cancelled() {
-                            return Err(IMPORT_CANCELLED.to_string());
-                        }
-                        let key = batch.source.key();
-                        let prior = self.archive.source_checkpoint(&key).map_err(|e| e.to_string())?;
-
-                        if let Some(old) = prior {
-                            // A newer importer can read the same bytes differently, so its reading replaces the
-                            // accepted one as the next revision; as a replay it would be refused.
-                            let file_unchanged = batch.source.adapter_version == old.adapter_version
-                                && batch.source.checkpoint.offset == old.checkpoint.offset
-                                && batch.source.checkpoint.records == old.checkpoint.records
-                                && batch.source.checkpoint.digest == old.checkpoint.digest
-                                && batch.source.file_identity == old.file_identity;
-
-                            if file_unchanged {
-                                // Idempotent replay: retain the accepted generation and revision
-                                batch.source.generation = old.generation;
-                                batch.source.checkpoint.revision = old.checkpoint.revision;
-                            } else {
-                                let rotated_or_truncated = batch.source.checkpoint.offset < old.checkpoint.offset
-                                    || batch.source.checkpoint.records < old.checkpoint.records
-                                    || batch.source.file_identity != old.file_identity;
-
-                                if rotated_or_truncated {
-                                    batch.source.generation = old.generation + 1;
-                                    batch.source.checkpoint.revision = 1;
-                                } else {
-                                    // Incremental advance orders attempts within this generation
-                                    batch.source.generation = old.generation;
-                                    batch.source.checkpoint.revision = old.checkpoint.revision + 1;
-                                }
-                            }
-
-                            // Align session provenance and message IDs with the batch generation
-                            for s in &mut batch.sessions {
-                                s.session.provenance = batch.source.clone();
-                                for m in &mut s.messages {
-                                    m.id = armillary_model::normalized_message_id(
-                                        &s.session.id,
-                                        m.native_id.as_deref(),
-                                        &batch.source.key(),
-                                        batch.source.generation,
-                                        m.seq,
-                                    );
-                                }
-                            }
-                        }
-
-                        let batch_sessions = batch.sessions.len() as u32;
-                        let batch_messages: u32 = batch.sessions.iter().map(|s| s.messages.len() as u32).sum();
-
-                        // R2-RC-3: each source file is read whole and refused above 64 MiB or
-                        // 250,000 records; say so in plain words with the file it was (R-2: which
-                        // limit). The archive keeps the same text, so the Field Guide can show it
-                        // after the run (P2-2).
-                        if batch.read_status == ReadStatus::Failed {
-                            let path = batch.source.source_path.clone();
-                            if let Some(d) = batch.diagnostics.first_mut().filter(|d| d.code == "limit") {
-                                d.message = skipped_message(&d.message, &path);
-                            }
-                        }
-
-                        // The rows for a source describe its latest read only (R-3): a fixed file
-                        // loses its skip notice, and a still-too-large one keeps a single notice.
-                        seen.push(key.clone());
-                        self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
-                        let outcome = match self.archive.import_batch(&batch) {
-                            Ok(outcome) => outcome,
-                            // The archive kept what it had and stored the reason. The other sessions of the
-                            // agent still come in; only a fault of the archive itself ends the run.
-                            Err(ArchiveError::Invalid(reason)) => {
-                                observe(progress_for(agent_known, agent_imported, Some(reason)));
-                                continue;
-                            }
-                            Err(e) => return Err(e.to_string()),
+                    ended?;
+                    if let Err(e) = read {
+                        let source_id = source.id.clone().unwrap_or_else(|| source.format.clone());
+                        // The batch is keyed by (store, source_path), so give the unreadable
+                        // source a placeholder path of its own and key the diagnostic with the
+                        // same value; otherwise the archive rejects the pair as a mismatch.
+                        let provenance = armillary_model::SourceProvenance {
+                            store: store.clone(),
+                            source_id: source_id.clone(),
+                            adapter_id: target.adapter.id.clone(),
+                            adapter_version: target.adapter.adapter_version.clone(),
+                            source_path: format!("source:{source_id}"),
+                            file_identity: "read_error".into(),
+                            generation: 1,
+                            checkpoint: armillary_model::Checkpoint {
+                                revision: 1,
+                                offset: 0,
+                                records: 0,
+                                digest: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                            },
                         };
-
-                        if outcome.applied || outcome.reason.as_deref() == Some("replay") {
-                            total_sessions += batch_sessions;
-                            total_messages += batch_messages;
-                            agent_imported += batch_sessions;
-                        }
-                        // A source the adapter could not read still yields a Failed batch with a
-                        // diagnostic; surface it so a corrupt file never looks like a clean import.
-                        let read_error = if batch.read_status == ReadStatus::Failed {
-                            batch.diagnostics.first().map(|d| d.message.clone())
-                        } else {
-                            None
-                        };
-                        observe(progress_for(agent_known, agent_imported, read_error));
+                        let source_key = provenance.key();
+                        seen.push(source_key.clone());
+                        // The rows for a source describe its latest read only (R-3).
+                        let _ = self.archive.clear_diagnostics(&source_key);
+                        let _ = self.archive.import_batch(&ImportBatch {
+                            source: provenance,
+                            mode: armillary_model::ImportMode::Snapshot,
+                            read_status: ReadStatus::Failed,
+                            sessions: vec![],
+                            diagnostics: vec![ImportDiagnostic {
+                                source_key,
+                                code: "read_error".into(),
+                                message: e.to_string(),
+                                retryable: false,
+                            }],
+                            live_updates: vec![],
+                        });
+                        observe(progress_for(agent_known, agent_imported, Some(e.to_string())));
                     }
                 }
             }
@@ -1040,6 +1097,45 @@ impl Importer {
             messages: total_messages,
         })
     }
+}
+
+/// T3 Code files most of its sessions under the agent it ran, and its database changes all the time.
+const T3_CODE: &str = "t3-code";
+
+/// Quiet time after which a burst of changes is over, and the longest wait for it.
+const DEBOUNCE: Duration = Duration::from_millis(150);
+const DEBOUNCE_MAX: Duration = Duration::from_secs(2);
+/// T3 Code writes while an agent types. Its threads are imported at most this often, and so that the
+/// import takes no more than a small part of the time (`T3_REST` times as long as the last one).
+const T3_GAP: Duration = Duration::from_secs(5);
+const T3_REST: u32 = 20;
+
+/// What a change asks for.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Change {
+    Nothing,
+    /// The database or the settings of T3 Code.
+    T3,
+    Agents,
+}
+
+fn change_of(paths: &[PathBuf], ignored: &[PathBuf], t3_dirs: &[PathBuf]) -> Change {
+    if paths.is_empty() {
+        return Change::Agents;
+    }
+    let mut found = Change::Nothing;
+    for path in paths.iter().filter(|p| !is_watcher_ignored(p, ignored)) {
+        if !t3_dirs.iter().any(|d| path.starts_with(d)) {
+            return Change::Agents;
+        }
+        // The folder also has logs, caches and attachments, which are not read. The folder itself is
+        // named when the system lost count of the changes in it.
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("statev2.sqlite") || name == "settings.json" || t3_dirs.contains(path) {
+            found = Change::T3;
+        }
+    }
+    found
 }
 
 /// Keeps notify watchers alive for the imported data folders and re-imports
@@ -1183,54 +1279,82 @@ pub fn spawn_watcher_with_ignores(
     let watcher_progress_tx = progress_tx;
     let thread_ignore_list = ignore_list;
 
+    let t3_dirs: Vec<PathBuf> = watcher_targets
+        .iter()
+        .filter(|t| t.adapter.id == T3_CODE)
+        .flat_map(|t| &t.data_dirs)
+        .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone()))
+        .collect();
+
     std::thread::spawn(move || {
-        let debounce_duration = Duration::from_millis(150);
+        let change = |e: &notify::Event| change_of(&e.paths, &thread_ignore_list, &t3_dirs);
+        // An import that is due, with the epoch of the first change it is for (PRIV-1): a stop after
+        // that change cancels it.
+        let mut agents: Option<u64> = None;
+        let mut t3: Option<u64> = None;
+        let mut t3_after = std::time::Instant::now();
         loop {
+            let timer = match t3 {
+                Some(_) => crossbeam_channel::at(t3_after),
+                None => crossbeam_channel::never(),
+            };
             crossbeam_channel::select! {
                 recv(stop_rx) -> _ => {
                     break;
                 }
+                recv(timer) -> _ => {}
                 recv(notify_rx) -> event => {
-                    let event = match event {
-                        Ok(e) => e,
-                        Err(_) => break,
+                    let Ok(event) = event else { break };
+                    let mut note = |c: Change| {
+                        let epoch = IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+                        match c {
+                            Change::Nothing => {}
+                            Change::T3 => { t3.get_or_insert(epoch); }
+                            Change::Agents => { agents.get_or_insert(epoch); }
+                        }
                     };
-
-                    // Ignore events that exclusively affect app data or temp snapshots
-                    if !event.paths.is_empty() && event.paths.iter().all(|p| is_watcher_ignored(p, &thread_ignore_list)) {
+                    let first = change(&event);
+                    if first == Change::Nothing {
                         continue;
                     }
-
-                    // The run this event asks for belongs to the epoch it arrived in (PRIV-1): a
-                    // stop during the debounce below cancels it.
-                    let epoch_at_event = IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
-
-                    // Debounce: drain events until silence, ignoring self-triggered events
-                    loop {
-                        crossbeam_channel::select! {
-                            recv(notify_rx) -> more => {
-                                if more.is_err() { break; }
-                            }
-                            default(debounce_duration) => {
-                                break;
-                            }
+                    note(first);
+                    // Debounce: drain events until silence. T3 Code can keep on writing, so not for ever.
+                    let until = std::time::Instant::now() + DEBOUNCE_MAX;
+                    while std::time::Instant::now() < until {
+                        match notify_rx.recv_timeout(DEBOUNCE) {
+                            Ok(more) => note(change(&more)),
+                            Err(_) => break,
                         }
                     }
-                    // Stopped while waiting for silence (consent withdrawn, archive deleted): the
-                    // watcher was dropped, so its stop channel is closed. No import.
-                    if !matches!(stop_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
-                        break;
-                    }
-                    // Re-import
-                    let importer = Importer::with_epoch(watcher_archive.clone(), epoch_at_event);
-                    if importer.cancelled() {
-                        continue;
-                    }
-                    let _ = importer.run_reporting_inferred(&watcher_targets, None, &|p| {
-                        let _ = watcher_progress_tx.send(p);
-                    });
                 }
             }
+            // Stopped while waiting (consent withdrawn, archive deleted): the watcher was dropped, so
+            // its stop channel is closed. No import.
+            if !matches!(stop_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
+                break;
+            }
+            // Re-import. A change of another agent runs all of them, T3 Code included.
+            let (epoch, filter) = if let Some(epoch) = agents.take() {
+                t3 = None;
+                (epoch, None)
+            } else if std::time::Instant::now() < t3_after {
+                continue;
+            } else if let Some(epoch) = t3.take() {
+                (epoch, Some(T3_CODE))
+            } else {
+                continue;
+            };
+            let importer = Importer::with_epoch(watcher_archive.clone(), epoch);
+            if importer.cancelled() {
+                continue;
+            }
+            let began = std::time::Instant::now();
+            let _ = importer.run_reporting_inferred(&watcher_targets, filter, &|p| {
+                let _ = watcher_progress_tx.send(p);
+            });
+            // How long T3 Code took is known only when it ran alone.
+            let rest = if filter.is_some() { began.elapsed() * T3_REST } else { T3_GAP };
+            t3_after = std::time::Instant::now() + T3_GAP.max(rest);
         }
     });
 
@@ -1471,6 +1595,11 @@ pub(crate) mod testutil {
                 if fix.join("etl-sandbox").is_dir() {
                     copy_dir_recursive(&fix.join("etl-sandbox"), &dir);
                 }
+                vec![dir]
+            }
+            "t3-code" => {
+                let dir = home.join(".t3/userdata");
+                copy_dir_recursive(&fix.join("userdata"), &dir);
                 vec![dir]
             }
             _ => {
@@ -2642,5 +2771,74 @@ mod project_named_like_a_key_file {
         assert!(errors.into_inner().unwrap().is_empty());
         assert!(archive.stats().unwrap().sessions > 0, "the project's history was not imported");
         assert!(archive.recent_diagnostics(100).unwrap().iter().all(|d| d.code != "credential_blocked"));
+    }
+}
+
+/// T3 Code's database changes all the time while an agent works.
+#[cfg(test)]
+mod t3_watching {
+    use super::testutil::*;
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn only_the_database_and_the_settings_ask_for_an_import() {
+        let t3 = [PathBuf::from("/home/.t3/userdata")];
+        let of = |paths: &[&str]| change_of(&paths.iter().map(PathBuf::from).collect::<Vec<_>>(), &[], &t3);
+        assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite-wal"]), Change::T3);
+        assert_eq!(of(&["/home/.t3/userdata/settings.json"]), Change::T3);
+        assert_eq!(of(&["/home/.t3/userdata"]), Change::T3);
+        assert_eq!(of(&["/home/.t3/userdata/logs/server.log"]), Change::Nothing);
+        assert_eq!(of(&["/home/.claude/projects/a/b.jsonl"]), Change::Agents);
+        assert_eq!(of(&["/home/.t3/userdata/statev2.sqlite", "/home/.claude/projects/a/b.jsonl"]), Change::Agents);
+        assert_eq!(of(&[]), Change::Agents, "no path: anything can have changed");
+    }
+
+    /// The writer never pauses for as long as the quiet time. The imports come all the same, but not one
+    /// after the other, and they read no other agent.
+    #[test]
+    fn a_database_that_never_rests_is_imported_now_and_then() {
+        let home = crate::archive_api::testkit::tmp();
+        let mut targets = staged_targets(home.path());
+        let data_dirs = stage_history_adapter_to_home(home.path(), T3_CODE);
+        let db = data_dirs[0].join("statev2.sqlite");
+        let adapter = builtin_adapters().into_iter().find(|a| a.id == T3_CODE).unwrap();
+        targets.push(ImportTarget { adapter, data_dirs });
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();
+        std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
+        while rx.try_recv().is_ok() {}
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (began, mut n, mut runs) = (Instant::now(), 0, Vec::new());
+        // Two imports, or a minute on a computer that is very busy.
+        while runs.len() < 2 && began.elapsed() < Duration::from_secs(60) {
+            n += 1;
+            conn.execute(
+                "UPDATE orchestration_v2_projection_threads SET title=?1 WHERE thread_id='thread-1'",
+                [format!("title {n}")],
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            for event in rx.try_iter() {
+                assert!(event.agent_id.is_empty() || event.agent_id == T3_CODE, "{event:?}");
+                if event.agent_id == T3_CODE && event.phase == "started" {
+                    runs.push(Instant::now());
+                }
+            }
+        }
+        // Let the import that has just begun end, so that it removes its copy of the database.
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(20)) {
+            if event.agent_id.is_empty() && event.phase == "finished" {
+                break;
+            }
+        }
+        drop(watcher);
+        assert_eq!(runs.len(), 2, "no import while the database was written to");
+        assert!(runs[1] - runs[0] >= T3_GAP - Duration::from_millis(200), "{:?}", runs[1] - runs[0]);
+        let page = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap();
+        assert_eq!(page.items[0].agent_id, "devin");
+        assert!(page.items[0].title.as_deref().unwrap().starts_with("title "));
     }
 }

@@ -1,760 +1,901 @@
-// T3 Code history module
-// Sources:
-// - https://github.com/pingdotgg/t3code (MIT)
-// - apps/server/src/config.ts (deriveServerPaths: dbPath = <baseDir>/userdata/statev2.sqlite)
-// - apps/server/src/persistence/Migrations/055_OrchestrationV2.ts (table schemas)
-// - apps/server/src/persistence/Migrations/OrchestrationV2/Foundation.ts (driver/provider_instance_id columns)
-// - packages/contracts/src/orchestrationV2.ts (payload types)
-// - packages/contracts/src/providerInstance.ts (ProviderDriverKind, defaultInstanceIdForDriver)
-//
-// T3 Code runs Claude Code, Codex, Cursor, OpenCode, Copilot, Antigravity, Devin and other
-// agents in threads. Most of those agents write their own history files, which Armillary
-// already imports through their own adapters. This module imports only threads whose provider
-// driver Armillary does not read from the agent's own files, so no conversation is imported
-// twice. The skipped drivers are listed in SKIPPED_DRIVERS below, with the Armillary adapter
-// that already covers each one.
-//
-// A thread can name several providers (the user switched agent mid-thread). The messages are
-// stored at thread level and cannot be attributed to one provider thread with certainty, so a
-// thread that used any skipped driver is left out whole rather than risk duplicating part of
-// a conversation Armillary already has.
-//
-// How a thread names its provider (file and line in the T3 Code source):
-// - packages/contracts/src/orchestrationV2.ts line 1467: OrchestrationV2ProviderThread.driver
-//   is the ProviderDriverKind. Line 249: OrchestrationV2ProviderRef.driver carries it too.
-// - apps/server/src/persistence/Migrations/OrchestrationV2/Foundation.ts: adds the driver
-//   column to orchestration_v2_projection_provider_threads, backfilled from
-//   json_extract(payload_json, '$.driver') with the legacy provider column as fallback.
-// - packages/contracts/src/providerInstance.ts: ProviderDriverKind is a branded slug;
-//   defaultInstanceIdForDriver returns ProviderInstanceId.make(driver), so for default
-//   instances the instance id equals the driver kind.
-//
-// The provider's native thread id is OrchestrationV2ProviderThread.nativeThreadRef.nativeId
-// (orchestrationV2.ts line 248-255), also mirrored in nativeMetadata.deliveredInstructions
-// .nativeThreadId. It is not imported: Armillary keys sessions by the T3 Code thread id.
+//! T3 Code threads, from the database of the app (`userdata/statev2.sqlite`).
+//!
+//! Sources, all in https://github.com/pingdotgg/t3code (MIT):
+//! - apps/server/src/config.ts: the database and settings.json lie in `<base>/userdata`.
+//! - apps/server/src/persistence/Migrations/055_OrchestrationV2.ts and
+//!   OrchestrationV2/Foundation.ts: the tables and their indexes.
+//! - packages/contracts/src/orchestrationV2.ts: the payloads.
+//! - packages/contracts/src/acpRegistry.ts and packages/provider-acp-registry: registry agents.
+//!
+//! **Which threads.** T3 Code runs other agents, and most of them write session files of their own that
+//! Armillary reads. A thread is read only when every agent it used is known and none of them is one
+//! Armillary reads (see `DRIVERS` and `REGISTRY`), so that nothing is in the archive twice. The messages
+//! belong to the thread and not to one agent, so a thread is taken whole or not at all.
+//!
+//! **How much.** The database holds every thread and changes all the time. It is cloned, not read (see
+//! `open_live_sqlite`). Each thread is a source of its own with its own checkpoint, made from the
+//! metadata of its items; the content of a thread that did not change is not read again.
 
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
+use crate::boundary::{digest, read_stopped, ReadBoundary, MAX_SOURCE_BYTES, MAX_SOURCE_RECORDS};
+use crate::engine::SourceContext;
 use crate::mapping::parse_timestamp;
 use crate::model::{
-    normalized_message_id, normalized_session_id, ContentBlock, Message, NormalizedSession,
-    Session, SourceProvenance, Usage,
+    normalized_message_id, normalized_session_id, ChecklistItem, ContentBlock, ImportBatch,
+    ImportDiagnostic, ImportMode, Message, NormalizedSession, ReadStatus, Session, SourceProvenance,
+    Usage,
 };
-use crate::modules::{extract_files_from_value, table_columns, table_exists};
+use crate::modules::{
+    completion_from_native, drop_impossible_end, extract_files_from_value, shared, table_columns,
+};
 use crate::readers::jsonl::ReaderError;
-use rusqlite::Connection;
-use serde_json::Value;
-use std::collections::HashSet;
+use crate::readers::sqlite::{check_table, open_live_sqlite};
+use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
-/// Provider drivers whose own history files Armillary already imports through another adapter.
-/// A T3 Code thread that used any of these is skipped whole: the agent wrote its own transcript
-/// and Armillary reads it there. The second element of each pair is the Armillary adapter id
-/// that already covers the driver, kept here as the explicit reason for the skip.
-///
-/// Sources for the driver kinds:
-/// - packages/contracts/src/providerInstance.ts (ProviderDriverKind brand)
-/// - apps/server/src/provider/model-manifest.json (compatibility[].driver)
-/// - packages/provider-*/src/server/driver.ts (DRIVER_KIND per package)
-/// - packages/provider-acp-registry/src/server/driver.ts (DRIVER_KIND = "acpRegistry")
-///
-/// ACP registry agents (driver "acpRegistry") are identified by their agentId in the provider
-/// instance settings (userdata/settings.json), not in the database. The driver column stores
-/// "acpRegistry" for all of them, so the agentId cannot be read from the database. ACP registry
-/// threads are therefore imported: this covers Devin and other ACP agents Armillary does not
-/// read. The gap: a Factory Droid or Kimi Code thread reached through the ACP registry would
-/// also be imported even though Armillary reads those agents from their own files. That is a
-/// known gap, listed in demo/dataset/README.md.
-const SKIPPED_DRIVERS: &[(&str, &str)] = &[
-    ("claudeAgent", "claude-code"),
-    ("codex", "codex-cli"),
-    ("cursor", "cursor-cli"),
-    ("opencode", "opencode"),
-    ("copilot", "github-copilot-cli"),
-    ("githubCopilot", "github-copilot-cli"),
-    ("antigravity", "antigravity-cli"),
+/// Part of every thread's checkpoint. Raise it when the same rows are read differently.
+const READING: &str = "t3-code thread 1";
+
+/// What Armillary knows about an agent that T3 Code can run.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Reads {
+    /// Armillary reads the agent's own files, through the importer named here.
+    Itself(&'static str),
+    /// It does not. The catalogue entry of the agent, where there is one.
+    Not(Option<&'static str>),
+}
+use Reads::{Itself, Not};
+
+/// The drivers of T3 Code (`DRIVER_KIND` in packages/provider-*/src/server/driver.ts), without
+/// `acpRegistry`, which stands for many agents. A driver that is not listed is unknown.
+const DRIVERS: &[(&str, Reads)] = &[
+    ("claudeAgent", Itself("claude-code")),
+    ("codex", Itself("codex-cli")),
+    ("cursor", Itself("cursor-cli")),
+    ("opencode", Itself("opencode")),
+    ("copilot", Itself("github-copilot-cli")),
+    ("githubCopilot", Itself("github-copilot-cli")),
+    ("antigravity", Itself("antigravity-cli")),
+    ("kiro", Not(Some("kiro-cli"))),
+    ("fx", Not(None)),
+    ("muse", Not(None)),
+    ("pi", Not(None)),
+];
+const REGISTRY_DRIVER: &str = "acpRegistry";
+
+/// The agents of the public ACP registry (https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json):
+/// id, name and what Armillary does. An agent that is not listed is unknown. Left out on purpose, because
+/// it is not checked whether they keep their sessions where one of the importers reads: dirac (made
+/// from Cline), glm-acp-agent, kimchi and minion-code.
+const REGISTRY: &[(&str, &str, Reads)] = &[
+    ("amp-acp", "Amp", Itself("amp")),
+    ("antigravity-acp", "Google Antigravity", Itself("antigravity-cli")),
+    ("claude-acp", "Claude Agent", Itself("claude-code")),
+    ("cline", "Cline", Itself("cline")),
+    ("codex-acp", "Codex", Itself("codex-cli")),
+    ("cursor", "Cursor", Itself("cursor-cli")),
+    ("factory-droid", "Factory Droid", Itself("factory-droid")),
+    ("gemini", "Gemini CLI", Itself("gemini-cli")),
+    ("github-copilot-cli", "GitHub Copilot", Itself("github-copilot-cli")),
+    ("goose", "goose", Itself("goose")),
+    ("kilo", "Kilo", Itself("kilo-code")),
+    ("kimi", "Kimi CLI (Legacy)", Itself("kimi-code-cli")),
+    ("kimi-code", "Kimi Code", Itself("kimi-code-cli")),
+    ("opencode", "OpenCode", Itself("opencode")),
+    ("opencode-v2", "OpenCode (legacy ID)", Itself("opencode")),
+    ("qoder", "Qoder CLI", Itself("qoder-cli")),
+    ("qwen-code", "Qwen Code", Itself("qwen-code")),
+    ("auggie", "Auggie CLI", Not(Some("augment-auggie-cli"))),
+    ("devin", "Devin", Not(Some("devin"))),
+    ("grok-build", "Grok Build", Not(Some("grok-build-cli"))),
+    ("junie", "Junie", Not(Some("junie"))),
+    ("kiro", "Kiro CLI", Not(Some("kiro-cli"))),
+    ("mistral-vibe", "Mistral Vibe", Not(Some("mistral-vibe-cli"))),
+    ("poolside", "Poolside", Not(Some("poolside"))),
+    ("autohand", "Autohand Code", Not(None)),
+    ("bob", "Bob", Not(None)),
+    ("codebuddy-code", "Codebuddy Code", Not(None)),
+    ("cortex-code", "Cortex Code", Not(None)),
+    ("corust-agent", "Corust Agent", Not(None)),
+    ("crow-cli", "crow-cli", Not(None)),
+    ("deepagents", "DeepAgents", Not(None)),
+    ("dimcode", "DimCode", Not(None)),
+    ("fast-agent", "fast-agent", Not(None)),
+    ("gitlab-duo", "GitLab Duo", Not(None)),
+    ("harn", "Harn", Not(None)),
+    ("minimax-code", "MiniMax Code", Not(None)),
+    ("muse-code", "Muse Code", Not(None)),
+    ("nova", "Nova", Not(None)),
+    ("pi-acp", "pi ACP", Not(None)),
+    ("sigit", "siGit Code", Not(None)),
+    ("stakpak", "Stakpak", Not(None)),
+    ("vtcode", "VT Code", Not(None)),
 ];
 
-pub fn read_from_snapshot(
+/// How much is read. The archive takes a thread whole, so a thread above its limits is reported and
+/// left out; what is over the limits of a run comes with the next one.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub thread_rows: u64,
+    pub thread_bytes: u64,
+    /// Items looked at and content read in one run.
+    pub run_rows: u64,
+    pub run_bytes: u64,
+    /// Content and threads handed over at once: this, and one thread, is what is in memory.
+    pub part_bytes: u64,
+    pub part_threads: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            thread_rows: MAX_SOURCE_RECORDS as u64,
+            thread_bytes: MAX_SOURCE_BYTES,
+            run_rows: 20_000_000,
+            run_bytes: 2 * 1024 * 1024 * 1024,
+            part_bytes: 8 * 1024 * 1024,
+            part_threads: 200,
+        }
+    }
+}
+
+/// Threads and their agents are all looked up at once, so their number is limited too.
+const MAX_THREADS: usize = 200_000;
+/// A thread's own record (title, model, links to other threads). Its messages are not in it.
+const MAX_RECORD_BYTES: i64 = 4 * 1024 * 1024;
+
+const THREADS: &str = "orchestration_v2_projection_threads";
+const AGENT_THREADS: &str = "orchestration_v2_projection_provider_threads";
+const RUNS: &str = "orchestration_v2_projection_runs";
+const ITEMS: &str = "orchestration_v2_projection_turn_items";
+const PROJECTS: &str = "projection_projects";
+const TABLES: &[(&str, &[&str])] = &[
+    (THREADS, &["thread_id", "project_id", "title", "created_at", "archived_at", "deleted_at", "payload_json"]),
+    (AGENT_THREADS, &["thread_id", "driver", "provider_instance_id"]),
+    (RUNS, &["run_id", "thread_id", "status", "provider_instance_id"]),
+    (ITEMS, &["turn_item_id", "thread_id", "run_id", "ordinal", "type", "status", "updated_at", "payload_json"]),
+    (PROJECTS, &["project_id", "workspace_root"]),
+];
+/// The items that are read. Reasoning, notices, requests to the user, checkpoints and the like are not.
+const ITEM_TYPES: &str = "'user_message','assistant_message','command_execution','file_change',\
+    'file_search','web_search','dynamic_tool','subagent','todo_list','proposed_plan','error'";
+
+/// Read the threads below `root` and hand them over in parts, until `take` returns false. See
+/// `AdapterEngine::source_batches_in_parts` for `known`.
+pub fn read_batches(
     adapter: &AdapterDef,
-    _source: &HistorySourceDef,
-    provenance: &SourceProvenance,
-    conn: &Connection,
-) -> Result<Vec<NormalizedSession>, ReaderError> {
-    // The V2 projection tables are the source of truth. If they are missing, this database
-    // is from a T3 Code version too old (V1) or too new (renamed tables) to read safely.
-    if !table_exists(conn, "orchestration_v2_projection_threads") {
-        return Ok(Vec::new());
+    source: &HistorySourceDef,
+    context: &SourceContext,
+    boundary: &ReadBoundary,
+    root: &Path,
+    known: &dyn Fn(&str) -> Option<SourceProvenance>,
+    take: &mut dyn FnMut(Vec<ImportBatch>) -> bool,
+) {
+    read_with(Limits::default(), adapter, source, context, boundary, root, known, take)
+}
+
+/// `read_batches` with other limits, for the tests.
+#[allow(clippy::too_many_arguments)]
+pub fn read_with(
+    limits: Limits,
+    adapter: &AdapterDef,
+    source: &HistorySourceDef,
+    context: &SourceContext,
+    boundary: &ReadBoundary,
+    root: &Path,
+    known: &dyn Fn(&str) -> Option<SourceProvenance>,
+    take: &mut dyn FnMut(Vec<ImportBatch>) -> bool,
+) {
+    // The folder is `~/.t3` or its `userdata`. No search: `~/.t3` also has worktrees, whole projects.
+    for relative in ["statev2.sqlite", "userdata/statev2.sqlite"] {
+        let path = root.join(relative);
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        let reader = Reader { limits, adapter, source, context, boundary, relative };
+        // The last batch stands for the database: it carries what is wrong with it as a whole, and a
+        // good one takes an earlier notice away.
+        let last = match reader.read(&path, known, take) {
+            Ok(Some(problems)) => reader.database_batch(problems),
+            Ok(None) => return,
+            Err(e) => reader.failed(relative, &e),
+        };
+        // Refusals are in the batches already.
+        let _ = boundary.take_read_refusals();
+        if !take(vec![last]) {
+            return;
+        }
     }
-    if !table_exists(conn, "orchestration_v2_projection_turn_items") {
-        return Ok(Vec::new());
-    }
+}
 
-    let thread_cols = table_columns(conn, "orchestration_v2_projection_threads");
-    if !thread_cols.contains("thread_id") {
-        return Ok(Vec::new());
-    }
+struct Reader<'a> {
+    limits: Limits,
+    adapter: &'a AdapterDef,
+    source: &'a HistorySourceDef,
+    context: &'a SourceContext,
+    boundary: &'a ReadBoundary,
+    /// The database, from the root.
+    relative: &'a str,
+}
 
-    // Projects give the workspace root for each thread.
-    let projects = read_projects(conn);
+/// What is read once for all threads.
+struct Tables {
+    projects: HashMap<String, String>,
+    /// The agents of a thread: the driver, where it is recorded, and the provider instance.
+    agents: HashMap<String, BTreeSet<(Option<String>, String)>>,
+    /// The runs that have not ended, with their state.
+    open_runs: HashMap<String, String>,
+    instances: HashMap<String, Instance>,
+}
 
-    // Provider threads name the driver for each thread. A thread with any skipped driver
-    // is left out whole (see the module doc comment).
-    let thread_drivers = read_thread_drivers(conn);
+struct Item {
+    id: String,
+    kind: String,
+    failed: bool,
+    /// Its run has not ended.
+    open: bool,
+    updated_at: Option<String>,
+}
 
-    // Runs carry the model selection and the run status for each thread.
-    let thread_runs = read_thread_runs(conn);
+/// A thread that is read, before its content is.
+struct Thread {
+    id: String,
+    agent_id: String,
+    title: Option<String>,
+    project_root: Option<String>,
+    created_at: Option<String>,
+    archived_at: Option<String>,
+    model: Option<String>,
+    parent: Option<String>,
+    items: Vec<Item>,
+    bytes: u64,
+    digest: String,
+}
 
-    let deleted_col = if thread_cols.contains("deleted_at") {
-        "deleted_at"
-    } else {
-        "NULL"
-    };
-    let title_col = if thread_cols.contains("title") {
-        "title"
-    } else {
-        "NULL"
-    };
-    let project_col = if thread_cols.contains("project_id") {
-        "project_id"
-    } else {
-        "NULL"
-    };
-    let created_col = if thread_cols.contains("created_at") {
-        "created_at"
-    } else {
-        "NULL"
-    };
-    let updated_col = if thread_cols.contains("updated_at") {
-        "updated_at"
-    } else {
-        "NULL"
-    };
-    let archived_col = if thread_cols.contains("archived_at") {
-        "archived_at"
-    } else {
-        "NULL"
-    };
-    let payload_col = if thread_cols.contains("payload_json") {
-        "payload_json"
-    } else {
-        "NULL"
-    };
+impl Reader<'_> {
+    /// None when `take` ended the reading, else what is to be said about the database.
+    fn read(
+        &self,
+        path: &Path,
+        known: &dyn Fn(&str) -> Option<SourceProvenance>,
+        take: &mut dyn FnMut(Vec<ImportBatch>) -> bool,
+    ) -> Result<Option<Vec<(&'static str, String)>>, ReaderError> {
+        let mut problems = Vec::new();
+        let snapshot = open_live_sqlite(self.boundary, path)?;
+        let conn = &snapshot.conn;
+        if !check_schema(conn, snapshot.main_len)? {
+            return Ok(Some(problems));
+        }
+        // After the database, so that an instance the database names is in the settings already.
+        let instances = match read_instances(self.boundary, &path.with_file_name("settings.json")) {
+            Ok(found) => found,
+            Err(why) => {
+                problems.push(("settings", why));
+                HashMap::new()
+            }
+        };
+        let tables = Tables { instances, ..read_tables(conn)? };
+        let ids: Vec<String> = conn
+            .prepare(&format!("SELECT thread_id FROM {THREADS} WHERE deleted_at IS NULL ORDER BY thread_id LIMIT ?1"))
+            .and_then(|mut s| s.query_map([MAX_THREADS as i64 + 1], |r| r.get(0))?.collect())
+            .map_err(damaged)?;
+        if ids.len() > MAX_THREADS {
+            problems.push(("partial", format!("only the first {MAX_THREADS} threads were read")));
+        }
 
-    let sql = format!(
-        "SELECT thread_id, {}, {}, {}, {}, {}, {} FROM orchestration_v2_projection_threads WHERE {} IS NULL",
-        title_col, project_col, created_col, updated_col, archived_col, payload_col, deleted_col
-    );
-
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(_) => return Ok(Vec::new()),
-    };
-
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1).ok().flatten(),
-                row.get::<_, Option<String>>(2).ok().flatten(),
-                row.get::<_, Option<String>>(3).ok().flatten(),
-                row.get::<_, Option<String>>(4).ok().flatten(),
-                row.get::<_, Option<String>>(5).ok().flatten(),
-                row.get::<_, Option<String>>(6).ok().flatten(),
-            ))
-        })
-        .map_err(|e| ReaderError::Parse(e.to_string()))?;
-
-    let mut sessions = Vec::new();
-
-    for row_res in rows {
-        let (thread_id, title, project_id, created_raw, updated_raw, archived_raw, payload_json) =
-            match row_res {
-                Ok(v) => v,
-                Err(_) => continue,
+        let (mut rows, mut bytes) = (0u64, 0u64);
+        let (mut part, mut part_bytes) = (Vec::new(), 0u64);
+        for (index, id) in ids.iter().take(MAX_THREADS).enumerate() {
+            if read_stopped() {
+                return Ok(None);
+            }
+            if rows >= self.limits.run_rows || bytes >= self.limits.run_bytes {
+                let left = ids.len().min(MAX_THREADS) - index;
+                problems.push(("partial", format!("{left} threads are left for the next import")));
+                break;
+            }
+            let source_path = format!("{}#{}", self.relative, path_part(id));
+            let batch = match self.thread(conn, &tables, id, &mut rows) {
+                Ok(None) => continue,
+                Ok(Some(thread)) => {
+                    let provenance = shared::make_provenance(
+                        self.context, self.adapter, self.source, &source_path, 0, 1, &thread.digest,
+                    );
+                    let accepted = known(&provenance.key()).filter(|old| {
+                        old.checkpoint.digest == thread.digest && old.adapter_version == provenance.adapter_version
+                    });
+                    if let Some(old) = accepted {
+                        batch_of(old, Vec::new())
+                    } else {
+                        bytes += thread.bytes;
+                        part_bytes += thread.bytes;
+                        match self.content(conn, thread, &provenance) {
+                            Ok(None) => continue,
+                            Ok(Some(session)) => batch_of(provenance, vec![session]),
+                            Err(e) => self.failed(&source_path, &e),
+                        }
+                    }
+                }
+                // This thread is reported, the others are read.
+                Err(e) => self.failed(&source_path, &e),
             };
+            part.push(batch);
+            if part.len() >= self.limits.part_threads || part_bytes >= self.limits.part_bytes {
+                part_bytes = 0;
+                if !take(std::mem::take(&mut part)) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok((part.is_empty() || take(part)).then_some(problems))
+    }
 
-        // Skip threads that used a provider Armillary already imports from the agent's own files.
-        if let Some(drivers) = thread_drivers.get(&thread_id) {
-            if drivers.iter().any(|d| is_skipped_driver(d)) {
+    /// What is known about a thread without its content. None for a thread that is not read.
+    fn thread(
+        &self,
+        conn: &Connection,
+        tables: &Tables,
+        id: &str,
+        rows: &mut u64,
+    ) -> Result<Option<Thread>, ReaderError> {
+        let Some(agent) = tables.agents.get(id).and_then(|used| agent_of(used, &tables.instances)) else {
+            return Ok(None);
+        };
+        let agent_id = agent.unwrap_or(&self.adapter.id).to_string();
+        let sql = format!(
+            "SELECT project_id, title, created_at, archived_at, \
+             CASE WHEN octet_length(payload_json) <= {MAX_RECORD_BYTES} THEN payload_json END \
+             FROM {THREADS} WHERE thread_id = ?1"
+        );
+        type Record = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        let (project, title, created_at, archived_at, payload): Record = conn
+            .prepare_cached(&sql)
+            .and_then(|mut s| s.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))
+            .map_err(damaged)?;
+        let payload: Value = payload
+            .and_then(|p| serde_json::from_str(&p).ok())
+            .filter(|p: &Value| text(p, "id") == Some(id))
+            .ok_or_else(|| ReaderError::Parse("the record of the thread cannot be read".into()))?;
+        // Moved here from T3 Code's first version or from another computer. Which agents wrote the earlier
+        // messages is not recorded, so they may be ones that Armillary reads.
+        if text(&payload, "historyOrigin") == Some("v1_import") {
+            return Ok(None);
+        }
+
+        let mut thread = Thread {
+            id: id.to_string(),
+            agent_id,
+            title: title.filter(|t| !t.trim().is_empty()),
+            project_root: project.and_then(|p| tables.projects.get(&p).cloned()),
+            created_at,
+            archived_at,
+            // The selection is an object; early versions stored the model alone.
+            model: payload
+                .pointer("/modelSelection/model")
+                .or_else(|| payload.get("modelSelection"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            // A fork stands for itself. Only a subagent's thread belongs to another one.
+            parent: payload
+                .get("lineage")
+                .filter(|l| text(l, "relationshipToParent") == Some("subagent"))
+                .and_then(|l| text(l, "parentThreadId"))
+                .map(str::to_string),
+            items: Vec::new(),
+            bytes: 0,
+            digest: String::new(),
+        };
+        let mut marks = json!([
+            READING, thread.agent_id, thread.title, thread.project_root, thread.created_at,
+            thread.archived_at, thread.model, thread.parent
+        ])
+        .to_string();
+
+        // The length of the content is in the row's header, so nothing of the content is read here.
+        let sql = format!(
+            "SELECT turn_item_id, run_id, ordinal, type, status, updated_at, octet_length(payload_json) \
+             FROM {ITEMS} WHERE thread_id = ?1 AND type IN ({ITEM_TYPES}) ORDER BY ordinal, turn_item_id"
+        );
+        let mut statement = conn.prepare_cached(&sql).map_err(damaged)?;
+        let mut found = statement.query([id]).map_err(damaged)?;
+        let mut seen = 0u64;
+        while let Some(row) = found.next().map_err(damaged)? {
+            seen += 1;
+            *rows += 1;
+            if seen > self.limits.thread_rows {
+                return Err(ReaderError::Limit(format!("too many records (over {})", self.limits.thread_rows)));
+            }
+            type Row = (String, Option<String>, i64, String, String, Option<String>, i64);
+            let (item, run, ordinal, kind, status, updated_at, length): Row = (|| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+            })()
+            .map_err(damaged)?;
+            // A message that waits in the queue was not sent. Anything else that still runs is read when it
+            // is done: an answer is stored again and again while it is written.
+            let run_state = run.as_deref().map(|r| tables.open_runs.get(r).map(String::as_str));
+            let runs = matches!(status.as_str(), "pending" | "running" | "waiting") && run_state != Some(None);
+            if run_state == Some(Some("queued")) || (runs && kind != "user_message") {
                 continue;
             }
+            thread.bytes += length.max(0) as u64;
+            if thread.bytes > self.limits.thread_bytes {
+                return Err(ReaderError::Limit(format!("thread exceeds {} bytes", self.limits.thread_bytes)));
+            }
+            marks.push_str(&json!([item, run, ordinal, kind, status, updated_at, length]).to_string());
+            let open = !matches!(run_state, Some(None));
+            thread.items.push(Item { id: item, kind, failed: status == "failed", open, updated_at });
         }
+        if thread.items.is_empty() {
+            return Ok(None);
+        }
+        thread.digest = digest(marks.as_bytes());
+        Ok(Some(thread))
+    }
 
-        let session_id = normalized_session_id(
-            &provenance.store.id,
-            Some(&thread_id),
-            &provenance.source_path,
-        );
-
-        let started_at = created_raw.as_deref().and_then(parse_time);
-        let ended_at = updated_raw.as_deref().and_then(parse_time);
-
-        let project_root = project_id
-            .as_deref()
-            .and_then(|pid| projects.get(pid).cloned());
-
-        // The model comes from the thread payload or the latest run.
-        let model = payload_json
-            .as_deref()
-            .and_then(extract_model_from_payload)
-            .or_else(|| thread_runs.get(&thread_id).and_then(|r| r.model.clone()));
-
-        // Status: archived threads are completed; otherwise look at the latest run.
-        let status = if archived_raw.is_some() {
-            "completed".to_string()
-        } else {
-            thread_runs
-                .get(&thread_id)
-                .map(|r| r.status.clone())
-                .unwrap_or_else(|| "unknown".to_string())
-        };
-
-        let messages = read_thread_turn_items(conn, &thread_id, &session_id, provenance, started_at);
-
+    /// The thread with its messages. None when there are none.
+    fn content(
+        &self,
+        conn: &Connection,
+        thread: Thread,
+        provenance: &SourceProvenance,
+    ) -> Result<Option<NormalizedSession>, ReaderError> {
+        let time = |t: &Option<String>| t.as_ref().and_then(|t| parse_timestamp(&json!(t), Some("iso8601")));
+        let session_id = normalized_session_id(&provenance.store.id, Some(&thread.id), &provenance.source_path);
+        let started_at = time(&thread.created_at);
+        let mut messages: Vec<Message> = Vec::new();
+        let mut statement = conn
+            .prepare_cached(&format!("SELECT thread_id, payload_json FROM {ITEMS} WHERE turn_item_id = ?1"))
+            .map_err(damaged)?;
+        for item in &thread.items {
+            let (owner, payload): (String, String) = statement
+                .query_row([&item.id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(damaged)?
+                .ok_or_else(|| ReaderError::Parse("a message of the thread is missing".into()))?;
+            let value = serde_json::from_str::<Value>(&payload)
+                .ok()
+                .filter(|v| owner == thread.id && text(v, "id") == Some(&item.id))
+                .ok_or_else(|| ReaderError::Parse("a message of the thread cannot be read".into()))?;
+            // Still being written. When it is done it has another time of change, and so has the checkpoint.
+            if item.open && value.get("streaming") == Some(&Value::Bool(true)) {
+                continue;
+            }
+            let blocks = blocks_of(item, &value);
+            if blocks.is_empty() {
+                continue;
+            }
+            let seq = messages.len() as u32 + 1;
+            messages.push(Message {
+                id: normalized_message_id(&session_id, Some(&item.id), &provenance.key(), provenance.generation, seq),
+                session_id: session_id.clone(),
+                native_id: Some(item.id.clone()),
+                seq,
+                role: if item.kind == "user_message" { "user" } else { "assistant" }.into(),
+                at: value
+                    .get("startedAt")
+                    .and_then(|t| parse_timestamp(t, Some("iso8601")))
+                    .or_else(|| time(&item.updated_at))
+                    .or(started_at),
+                blocks,
+            });
+        }
         if messages.is_empty() {
-            continue;
+            return Ok(None);
         }
+        // To archive a thread is the only way to say that it is over. That a run ended is not.
+        let archived_at = time(&thread.archived_at);
+        let status = if thread.archived_at.is_some() { "completed" } else { "unknown" };
+        let mut session = Session {
+            agent_id: thread.agent_id,
+            installation_id: self.context.installation_id.clone(),
+            native_id: Some(thread.id),
+            provenance: provenance.clone(),
+            project_root: thread.project_root,
+            title: thread.title,
+            started_at,
+            ended_at: archived_at,
+            model: thread.model,
+            status: status.into(),
+            completion: completion_from_native(status, archived_at, "thread archived in T3 Code"),
+            turns: messages.iter().filter(|m| m.role == "user").count() as u32,
+            usage: Usage::default(),
+            parent_id: thread
+                .parent
+                .as_deref()
+                .map(|p| normalized_session_id(&provenance.store.id, Some(p), &provenance.source_path)),
+            native_parent_id: thread.parent,
+            id: session_id,
+        };
+        drop_impossible_end(&mut session);
+        Ok(Some(NormalizedSession { session, messages }))
+    }
 
-        let turns = messages
-            .iter()
-            .filter(|m| {
-                m.role == "user"
-                    && m.blocks.iter().any(|b| {
-                        matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
-                    })
-            })
-            .count() as u32;
+    fn failed(&self, relative: &str, error: &ReaderError) -> ImportBatch {
+        shared::failed_file_batch(self.adapter, self.source, self.context, relative, error)
+    }
 
-        sessions.push(NormalizedSession {
-            session: Session {
-                id: session_id,
-                agent_id: adapter.id.clone(),
-                installation_id: None,
-                native_id: Some(thread_id),
-                provenance: provenance.clone(),
-                project_root,
-                title,
-                started_at,
-                ended_at: None,
-                model,
-                status: status.clone(),
-                completion: super::completion_from_native(&status, ended_at, "native thread status"),
-                turns,
-                usage: Usage::default(),
-                parent_id: None,
-                native_parent_id: None,
-            },
-            messages,
+    fn database_batch(&self, problems: Vec<(&'static str, String)>) -> ImportBatch {
+        let mark = digest(READING.as_bytes());
+        let provenance = shared::make_provenance(
+            self.context, self.adapter, self.source, self.relative, 0, 1, &mark,
+        );
+        let key = provenance.key();
+        let mut batch = batch_of(provenance, Vec::new());
+        if !problems.is_empty() {
+            batch.read_status = ReadStatus::Failed;
+            batch.diagnostics = problems
+                .into_iter()
+                .map(|(code, message)| ImportDiagnostic {
+                    source_key: key.clone(),
+                    code: code.into(),
+                    message: format!("{}: {message}", self.relative),
+                    retryable: true,
+                })
+                .collect();
+        }
+        batch
+    }
+}
+
+fn batch_of(source: SourceProvenance, sessions: Vec<NormalizedSession>) -> ImportBatch {
+    ImportBatch {
+        source,
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        sessions,
+        diagnostics: vec![],
+        live_updates: vec![],
+    }
+}
+
+/// SQLite's words for what went wrong hold no content of the database.
+fn damaged(error: rusqlite::Error) -> ReaderError {
+    ReaderError::Parse(format!("T3 Code database: {error}"))
+}
+
+fn text<'v>(value: &'v Value, key: &str) -> Option<&'v str> {
+    value.get(key)?.as_str().filter(|s| !s.is_empty())
+}
+
+/// A thread id as one part of a source path.
+fn path_part(id: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':');
+    id.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// False for a database that T3 Code has just made and not filled. A database of another version is an
+/// error that says so: to find nothing in it would look like an empty history.
+fn check_schema(conn: &Connection, main_len: u64) -> Result<bool, ReaderError> {
+    let tables: BTreeSet<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .map_err(damaged)?;
+    if tables.is_empty() {
+        return Ok(false);
+    }
+    let unsupported = |what: String| {
+        ReaderError::Parse(format!("this version of the T3 Code database is not supported: {what}"))
+    };
+    // A small database is checked whole. A large one is not read whole at each import: what is read of the
+    // items comes through the index and is checked row by row.
+    let large = main_len > MAX_SOURCE_BYTES;
+    for (table, needed) in TABLES {
+        if !tables.contains(*table) {
+            return Err(unsupported(format!("no table {table}")));
+        }
+        let columns = table_columns(conn, table);
+        if let Some(missing) = needed.iter().find(|c| !columns.contains(**c)) {
+            return Err(unsupported(format!("no column {missing} in {table}")));
+        }
+        if !large || *table != ITEMS {
+            check_table(conn, table).map_err(ReaderError::Parse)?;
+        }
+    }
+    if large {
+        // Without it every thread would read the whole table.
+        let indexed: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) l JOIN pragma_index_info(l.name) i \
+                 WHERE l.partial = 0 AND i.seqno = 0 AND i.name = 'thread_id')",
+                [ITEMS],
+                |r| r.get(0),
+            )
+            .map_err(damaged)?;
+        if !indexed {
+            return Err(unsupported(format!("no index by thread in {ITEMS}")));
+        }
+    }
+    Ok(true)
+}
+
+fn read_tables(conn: &Connection) -> Result<Tables, ReaderError> {
+    let read = || -> rusqlite::Result<Tables> {
+        let projects = conn
+            .prepare(&format!("SELECT project_id, workspace_root FROM {PROJECTS} WHERE workspace_root IS NOT NULL"))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut agents: HashMap<String, BTreeSet<(Option<String>, String)>> = HashMap::new();
+        // A run whose agent never started has no provider thread, so both tables are asked. An empty
+        // instance matches nothing and leaves the thread out.
+        let mut statement = conn.prepare(&format!(
+            "SELECT DISTINCT thread_id, driver, ifnull(provider_instance_id, '') FROM {AGENT_THREADS} \
+             WHERE thread_id IS NOT NULL \
+             UNION SELECT DISTINCT thread_id, NULL, ifnull(provider_instance_id, '') FROM {RUNS}"
+        ))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            agents.entry(row.get(0)?).or_default().insert((row.get(1)?, row.get(2)?));
+        }
+        let open_runs = conn
+            .prepare(&format!(
+                "SELECT run_id, status FROM {RUNS} \
+                 WHERE status IN ('preparing', 'queued', 'starting', 'running', 'waiting')"
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Tables { projects, agents, open_runs, instances: HashMap::new() })
+    };
+    read().map_err(damaged)
+}
+
+/// A provider instance as settings.json has it: the driver, and for a registry agent its id.
+struct Instance {
+    driver: String,
+    agent: Option<String>,
+}
+
+/// Which agent each provider instance is. Only settings.json says that for registry agents. The file
+/// can also hold keys and addresses, so only the fields below are taken out of it, and an error
+/// says nothing about what is in it. No file means no instance.
+fn read_instances(boundary: &ReadBoundary, path: &Path) -> Result<HashMap<String, Instance>, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settings {
+        #[serde(default)]
+        provider_instances: HashMap<String, Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        driver: Option<String>,
+        config: Option<Config>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Config {
+        source: Option<String>,
+        agent_id: Option<String>,
+    }
+    let why = |what: &str| format!("settings.json {what}, so threads of registry agents were left out");
+    let bytes = match boundary.read(path) {
+        Ok(found) => found.bytes,
+        Err(ReaderError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(_) => return Err(why("cannot be opened")),
+    };
+    let settings: Settings = serde_json::from_slice(&bytes).map_err(|_| why("cannot be understood"))?;
+    Ok(settings
+        .provider_instances
+        .into_iter()
+        .filter_map(|(id, entry)| {
+            // A command of the user's own ("local") can be any agent.
+            let agent = entry
+                .config
+                .filter(|c| c.source.as_deref().unwrap_or("registry") == "registry")
+                .and_then(|c| c.agent_id);
+            Some((id, Instance { driver: entry.driver?, agent }))
+        })
+        .collect())
+}
+
+/// None when the thread is not read: an agent is unknown or one that Armillary reads. Else the
+/// catalogue entry of the agent, where it is one agent and has one.
+fn agent_of(
+    used: &BTreeSet<(Option<String>, String)>,
+    instances: &HashMap<String, Instance>,
+) -> Option<Option<&'static str>> {
+    let mut found = BTreeSet::new();
+    for (driver, instance) in used {
+        let configured = instances.get(instance);
+        // The provider threads name the driver of an instance; a run names only the instance.
+        let recorded = driver.as_deref().or_else(|| {
+            used.iter().find(|(d, i)| d.is_some() && i == instance).and_then(|(d, _)| d.as_deref())
         });
-    }
-
-    Ok(sessions)
-}
-
-/// Whether a driver kind is one Armillary already imports from the agent's own history files.
-fn is_skipped_driver(driver: &str) -> bool {
-    SKIPPED_DRIVERS.iter().any(|(d, _)| *d == driver)
-}
-
-/// The workspace root of each project, keyed by project id.
-fn read_projects(conn: &Connection) -> std::collections::HashMap<String, String> {
-    let mut projects = std::collections::HashMap::new();
-    if !table_exists(conn, "projection_projects") {
-        return projects;
-    }
-    let cols = table_columns(conn, "projection_projects");
-    if !cols.contains("project_id") || !cols.contains("workspace_root") {
-        return projects;
-    }
-    let deleted = if cols.contains("deleted_at") {
-        "WHERE deleted_at IS NULL"
-    } else {
-        ""
-    };
-    let sql = format!("SELECT project_id, workspace_root FROM projection_projects {}", deleted);
-    if let Ok(mut stmt) = conn.prepare(&sql) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for row in rows.flatten() {
-                projects.insert(row.0, row.1);
-            }
-        }
-    }
-    projects
-}
-
-/// The set of driver kinds used by each thread, from the provider threads table.
-/// The driver column was added by the Foundation migration; older databases carry it only
-/// in payload_json or in the legacy provider column. Read all three.
-fn read_thread_drivers(conn: &Connection) -> std::collections::HashMap<String, HashSet<String>> {
-    let mut map: std::collections::HashMap<String, HashSet<String>> =
-        std::collections::HashMap::new();
-    if !table_exists(conn, "orchestration_v2_projection_provider_threads") {
-        return map;
-    }
-    let cols = table_columns(conn, "orchestration_v2_projection_provider_threads");
-    if !cols.contains("thread_id") {
-        return map;
-    }
-
-    let driver_col = if cols.contains("driver") {
-        "driver"
-    } else {
-        "NULL"
-    };
-    let provider_col = if cols.contains("provider") {
-        "provider"
-    } else {
-        "NULL"
-    };
-    let payload_col = if cols.contains("payload_json") {
-        "payload_json"
-    } else {
-        "NULL"
-    };
-
-    let sql = format!(
-        "SELECT thread_id, {}, {}, {} FROM orchestration_v2_projection_provider_threads WHERE thread_id IS NOT NULL",
-        driver_col, provider_col, payload_col
-    );
-
-    if let Ok(mut stmt) = conn.prepare(&sql) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1).ok().flatten(),
-                r.get::<_, Option<String>>(2).ok().flatten(),
-                r.get::<_, Option<String>>(3).ok().flatten(),
-            ))
-        }) {
-            for row in rows.flatten() {
-                let (thread_id, driver, provider, payload_json) = row;
-                let entry = map.entry(thread_id).or_default();
-                if let Some(d) = driver {
-                    if !d.is_empty() {
-                        entry.insert(d);
-                    }
-                }
-                if let Some(p) = provider {
-                    if !p.is_empty() {
-                        entry.insert(p);
-                    }
-                }
-                if let Some(pj) = payload_json {
-                    if let Ok(val) = serde_json::from_str::<Value>(&pj) {
-                        if let Some(d) = val.get("driver").and_then(|v| v.as_str()) {
-                            if !d.is_empty() {
-                                entry.insert(d.to_string());
-                            }
-                        }
-                        // The nativeThreadRef also carries a driver.
-                        if let Some(d) = val
-                            .pointer("/nativeThreadRef/driver")
-                            .and_then(|v| v.as_str())
-                        {
-                            if !d.is_empty() {
-                                entry.insert(d.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    map
-}
-
-struct RunInfo {
-    status: String,
-    model: Option<String>,
-}
-
-/// The latest run's status and model for each thread.
-fn read_thread_runs(conn: &Connection) -> std::collections::HashMap<String, RunInfo> {
-    let mut map = std::collections::HashMap::new();
-    if !table_exists(conn, "orchestration_v2_projection_runs") {
-        return map;
-    }
-    let cols = table_columns(conn, "orchestration_v2_projection_runs");
-    if !cols.contains("thread_id") {
-        return map;
-    }
-
-    let status_col = if cols.contains("status") {
-        "status"
-    } else {
-        "NULL"
-    };
-    let payload_col = if cols.contains("payload_json") {
-        "payload_json"
-    } else {
-        "NULL"
-    };
-    let requested_col = if cols.contains("requested_at") {
-        "requested_at"
-    } else {
-        "NULL"
-    };
-
-    let sql = format!(
-        "SELECT thread_id, {}, {}, {} FROM orchestration_v2_projection_runs ORDER BY {} DESC",
-        status_col, payload_col, requested_col, requested_col
-    );
-
-    if let Ok(mut stmt) = conn.prepare(&sql) {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1).ok().flatten(),
-                r.get::<_, Option<String>>(2).ok().flatten(),
-            ))
-        }) {
-            for row in rows.flatten() {
-                let (thread_id, status, payload_json) = row;
-                // Keep the first (latest) run per thread.
-                if map.contains_key(&thread_id) {
-                    continue;
-                }
-                let model = payload_json.as_deref().and_then(extract_model_from_payload);
-                map.insert(
-                    thread_id,
-                    RunInfo {
-                        status: status.unwrap_or_else(|| "unknown".to_string()),
-                        model,
-                    },
-                );
-            }
-        }
-    }
-    map
-}
-
-/// The model id from a payload_json (modelSelection or model field).
-fn extract_model_from_payload(payload_json: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(payload_json).ok()?;
-    extract_model_from_value(&val)
-}
-
-fn extract_model_from_value(val: &Value) -> Option<String> {
-    // ModelSelection can be a plain string or an object with a model id.
-    if let Some(m) = val.get("modelSelection") {
-        if let Some(s) = m.as_str() {
-            return Some(s.to_string());
-        }
-        if let Some(obj) = m.as_object() {
-            for key in ["model", "id", "modelId", "value"] {
-                if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-                    return Some(s.to_string());
-                }
-            }
-        }
-    }
-    // Fall back to a top-level model field.
-    if let Some(s) = val.get("model").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
-    }
-    None
-}
-
-/// Read the conversation of a thread from the turn items table, in ordinal order.
-/// User messages, assistant messages and tool calls become Messages; reasoning items,
-/// system notices, approvals, checkpoints and plans are not imported.
-fn read_thread_turn_items(
-    conn: &Connection,
-    thread_id: &str,
-    session_id: &str,
-    provenance: &SourceProvenance,
-    thread_started_at: Option<i64>,
-) -> Vec<Message> {
-    let mut messages: Vec<Message> = Vec::new();
-
-    let cols = table_columns(conn, "orchestration_v2_projection_turn_items");
-    if !cols.contains("thread_id") || !cols.contains("payload_json") {
-        return messages;
-    }
-
-    let type_col = if cols.contains("type") {
-        "type"
-    } else {
-        "NULL"
-    };
-    let ordinal_col = if cols.contains("ordinal") {
-        "ordinal"
-    } else {
-        "NULL"
-    };
-    let updated_col = if cols.contains("updated_at") {
-        "updated_at"
-    } else {
-        "NULL"
-    };
-    let status_col = if cols.contains("status") {
-        "status"
-    } else {
-        "NULL"
-    };
-
-    let payload_col = if cols.contains("payload_json") {
-        "payload_json"
-    } else {
-        "NULL"
-    };
-
-    let sql = format!(
-        "SELECT turn_item_id, {}, {}, {}, {}, {} FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY {}, turn_item_id ASC",
-        type_col, ordinal_col, updated_col, status_col, payload_col, ordinal_col
-    );
-
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return messages;
-    };
-    let Ok(rows) = stmt.query_map([thread_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1).ok().flatten(),
-            r.get::<_, Option<i64>>(2).ok().flatten(),
-            r.get::<_, Option<String>>(3).ok().flatten(),
-            r.get::<_, Option<String>>(4).ok().flatten(),
-            r.get::<_, String>(5)?,
-        ))
-    }) else {
-        return messages;
-    };
-
-    // Group turn items into messages. A user_message or assistant_message item starts a new
-    // Message; tool call items that follow are appended as blocks to the current Message.
-    // Tool result items are matched to their call by call_id within the same Message.
-    let mut current_blocks: Vec<ContentBlock> = Vec::new();
-    let mut current_role: Option<String> = None;
-    let mut current_native_id: Option<String> = None;
-    let mut current_at: Option<i64> = None;
-    // Pending tool calls awaiting their result, keyed by call_id.
-    let mut pending_calls: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-
-    macro_rules! flush_message {
-        () => {
-            if let Some(role) = current_role.take() {
-                if !current_blocks.is_empty() {
-                    let seq = (messages.len() + 1) as u32;
-                    let native_id = current_native_id.take();
-                    let m_id = normalized_message_id(
-                        session_id,
-                        native_id.as_deref(),
-                        &provenance.key(),
-                        provenance.generation,
-                        seq,
-                    );
-                    messages.push(Message {
-                        id: m_id,
-                        session_id: session_id.to_string(),
-                        native_id,
-                        seq,
-                        role,
-                        at: current_at.take().or(thread_started_at),
-                        blocks: std::mem::take(&mut current_blocks),
-                    });
-                } else {
-                    current_blocks.clear();
-                    current_native_id = None;
-                    current_at = None;
-                }
-                pending_calls.clear();
-            }
+        let driver = recorded
+            .or(configured.map(|c| c.driver.as_str()))
+            // The default instance of a driver has the driver's name.
+            .unwrap_or(instance);
+        let reads = if driver == REGISTRY_DRIVER {
+            let agent = configured.filter(|c| c.driver == REGISTRY_DRIVER)?.agent.as_deref()?;
+            registry_agent(agent, instance)?
+        } else {
+            DRIVERS.iter().find(|(d, _)| *d == driver)?.1
+        };
+        match reads {
+            Itself(_) => return None,
+            Not(entry) => found.insert(entry),
         };
     }
+    match found.len() {
+        0 => None,
+        1 => found.first().copied(),
+        _ => Some(None),
+    }
+}
 
-    for row in rows.flatten() {
-        let (item_id, item_type, _ordinal, updated_raw, _status, payload_json) = row;
-        let item_type = item_type.unwrap_or_default();
-        let at = updated_raw.as_deref().and_then(parse_time);
-        let Ok(val) = serde_json::from_str::<Value>(&payload_json) else {
-            continue;
-        };
+/// The registry agent of an instance. T3 Code names a new instance after its agent, for example
+/// `acpRegistry_devin`. When the name is that of another agent the instance was changed later, and its
+/// older threads are not from the agent that is set now: unknown.
+fn registry_agent(agent: &str, instance: &str) -> Option<Reads> {
+    let plain = |s: &str| -> String {
+        s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+    };
+    let (_, _, reads) = REGISTRY.iter().find(|(id, _, _)| *id == agent)?;
+    if let Some(slug) = instance.strip_prefix("acpRegistry_") {
+        let numbered = slug.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(['_', '-']);
+        let named = REGISTRY.iter().filter(|(id, name, _)| {
+            [slug, numbered].iter().any(|s| plain(s) == plain(id) || plain(s) == plain(name))
+        });
+        for (id, _, other) in named {
+            if *id != agent && other != reads {
+                return None;
+            }
+        }
+    }
+    Some(*reads)
+}
 
-        match item_type.as_str() {
-            "user_message" => {
-                flush_message!();
-                current_role = Some("user".to_string());
-                current_native_id = val
-                    .get("messageId")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| Some(item_id.clone()));
-                current_at = at;
-                if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
-                    if !text.is_empty() {
-                        current_blocks.push(ContentBlock::Text {
-                            text: text.to_string(),
-                        });
-                    }
+fn blocks_of(item: &Item, value: &Value) -> Vec<ContentBlock> {
+    let copy = |keys: &[&str]| -> Map<String, Value> {
+        keys.iter()
+            .filter_map(|k| Some((k.to_string(), value.get(*k).filter(|v| !v.is_null())?.clone())))
+            .collect()
+    };
+    let call = |name: &str, input: Value, files: Vec<String>| ContentBlock::ToolCall {
+        call_id: item.id.clone(),
+        native_id: Some(item.id.clone()),
+        name: name.into(),
+        input,
+        files,
+    };
+    let result = |output: Option<&Value>, is_error: Option<bool>| {
+        output.filter(|o| !o.is_null()).map(|o| ContentBlock::ToolResult {
+            call_id: item.id.clone(),
+            output: without_images(o),
+            is_error,
+        })
+    };
+    let failed = item.failed.then_some(true);
+    let mut blocks = Vec::new();
+    match item.kind.as_str() {
+        "user_message" | "assistant_message" => {
+            blocks.extend(text(value, "text").map(|t| ContentBlock::Text { text: t.into() }));
+            // The files stay with T3 Code; the message says that they were there.
+            for attachment in value.get("attachments").and_then(Value::as_array).into_iter().flatten() {
+                let name = text(attachment, "name").unwrap_or("file");
+                blocks.push(ContentBlock::Text { text: format!("[attachment: {name}]") });
+            }
+        }
+        "proposed_plan" => {
+            blocks.extend(text(value, "markdown").map(|t| ContentBlock::Text { text: t.into() }));
+        }
+        "todo_list" => {
+            let steps = value.get("steps").and_then(Value::as_array).into_iter().flatten();
+            let items: Vec<_> = steps
+                .filter_map(|s| {
+                    Some(ChecklistItem { text: text(s, "text")?.into(), checked: text(s, "status") == Some("completed") })
+                })
+                .collect();
+            if !items.is_empty() {
+                blocks.push(ContentBlock::Checklist { items });
+            }
+        }
+        "error" => {
+            let failure = value.get("failure").unwrap_or(&Value::Null);
+            blocks.push(ContentBlock::Error {
+                message: text(failure, "message").unwrap_or("unknown error").into(),
+                code: text(failure, "code").or(text(failure, "class")).map(str::to_string),
+            });
+        }
+        "command_execution" => {
+            let mut input = copy(&["description"]);
+            input.insert("command".into(), json!(text(value, "input").unwrap_or("")));
+            blocks.push(call("command_execution", Value::Object(input), Vec::new()));
+            let is_error = value
+                .get("outputIndicatesFailure")
+                .and_then(Value::as_bool)
+                .or_else(|| Some(value.get("exitCode")?.as_i64()? != 0))
+                .or(failed);
+            blocks.extend(result(value.get("output"), is_error));
+        }
+        "file_change" => {
+            let changes = value.get("changes").and_then(Value::as_array).into_iter().flatten();
+            let mut files: Vec<String> = Vec::new();
+            for name in text(value, "fileName").into_iter().chain(changes.filter_map(|c| text(c, "path"))) {
+                if !files.iter().any(|f| f == name) {
+                    files.push(name.into());
                 }
             }
-            "assistant_message" => {
-                flush_message!();
-                current_role = Some("assistant".to_string());
-                current_native_id = val
-                    .get("messageId")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| Some(item_id.clone()));
-                current_at = at;
-                if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
-                    if !text.is_empty() {
-                        current_blocks.push(ContentBlock::Text {
-                            text: text.to_string(),
-                        });
-                    }
-                }
+            let path = files.first().cloned();
+            let input = copy(&["fileName", "operation", "additions", "deletions", "changes"]);
+            blocks.push(call("file_change", Value::Object(input), files));
+            let part = |key: &str| text(value, key).map(str::to_string);
+            let (before, after, diff) = (part("oldStr"), part("newStr"), part("diffStr"));
+            if let Some(path) = path.filter(|_| before.is_some() || after.is_some() || diff.is_some()) {
+                blocks.push(ContentBlock::Edit { path, before, after, diff });
             }
-            "command_execution" => {
-                if current_role.is_none() {
-                    current_role = Some("assistant".to_string());
-                    current_native_id = Some(item_id.clone());
-                    current_at = at;
-                }
-                let input_str = val.get("input").and_then(|v| v.as_str()).unwrap_or("");
-                let description = val.get("description").and_then(|v| v.as_str());
-                let mut input_map = serde_json::Map::new();
-                input_map.insert("command".into(), Value::String(input_str.to_string()));
-                if let Some(d) = description {
-                    input_map.insert("description".into(), Value::String(d.to_string()));
-                }
-                let input = Value::Object(input_map);
-                let mut files = Vec::new();
-                extract_files_from_value(&input, &mut files);
+        }
+        "file_search" | "web_search" => {
+            blocks.push(call(&item.kind, Value::Object(copy(&["pattern", "patterns"])), Vec::new()));
+            blocks.extend(result(value.get("results"), failed));
+        }
+        "dynamic_tool" => {
+            let input = without_images(value.get("input").unwrap_or(&Value::Null));
+            let mut files = Vec::new();
+            extract_files_from_value(&input, &mut files);
+            blocks.push(call(text(value, "toolName").unwrap_or("tool"), input, files));
+            blocks.extend(result(value.get("output"), failed));
+        }
+        "subagent" => {
+            blocks.push(call("subagent", Value::Object(copy(&["prompt", "driver", "childThreadId"])), Vec::new()));
+            blocks.extend(result(value.get("result"), failed));
+        }
+        _ => {}
+    }
+    blocks
+}
 
-                let call_id = item_id.clone();
-                pending_calls.insert(call_id.clone(), current_blocks.len());
-                current_blocks.push(ContentBlock::ToolCall {
-                    call_id: call_id.clone(),
-                    native_id: Some(call_id),
-                    name: "command_execution".to_string(),
-                    input,
-                    files,
-                });
+/// A tool can return an image as text in base64. It is of no use in the archive and can be large.
+fn without_images(value: &Value) -> Value {
+    const LONG: usize = 1024;
+    let omitted = || json!("[image omitted]");
+    match value {
+        Value::String(s) if s.len() > LONG && s.starts_with("data:image/") => omitted(),
+        Value::Array(all) => all.iter().map(without_images).collect(),
+        Value::Object(map) => {
+            let image = text(value, "type") == Some("image")
+                || ["mimeType", "media_type"].iter().any(|k| text(value, k).is_some_and(|m| m.starts_with("image/")));
+            let clean = |(key, inner): (&String, &Value)| {
+                let long = inner.as_str().is_some_and(|s| s.len() > LONG);
+                (key.clone(), if image && key == "data" && long { omitted() } else { without_images(inner) })
+            };
+            Value::Object(map.iter().map(clean).collect())
+        }
+        other => other.clone(),
+    }
+}
 
-                // The result may already be on the same item.
-                let output = val.get("output").cloned().unwrap_or(Value::Null);
-                if !output.is_null() {
-                    let exit_code = val.get("exitCode").and_then(|v| v.as_i64());
-                    let is_error = val
-                        .get("outputIndicatesFailure")
-                        .and_then(|v| v.as_bool())
-                        .or_else(|| exit_code.map(|c| c != 0));
-                    current_blocks.push(ContentBlock::ToolResult {
-                        call_id: item_id.clone(),
-                        output,
-                        is_error,
-                    });
-                    pending_calls.remove(&item_id);
-                }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tables above must stay true when an importer is added: an agent that Armillary reads
+    /// itself, and every importer named here, exists; an agent said not to be read has no importer.
+    #[test]
+    fn the_agent_tables_agree_with_the_importers() {
+        let adapters = crate::builtin_adapters();
+        let importer = |id: &str| adapters.iter().find(|a| a.id == id).map(|a| !a.history_sources.is_empty());
+        for reads in DRIVERS.iter().map(|d| d.1).chain(REGISTRY.iter().map(|r| r.2)) {
+            match reads {
+                Itself(id) => assert_eq!(importer(id), Some(true), "{id} has an importer"),
+                Not(Some(id)) => assert_eq!(importer(id), Some(false), "{id} is listed and has no importer"),
+                Not(None) => {}
             }
-            "file_change" => {
-                if current_role.is_none() {
-                    current_role = Some("assistant".to_string());
-                    current_native_id = Some(item_id.clone());
-                    current_at = at;
-                }
-                let file_name = val
-                    .get("fileName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let operation = val.get("operation").and_then(|v| v.as_str());
-                let mut input_map = serde_json::Map::new();
-                input_map.insert("fileName".into(), Value::String(file_name.clone()));
-                if let Some(op) = operation {
-                    input_map.insert("operation".into(), Value::String(op.to_string()));
-                }
-                if let Some(additions) = val.get("additions").and_then(|v| v.as_i64()) {
-                    input_map.insert("additions".into(), Value::from(additions));
-                }
-                if let Some(deletions) = val.get("deletions").and_then(|v| v.as_i64()) {
-                    input_map.insert("deletions".into(), Value::from(deletions));
-                }
-                let input = Value::Object(input_map);
-
-                current_blocks.push(ContentBlock::ToolCall {
-                    call_id: item_id.clone(),
-                    native_id: Some(item_id.clone()),
-                    name: "file_change".to_string(),
-                    input,
-                    files: vec![file_name],
-                });
+        }
+        // No agent with an importer is taken for one without, under its own id or name.
+        for adapter in adapters.iter().filter(|a| !a.history_sources.is_empty()) {
+            for (id, name, reads) in REGISTRY.iter().filter(|(_, _, r)| matches!(r, Not(_))) {
+                assert!(*id != adapter.id && *name != adapter.name, "{id} is read by {} ({reads:?})", adapter.id);
             }
-            "file_search" => {
-                if current_role.is_none() {
-                    current_role = Some("assistant".to_string());
-                    current_native_id = Some(item_id.clone());
-                    current_at = at;
-                }
-                let pattern = val.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-                let mut input_map = serde_json::Map::new();
-                input_map.insert("pattern".into(), Value::String(pattern.to_string()));
-                let input = Value::Object(input_map);
-                let mut files = Vec::new();
-                extract_files_from_value(&input, &mut files);
-
-                current_blocks.push(ContentBlock::ToolCall {
-                    call_id: item_id.clone(),
-                    native_id: Some(item_id.clone()),
-                    name: "file_search".to_string(),
-                    input,
-                    files,
-                });
-
-                if let Some(results) = val.get("results").and_then(|v| v.as_array()) {
-                    current_blocks.push(ContentBlock::ToolResult {
-                        call_id: item_id.clone(),
-                        output: Value::Array(results.clone()),
-                        is_error: Some(false),
-                    });
-                }
-            }
-            "web_search" => {
-                if current_role.is_none() {
-                    current_role = Some("assistant".to_string());
-                    current_native_id = Some(item_id.clone());
-                    current_at = at;
-                }
-                let patterns = val
-                    .get("patterns")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let mut input_map = serde_json::Map::new();
-                input_map.insert("patterns".into(), Value::Array(patterns));
-                let input = Value::Object(input_map);
-
-                current_blocks.push(ContentBlock::ToolCall {
-                    call_id: item_id.clone(),
-                    native_id: Some(item_id.clone()),
-                    name: "web_search".to_string(),
-                    input,
-                    files: Vec::new(),
-                });
-
-                if let Some(results) = val.get("results").and_then(|v| v.as_array()) {
-                    current_blocks.push(ContentBlock::ToolResult {
-                        call_id: item_id.clone(),
-                        output: Value::Array(results.clone()),
-                        is_error: Some(false),
-                    });
-                }
-            }
-            // Reasoning, system notices, approvals, checkpoints, plans, errors, compaction,
-            // handoffs, forks, subagents and request cards are not imported.
-            _ => {}
         }
     }
 
-    flush_message!();
-
-    messages
-}
-
-/// A time as T3 Code stores it: ISO 8601 with a time zone.
-fn parse_time(s: &str) -> Option<i64> {
-    parse_timestamp(&Value::String(s.to_string()), None)
+    #[test]
+    fn a_renamed_instance_is_unknown() {
+        assert_eq!(registry_agent("devin", "acpRegistry_devin"), Some(Not(Some("devin"))));
+        assert_eq!(registry_agent("devin", "acpRegistry_devin_2"), Some(Not(Some("devin"))));
+        assert_eq!(registry_agent("devin", "work"), Some(Not(Some("devin"))));
+        assert_eq!(registry_agent("devin", "acpRegistry_kimi_code"), None);
+        assert_eq!(registry_agent("something-new", "acpRegistry_something_new"), None);
+    }
 }

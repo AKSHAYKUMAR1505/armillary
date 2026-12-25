@@ -1,0 +1,26 @@
+{
+  "providerInstances": {
+    "acpRegistry_devin": {
+      "driver": "acpRegistry",
+      "displayName": "Devin",
+      "environment": [
+        {
+          "name": "INVENTED_API_KEY",
+          "value": "invented-secret-value",
+          "sensitive": true
+        }
+      ],
+      "config": {
+        "source": "registry",
+        "agentId": "devin"
+      }
+    },
+    "acpRegistry_factory_droid": {
+      "driver": "acpRegistry",
+      "displayName": "Factory Droid",
+      "config": {
+        "agentId": "factory-droid"
+      }
+    }
+  }
+}
