@@ -393,18 +393,17 @@ export function getMockLiveList(): LiveListResult {
   };
 }
 
-const sessionCache = new Map<string, Session>();
-
-/** Look up the archived sessions behind live observations (cached; unknown ids are retried later). */
+/** Archive rows can change between observations, even when the session ID stays the same. */
 async function sessionsFor(lives: Live[]): Promise<Map<string, Session>> {
-  const missing = lives.map((l) => l.session_id).filter((id) => !sessionCache.has(id));
+  const sessions = new Map<string, Session>();
+  const ids = new Set(lives.map((live) => live.session_id));
   await Promise.all(
-    [...new Set(missing)].map(async (id) => {
+    [...ids].map(async (id) => {
       const s = await sessionGet(id).catch(() => null);
-      if (s) sessionCache.set(id, s);
+      if (s) sessions.set(id, s);
     }),
   );
-  return sessionCache;
+  return sessions;
 }
 
 let familyCache: Map<string, string> | null = null;
@@ -448,6 +447,5 @@ export async function watchLiveModel(
 
 /** Test helper. */
 export function resetLiveCaches(): void {
-  sessionCache.clear();
   familyCache = null;
 }
