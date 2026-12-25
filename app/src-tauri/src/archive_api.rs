@@ -1228,6 +1228,7 @@ mod tests {
 
     #[test]
     fn a_start_removes_old_snapshots_and_leaves_one_in_use() {
+        use crate::archive_api::testkit::tmp;
         let temp = tmp();
         for name in ["armillary-sqlite-old", "armillary-sqlite-new", "unrelated"] {
             std::fs::create_dir(temp.path().join(name)).unwrap();
