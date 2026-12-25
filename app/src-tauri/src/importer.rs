@@ -1694,6 +1694,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        // The record is in the archive a moment before the watcher reports that it is done.
+        let run_finished = |p: &ImportPayload| p.agent_id.is_empty() && p.phase == "finished";
+        let mut progress: Vec<ImportPayload> = Vec::new();
+        while !progress.iter().any(run_finished) && Instant::now() < deadline {
+            progress.extend(rx.recv_timeout(Duration::from_millis(100)));
+        }
         drop(_guard);
         drop(watcher);
 
@@ -1702,9 +1708,8 @@ mod tests {
         assert_eq!(page.total, 2);
 
         // And the watcher reported progress on its stream.
-        let progress: Vec<ImportPayload> = rx.try_iter().collect();
         assert!(
-            progress.iter().any(|p| p.agent_id.is_empty() && p.phase == "finished"),
+            progress.iter().any(run_finished),
             "watcher emitted a run-level finished import:progress event"
         );
         assert!(
