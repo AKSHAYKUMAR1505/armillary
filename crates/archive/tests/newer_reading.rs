@@ -307,22 +307,44 @@ fn a_newer_reading_with_smaller_numbers_never_lowers_the_token_counts() {
 
 #[test]
 fn a_newer_reading_with_smaller_numbers_keeps_the_details_of_the_session() {
+    let detailed = |mut batch: ImportBatch| {
+        let s = &mut batch.sessions[0].session;
+        s.ended_at = Some(1_700_000_009_000);
+        s.completion = Some(Evidence {
+            kind: "native_status".into(),
+            detail: "synthetic".into(),
+            native_event_id: None,
+            at: None,
+        });
+        s.installation_id = Some("install".into());
+        s.parent_id = Some("parent".into());
+        s.native_parent_id = Some("native-parent".into());
+        batch
+    };
     let archive = archive();
-    archive.import_batch(&batch(3, 1, "p")).unwrap();
-    let without: [fn(&mut NormalizedSession); 5] = [
+    archive.import_batch(&detailed(batch(3, 1, "p"))).unwrap();
+    let without: [fn(&mut NormalizedSession); 10] = [
         |s| s.session.title = None,
         |s| s.session.project_root = None,
         |s| s.session.model = None,
         |s| s.session.started_at = None,
+        |s| s.session.ended_at = None,
+        |s| (s.session.ended_at, s.session.completion) = (None, None),
+        |s| s.session.installation_id = None,
+        |s| s.session.parent_id = None,
+        |s| s.session.native_parent_id = None,
         |s| s.messages[1].at = None,
     ];
     for (i, remove) in without.into_iter().enumerate() {
-        let mut new = shorter_reading(3);
-        assert!(new.sessions[0].session.model.is_some());
+        let mut new = detailed(shorter_reading(3));
         remove(&mut new.sessions[0]);
-        assert!(archive.import_batch(&new).is_err(), "{i}");
+        let refused = archive.import_batch(&new);
+        assert!(
+            matches!(&refused, Err(ArchiveError::Invalid(why)) if why.contains("rotation or truncation")),
+            "{i}: {refused:?}"
+        );
     }
-    assert!(archive.import_batch(&shorter_reading(3)).unwrap().applied);
+    assert!(archive.import_batch(&detailed(shorter_reading(3))).unwrap().applied);
 }
 
 /// Readers get a new version because they read something better, so the text can differ from the older one.
