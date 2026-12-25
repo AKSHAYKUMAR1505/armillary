@@ -193,3 +193,171 @@ fn a_named_session_without_messages_stays_when_another_one_is_read_from_its_file
         assert_eq!(archive.sessions_query(&SessionFilter::default()).unwrap().total, sessions, "named {named}");
     }
 }
+
+/// The same file read by a newer importer, whose checkpoint is smaller than the accepted one.
+fn shorter_reading(messages: u32) -> ImportBatch {
+    let mut new = batch(messages, 2, "p");
+    new.source.adapter_version = "2".into();
+    new.source.checkpoint.offset = 1;
+    new.sessions[0].session.provenance = new.source.clone();
+    new
+}
+
+#[test]
+fn a_newer_reading_with_smaller_numbers_comes_in_when_it_has_every_message() {
+    let archive = archive();
+    archive.import_batch(&batch(3, 1, "p")).unwrap();
+    assert!(archive.import_batch(&shorter_reading(4)).unwrap().applied);
+    for text in ["canary1", "canary2", "canary3", "canary4"] {
+        assert_eq!(archive.search(text, &Default::default()).unwrap().len(), 1, "{text}");
+    }
+}
+
+#[test]
+fn a_newer_reading_with_smaller_numbers_is_refused_when_a_message_is_gone() {
+    let archive = archive();
+    archive.import_batch(&batch(3, 1, "p")).unwrap();
+    let mut other_order = shorter_reading(3);
+    let messages = &mut other_order.sessions[0].messages;
+    let first = messages[0].blocks.clone();
+    messages[0].blocks = messages[2].blocks.clone();
+    messages[2].blocks = first;
+    let mut other_session = shorter_reading(3);
+    other_session.sessions.clear();
+    for new in [shorter_reading(2), other_order, other_session] {
+        assert!(archive.import_batch(&new).is_err());
+        for text in ["canary1", "canary2", "canary3"] {
+            assert_eq!(archive.search(text, &Default::default()).unwrap().len(), 1, "{text}");
+        }
+    }
+}
+
+/// Two equal messages are two messages: one that is left does not stand for both.
+#[test]
+fn a_newer_reading_with_smaller_numbers_needs_equal_messages_as_often_as_before() {
+    let archive = archive();
+    let mut old = batch(3, 1, "p");
+    let same = old.sessions[0].messages[0].clone();
+    for m in &mut old.sessions[0].messages {
+        m.blocks = same.blocks.clone();
+        m.role = same.role.clone();
+    }
+    archive.import_batch(&old).unwrap();
+    let mut new = shorter_reading(2);
+    for m in &mut new.sessions[0].messages {
+        m.blocks = same.blocks.clone();
+        m.role = same.role.clone();
+    }
+    assert!(archive.import_batch(&new).is_err());
+    assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 3);
+}
+
+fn text(text: &str) -> ContentBlock {
+    ContentBlock::Text { text: text.into() }
+}
+
+#[test]
+fn a_newer_reading_with_smaller_numbers_needs_every_block_in_its_place() {
+    for blocks in [vec![text("a")], vec![text("a"), text("b")], vec![text("b"), text("a"), text("c")]] {
+        let archive = archive();
+        let mut old = batch(1, 1, "p");
+        old.sessions[0].messages[0].blocks = vec![text("a"), text("b"), text("a")];
+        archive.import_batch(&old).unwrap();
+        let mut new = shorter_reading(1);
+        new.sessions[0].messages[0].blocks = blocks;
+        assert!(archive.import_batch(&new).is_err());
+        let mut new = shorter_reading(1);
+        new.sessions[0].messages[0].blocks = vec![text("a"), text("new"), text("b"), text("a")];
+        assert!(archive.import_batch(&new).unwrap().applied);
+    }
+}
+
+#[test]
+fn a_newer_reading_with_smaller_numbers_never_lowers_the_token_counts() {
+    let count = |input: Option<u64>, output: Option<u64>| {
+        Usage::from_observations(vec![UsageObservation {
+            event_id: "total".into(),
+            semantics: UsageSemantics::Delta,
+            input_tokens: input,
+            output_tokens: output,
+            at: Some(1_700_000_000_000),
+        }])
+        .unwrap()
+    };
+    let archive = archive();
+    let mut old = batch(3, 1, "p");
+    old.sessions[0].session.usage = count(Some(100), Some(10));
+    archive.import_batch(&old).unwrap();
+    let id = &old.sessions[0].session.id;
+    let stored = || {
+        let usage = archive.get_session(id).unwrap().unwrap().usage;
+        (usage.input_tokens, usage.output_tokens)
+    };
+    for lower in [count(Some(5), Some(10)), count(Some(100), Some(9)), count(None, Some(10)), Usage::default()] {
+        let mut new = shorter_reading(4);
+        new.sessions[0].session.usage = lower;
+        assert!(archive.import_batch(&new).is_err());
+        assert_eq!(stored(), (Some(100), Some(10)));
+    }
+    let mut new = shorter_reading(4);
+    new.sessions[0].session.usage = count(Some(120), Some(10));
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(stored(), (Some(120), Some(10)));
+}
+
+#[test]
+fn a_newer_reading_with_smaller_numbers_keeps_the_details_of_the_session() {
+    let detailed = |mut batch: ImportBatch| {
+        let s = &mut batch.sessions[0].session;
+        s.ended_at = Some(1_700_000_009_000);
+        s.completion = Some(Evidence {
+            kind: "native_status".into(),
+            detail: "synthetic".into(),
+            native_event_id: None,
+            at: None,
+        });
+        s.installation_id = Some("install".into());
+        s.parent_id = Some("parent".into());
+        s.native_parent_id = Some("native-parent".into());
+        batch
+    };
+    let archive = archive();
+    archive.import_batch(&detailed(batch(3, 1, "p"))).unwrap();
+    let without: [fn(&mut NormalizedSession); 10] = [
+        |s| s.session.title = None,
+        |s| s.session.project_root = None,
+        |s| s.session.model = None,
+        |s| s.session.started_at = None,
+        |s| s.session.ended_at = None,
+        |s| (s.session.ended_at, s.session.completion) = (None, None),
+        |s| s.session.installation_id = None,
+        |s| s.session.parent_id = None,
+        |s| s.session.native_parent_id = None,
+        |s| s.messages[1].at = None,
+    ];
+    for (i, remove) in without.into_iter().enumerate() {
+        let mut new = detailed(shorter_reading(3));
+        remove(&mut new.sessions[0]);
+        let refused = archive.import_batch(&new);
+        assert!(
+            matches!(&refused, Err(ArchiveError::Invalid(why)) if why.contains("rotation or truncation")),
+            "{i}: {refused:?}"
+        );
+    }
+    assert!(archive.import_batch(&detailed(shorter_reading(3))).unwrap().applied);
+}
+
+/// Readers get a new version because they read something better, so the text can differ from the older one.
+/// Only a reading with smaller numbers has to hold everything.
+#[test]
+fn a_newer_reading_can_correct_what_the_older_one_stored() {
+    let archive = archive();
+    archive.import_batch(&batch(3, 1, "p")).unwrap();
+    let mut new = batch(3, 2, "p");
+    new.source.adapter_version = "2".into();
+    new.sessions[0].session.provenance = new.source.clone();
+    new.sessions[0].messages[1].blocks = vec![ContentBlock::Text { text: "corrected".into() }];
+    assert!(archive.import_batch(&new).unwrap().applied);
+    assert_eq!(archive.search("corrected", &Default::default()).unwrap().len(), 1);
+    assert!(archive.search("canary2", &Default::default()).unwrap().is_empty());
+}
