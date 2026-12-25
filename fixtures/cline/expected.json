@@ -14,7 +14,7 @@
         },
         "source_id": "cline-history",
         "adapter_id": "cline",
-        "adapter_version": "1.0.0",
+        "adapter_version": "1.1.0",
         "source_path": "sessions/1728740000000_abcde/1728740000000_abcde.json",
         "file_identity": "synthetic:sessions/1728740000000_abcde/1728740000000_abcde.json",
         "generation": 1,

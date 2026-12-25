@@ -2128,6 +2128,84 @@ mod tests {
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
 
+    /// Armillary 0.1.2 left the tool results out of these tasks (reader 1.0.0). The files have not changed
+    /// since, so only the reader's new version says that they have to be read again.
+    #[test]
+    fn a_task_of_the_cline_family_gets_its_tool_results_after_an_update() {
+        for (agent, extension) in [
+            ("cline", "saoudrizwan.claude-dev"),
+            ("roo-code", "rooveterinaryinc.roo-cline"),
+            ("kilo-code", "kilocode.kilo-code"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().canonicalize().unwrap();
+            let storage = match TargetOs::current() {
+                TargetOs::Macos => "Library/Application Support/Code/User/globalStorage",
+                _ => ".config/Code/User/globalStorage",
+            };
+            let data = home.join(storage).join(extension);
+            let task = data.join("tasks/t1");
+            std::fs::create_dir_all(&task).unwrap();
+            let api = r#"[
+                {"role":"user","content":"Read the notes","ts":1791816000000},
+                {"role":"assistant","content":[{"type":"text","text":"Reading"},{"type":"tool_use","id":"c1","name":"read_file","input":{"path":"notes.md"}}],"ts":1791816001000},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"quillfern"}],"ts":1791816002000},
+                {"role":"assistant","content":"Done","ts":1791816003000}
+            ]"#;
+            std::fs::write(task.join("api_conversation_history.json"), api).unwrap();
+
+            let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+            let env = scoped_env(&home);
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            archive
+                .register_agent(&armillary_model::Agent {
+                    id: adapter.id.clone(),
+                    name: adapter.name.clone(),
+                    vendor: adapter.vendor.clone(),
+                    family: adapter.family.clone(),
+                    kind: adapter.kind.clone(),
+                })
+                .unwrap();
+
+            // What 0.1.2 stored for this task.
+            let context = orrery_adapters::engine::SourceContext {
+                store: store_identity(&adapter, &data),
+                approved_roots: vec![data.clone()],
+                installation_id: None,
+                generation: 1,
+                revision: 1,
+            };
+            let mut before = adapter.clone();
+            before.adapter_version = "1.0.0".into();
+            let mut stored = 0;
+            for source in &before.history_sources {
+                for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap() {
+                    for session in &mut batch.sessions {
+                        for message in &mut session.messages {
+                            message.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
+                        }
+                        session.messages.retain(|m| !m.blocks.is_empty());
+                        stored += session.messages.len();
+                    }
+                    archive.import_batch(&batch).unwrap();
+                }
+            }
+            assert_eq!(stored, 3, "{agent}");
+            assert!(archive.search("quillfern", &SearchFilter::default()).unwrap().is_empty(), "{agent}");
+
+            let targets = vec![ImportTarget { adapter, data_dirs: vec![data] }];
+            let importer = Importer::new(archive.clone());
+            // The second run finds nothing new.
+            for _ in 0..2 {
+                importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+                let diagnostics = archive.recent_diagnostics(100).unwrap();
+                assert!(diagnostics.is_empty(), "{agent}: {diagnostics:?}");
+                assert_eq!(archive.stats().unwrap().messages, 4, "{agent}");
+                assert_eq!(archive.search("quillfern", &SearchFilter::default()).unwrap().len(), 1, "{agent}");
+            }
+        }
+    }
+
     /// The agent replaced a transcript by a shorter one and goes on writing to it. The replies that only
     /// the old file held stay in the archive, and so do their tokens.
     #[test]

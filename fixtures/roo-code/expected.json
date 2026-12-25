@@ -14,7 +14,7 @@
         },
         "source_id": "roo-code-history",
         "adapter_id": "roo-code",
-        "adapter_version": "1.0.0",
+        "adapter_version": "1.1.0",
         "source_path": "tasks/roo-task-4001/history_item.json",
         "file_identity": "synthetic:tasks/roo-task-4001/history_item.json",
         "generation": 1,
