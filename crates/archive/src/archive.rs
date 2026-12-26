@@ -479,6 +479,10 @@ impl Archive {
                     let earlier = EarlierUsage::missing_from(&previous, &session);
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
+                    if tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND restored=1")?.exists(params![session.id])? {
+                        // The recovered messages go too. A third file can still have them.
+                        read_others_again(tx, &key, &session.id)?;
+                    }
                     tx.execute("DELETE FROM messages WHERE session_id=?1", params![session.id])?;
                     keep_earlier(previous, &mut session);
                 } else if carried_on.contains(&session.id) {
@@ -1664,29 +1668,24 @@ fn against_other_file(
     let recovering = replay && tx.prepare_cached(
         "SELECT 1 FROM sources WHERE source_key=?1 AND tombstoned=0",
     )?.exists(params![stored.provenance.key()])?;
-    let accepted = if recovering {
-        let mut stmt = tx.prepare("SELECT payload FROM messages WHERE session_id=?1 AND restored=0 ORDER BY seq")?;
-        decode_rows(&mut stmt, params![stored.id])?
-    } else {
-        load_messages(tx, &stored.id)?
-    };
-    let (old, new) = (accepted.len(), normalized.messages.len());
-    let mut cleaned = Vec::new();
-    for (stored, now) in accepted.iter().zip(&normalized.messages) {
-        if same_message(stored, now) {
-            continue;
-        }
-        let previous = Accepted::new(stored);
-        if !previous.is(|stored| same_message(stored, now)) {
-            if !recovering && tx.prepare_cached(
-                "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
-            )?.exists(params![now.session_id, stored.seq])? {
-                return Ok(Some(OtherFile::Conflict(now.seq)));
-            }
+    let mut real = tx.prepare("SELECT payload FROM messages WHERE session_id=?1 AND restored=0 ORDER BY seq")?;
+    let mut accepted = if recovering { decode_rows(&mut real, params![stored.id])? } else { load_messages(tx, &stored.id)? };
+    let mut cleaned = same_start(&accepted, &normalized.messages);
+    if let Err(at) = cleaned {
+        // Recovered rows only fill gaps. A copy that goes on in another way there is
+        // compared with what the owner itself has, as if nothing had been recovered.
+        if recovering || !tx.prepare_cached(
+            "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
+        )?.exists(params![stored.id, accepted[at].seq])? {
             return Ok(None);
         }
-        cleaned.extend(previous.cleaned().cloned());
+        accepted = decode_rows(&mut real, params![stored.id])?;
+        cleaned = same_start(&accepted, &normalized.messages);
     }
+    let Ok(cleaned) = cleaned else {
+        return Ok(None);
+    };
+    let (old, new) = (accepted.len(), normalized.messages.len());
     let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
     let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
     if recovering && more {
@@ -1706,6 +1705,22 @@ fn against_other_file(
         return Ok(Some(OtherFile::Restore { common: old }));
     }
     Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
+}
+/// Compares the messages up to the end of the shorter list. Gives the accepted ones whose picture data the
+/// new reading leaves out, as they are without it, or the place of the first one that differs.
+fn same_start(accepted: &[Message], now: &[Message]) -> std::result::Result<Vec<Message>, usize> {
+    let mut cleaned = Vec::new();
+    for (at, (stored, now)) in accepted.iter().zip(now).enumerate() {
+        if same_message(stored, now) {
+            continue;
+        }
+        let stored = Accepted::new(stored);
+        if !stored.is(|stored| same_message(stored, now)) {
+            return Err(at);
+        }
+        cleaned.extend(stored.cleaned().cloned());
+    }
+    Ok(cleaned)
 }
 /// The files agree up to the end of the shorter one. Leave the owner's provenance
 /// and message ids alone. Another copy may already have filled some gaps.

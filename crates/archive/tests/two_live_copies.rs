@@ -741,24 +741,57 @@ fn when_both_go_on_the_second_branch_is_refused_whole() {
 }
 
 #[test]
-fn a_new_generation_cannot_mix_a_changed_recovered_row_with_its_new_tail() {
-    let archive = archive();
-    let b = first(5, 5, 1, "b.jsonl", false);
-    let short = first(2, 6, 2, "a.jsonl", false);
-    archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
-    archive.import_batch(&b).unwrap();
-    archive.import_batch(&short).unwrap();
-    archive.import_batch(&b).unwrap();
-    let mut changed = first(6, 6, 1, "b.jsonl", false);
-    changed.source.generation = 2;
-    revision(&mut changed, 1);
-    say(&mut changed, 4, "otherfive");
-    let outcome = archive.import_batch(&nameless(changed)).unwrap();
-    assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
-    assert_eq!(archive.source_checkpoint(&b.source.key()).unwrap(), Some(b.source));
-    assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
-    assert_eq!(found(&archive, "otherfive"), 0);
-    assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
+fn a_copy_that_goes_on_after_a_second_shortening_loses_nothing() {
+    for ids in [true, false] {
+        let archive = archive();
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+        archive.import_batch(&b).unwrap();
+        archive.import_batch(&first(4, 6, 2, "a.jsonl", ids)).unwrap();
+        archive.import_batch(&b).unwrap();
+        // Only the fifth message is left of the copy when it goes on.
+        archive.import_batch(&first(1, 7, 3, "a.jsonl", ids)).unwrap();
+        assert_eq!(words(&archive), [1, 0, 0, 0, 1, 0]);
+        let more = first(6, 6, 2, "b.jsonl", ids);
+        let result = archive.import_batch(&more).unwrap();
+        assert!(result.applied, "{result:?}");
+        assert_eq!(words(&archive), [1; 6]);
+        let messages = archive.session_messages(&more.sessions[0].session.id).unwrap();
+        assert_eq!(messages, more.sessions[0].messages);
+        assert_eq!(archive.import_batch(&more).unwrap().reason.as_deref(), Some("replay"));
+    }
+}
+
+#[test]
+fn a_copy_can_finish_a_recovered_message_and_go_on() {
+    for (ids, third) in [(true, false), (false, false), (true, true), (false, true)] {
+        let archive = archive();
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        let short = first(2, 6, 2, "a.jsonl", ids);
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+        archive.import_batch(&b).unwrap();
+        if third {
+            archive.import_batch(&first(5, 5, 1, "c.jsonl", ids)).unwrap();
+        }
+        archive.import_batch(&short).unwrap();
+        archive.import_batch(&b).unwrap();
+        let mut changed = first(6, 6, 2, "b.jsonl", ids);
+        say(&mut changed, 4, "finishedfive");
+        assert!(archive.import_batch(&changed).unwrap().applied);
+        assert_eq!(words(&archive), [1, 1, 1, 1, 0, 1]);
+        assert_eq!(found(&archive, "finishedfive"), 1);
+        assert_eq!(archive.source_checkpoint(&b.source.key()).unwrap(), Some(changed.source.clone()));
+        let messages = archive.session_messages(&changed.sessions[0].session.id).unwrap();
+        assert_eq!(messages, changed.sessions[0].messages);
+        // The older copies change nothing and are not asked for again.
+        for path in ["a.jsonl", "c.jsonl"].into_iter().take(1 + usize::from(third)) {
+            let old = if path == "a.jsonl" { short.clone() } else { first(5, 5, 1, path, ids) };
+            assert!(!archive.import_batch(&old).unwrap().applied);
+            assert!(!archive.needs_reading(&old.source.key()).unwrap());
+        }
+        assert_eq!(archive.session_messages(&changed.sessions[0].session.id).unwrap(), messages);
+        assert_eq!(archive.import_batch(&changed).unwrap().reason.as_deref(), Some("replay"));
+    }
 }
 
 #[test]
