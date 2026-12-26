@@ -4187,7 +4187,7 @@ mod masking_round_5 {
     fn long_lines_are_masked_in_linear_time() {
         // A rules file is masked whole before its preview is cut, so one long line must not hang.
         // This test catches quadratic blowups (one input once took 346 s), not machine speed: for
-        // each shape it times n and 4n in the same run (best of two each) and requires clearly
+        // each shape it times n and 4n in the same run (the best of several each) and requires clearly
         // sub-quadratic growth, with a generous absolute limit only as a net. The 4n size is the
         // size this test always used.
         fn build(shape: &str, n: usize) -> String {
@@ -4208,27 +4208,22 @@ mod masking_round_5 {
         ] {
             let small = build(shape, small_n);
             let large = build(shape, large_n);
+            let once = |text: &str| {
+                let started = std::time::Instant::now();
+                assert!(!mask_preview(text).0.contains("canarypw"));
+                assert!(!mask_arg_value(text).0.contains("canarypw"));
+                started.elapsed()
+            };
+            // A busy machine only ever adds time, and a pause can be longer than a whole short run:
+            // short runs are repeated more often, and the best one counts.
             let time = |text: &str| {
-                (0..2)
-                    .map(|_| {
-                        let started = std::time::Instant::now();
-                        assert!(!mask_preview(text).0.contains("canarypw"));
-                        assert!(!mask_arg_value(text).0.contains("canarypw"));
-                        started.elapsed()
-                    })
-                    .min()
-                    .unwrap()
+                let first = once(text);
+                let more = if first < std::time::Duration::from_millis(20) { 30 } else { 1 };
+                (0..more).map(|_| once(text)).fold(first, std::time::Duration::min)
             };
-            let measure = || {
-                let (t_small, t_large) = (time(&small), time(&large));
-                (t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9), t_small, t_large)
-            };
-            // A pause of a busy machine can spoil a measurement below a millisecond. Quadratic
-            // work stays near 16x in every try.
-            let (growth, t_small, t_large) = (0..3)
-                .map(|_| measure())
-                .find(|(growth, ..)| *growth < 10.0)
-                .unwrap_or_else(measure);
+            let t_small = time(&small);
+            let t_large = time(&large);
+            let growth = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
             assert!(
                 growth < 10.0,
                 "{shape}: growth {growth:.1}x from {small_n} to {large_n} repeats ({t_small:?} -> {t_large:?})"
