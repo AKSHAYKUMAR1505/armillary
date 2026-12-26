@@ -685,7 +685,11 @@ fn search_decodes_only_one_bounded_argument_container() {
 }
 
 fn multiline_tool() -> ImportBatch {
-    let mut b = batch(2, 1, "p");
+    tool_batch("p")
+}
+
+fn tool_batch(profile: &str) -> ImportBatch {
+    let mut b = batch(2, 1, profile);
     b.sessions[0].messages[1].blocks.push(ContentBlock::ToolCall {
         call_id: "c".into(),
         native_id: Some("c".into()),
@@ -701,25 +705,116 @@ fn multiline_tool() -> ImportBatch {
     b
 }
 
-#[test]
-fn search_upgrade_retries_once_and_accepts_older_writers() {
+fn old_search(profiles: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.db");
-    let b = multiline_tool();
     let a = Archive::open(&path).unwrap();
     a.register_agent(&agent("test")).unwrap();
-    a.import_batch(&b).unwrap();
+    for profile in profiles {
+        a.import_batch(&tool_batch(profile)).unwrap();
+    }
     drop(a);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE old_rows(rowid INTEGER PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL);
+         INSERT INTO old_rows SELECT rowid,session_id,message_id FROM search_rows;
+         DROP TABLE search_rows;
+         ALTER TABLE old_rows RENAME TO search_rows;
+         CREATE INDEX idx_cf_search_session ON search_rows(session_id);
+         UPDATE search_index SET text='nzebraflag' WHERE block_index=1;",
+    ).unwrap();
+    (dir, path)
+}
 
-    // Recreate the released search schema and interrupt the first rebuild.
+#[test]
+fn search_upgrade_skips_unreadable_session() {
+    let (_dir, path) = old_search(&["p", "q"]);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE messages SET payload=json_set(payload,'$.unknown',42)
+                      WHERE session_id=(SELECT min(id) FROM sessions);").unwrap();
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(hits(&a, "nzebraflag"), 2);
+    a.refresh_search(|| false).unwrap();
+    assert_eq!((hits(&a, "nzebraflag"), hits(&a, "zebraflag")), (1, 1));
+    db.execute_batch("UPDATE messages SET payload=json_remove(payload,'$.unknown');").unwrap();
+    Archive::open(&path).unwrap().refresh_search(|| false).unwrap();
+    assert_eq!(hits(&a, "zebraflag"), 2);
+}
+
+#[test]
+fn search_upgrade_stops_and_resumes_between_sessions() {
+    let (_dir, path) = old_search(&["p", "q", "r"]);
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(hits(&a, "nzebraflag"), 3);
+    a.refresh_search(|| hits(&a, "zebraflag") == 1).unwrap();
+    assert_eq!((hits(&a, "zebraflag"), hits(&a, "nzebraflag")), (1, 2));
+    drop(a);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TRIGGER no_repeat BEFORE DELETE ON search_rows WHEN OLD.text_version=2
+                      BEGIN SELECT RAISE(ABORT, 'repeated session'); END;").unwrap();
+    let reopened = Archive::open(&path).unwrap();
+    reopened.refresh_search(|| false).unwrap();
+    assert_eq!(hits(&reopened, "zebraflag"), 3);
+}
+
+#[test]
+fn search_upgrade_allows_another_copy_to_open_search_and_import_between_sessions() {
+    let (_dir, path) = old_search(&["p", "q"]);
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(hits(&a, "nzebraflag"), 2);
+    let mut imported = false;
+    a.refresh_search(|| {
+        if !imported && hits(&a, "zebraflag") == 1 {
+            // The worker cannot resume until the other copy has finished. Even a
+            // zero busy timeout must work, irrespective of the machine's speed.
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+            let other = Archive::open(&path).unwrap();
+            assert_eq!((hits(&other, "zebraflag"), hits(&other, "nzebraflag")), (1, 1));
+            other.import_batch(&batch(1, 1, "late")).unwrap();
+            imported = true;
+        }
+        false
+    }).unwrap();
+    assert!(imported);
+    assert_eq!(hits(&a, "zebraflag"), 2);
+    assert_eq!(hits(&a, "canary1"), 3);
+}
+
+#[test]
+fn search_upgrade_locked_schema_does_not_block_open_or_require_a_marker_for_import() {
+    let (_dir, path) = old_search(&["p"]);
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let a = Archive::open(&path).unwrap();
+    assert!(a.refresh_search(|| false).is_err());
+    assert_eq!(hits(&a, "nzebraflag"), 1);
+    writer.execute_batch("ROLLBACK;").unwrap();
+    a.import_batch(&batch(1, 1, "ordinary")).unwrap();
+    writer.execute_batch("CREATE TRIGGER keep_ordinary BEFORE DELETE ON search_rows
+        WHEN OLD.session_id=(SELECT session_id FROM messages GROUP BY session_id HAVING count(*)=1)
+        BEGIN SELECT RAISE(ABORT, 'rewriting an ordinary session'); END;").unwrap();
+    a.refresh_search(|| false).unwrap();
+    assert_eq!(hits(&a, "zebraflag"), 1);
+    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=2",
+                               [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+}
+
+#[test]
+fn search_upgrade_retries_once_and_accepts_older_writers() {
+    let (_dir, path) = old_search(&["p"]);
+    let b = multiline_tool();
+
+    // Interrupt the first rebuild after deleting the old hits.
     let sql = |s: &str| rusqlite::Connection::open(&path).unwrap().execute_batch(s).unwrap();
     let interrupt = "CREATE TRIGGER interrupt_build BEFORE INSERT ON search_rows
                      BEGIN SELECT RAISE(ABORT, 'interrupted'); END;";
-    sql("DROP INDEX pending_search;
-         ALTER TABLE search_rows DROP COLUMN text_version;
-         UPDATE search_index SET text='nzebraflag' WHERE block_index=1;");
     sql(interrupt);
-    assert!(matches!(Archive::open(&path), Err(e) if e.to_string().contains("interrupted")));
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(hits(&a, "nzebraflag"), 1);
+    assert!(a.refresh_search(|| false).unwrap_err().to_string().contains("interrupted"));
+    drop(a);
     let db = rusqlite::Connection::open(&path).unwrap();
     let count: i64 = db.query_row(
         "SELECT count(*) FROM search_index WHERE search_index MATCH 'nzebraflag'", [], |r| r.get(0)
@@ -730,6 +825,7 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
 
     let check = || {
         let a = Archive::open(&path).unwrap();
+        a.refresh_search(|| false).unwrap();
         assert_eq!(a.schema_version().unwrap(), 5);
         assert_eq!(a.stats().unwrap().search_rows, 4);
         assert_eq!(a.search("zebraflag", &SearchFilter::default()).unwrap().len(), 1);
@@ -739,10 +835,13 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
     };
     check();
     sql(interrupt);
-    check(); // Opening again must not reindex a second time.
+    check(); // A second pass must not reindex a second time.
     sql("DROP TRIGGER interrupt_build;
          UPDATE search_index SET text='nzebraflag' WHERE block_index=1;
          INSERT OR REPLACE INTO search_rows(rowid,session_id,message_id)
          SELECT rowid,session_id,message_id FROM search_index WHERE block_index=1;");
     check();
+    sql("UPDATE search_index SET text='nzebraflag' WHERE block_index=1;
+         UPDATE search_rows SET text_version=1;");
+    check(); // A build that indexed JSON string arguments before decoding them.
 }

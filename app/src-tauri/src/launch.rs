@@ -53,6 +53,8 @@ struct Running {
     _watcher: Option<crate::importer::ImportWatcher>,
     /// The live detector loop and the progress forwarder check this flag.
     stop: Arc<AtomicBool>,
+    /// The search worker owns a second SQLite connection until it returns.
+    search: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ServiceSlot {
@@ -66,20 +68,35 @@ impl ServiceSlot {
     }
 
     /// Record the running watcher; returns the stop flag the background loops must check.
-    pub fn install(&self, watcher: Option<crate::importer::ImportWatcher>) -> Arc<AtomicBool> {
+    fn install(
+        &self,
+        watcher: Option<crate::importer::ImportWatcher>,
+        epoch: u64,
+        refresh: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
+    ) -> Option<Arc<AtomicBool>> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        *running = Some(Running { _watcher: watcher, stop: stop.clone() });
-        stop
+        if crate::importer::current_epoch() != epoch || !self.started.load(Ordering::SeqCst) {
+            return None;
+        }
+        let cancelled = stop.clone();
+        let search = std::thread::Builder::new().name("search-refresh".into())
+            .spawn(move || refresh(cancelled)).ok();
+        *running = Some(Running { _watcher: watcher, stop: stop.clone(), search });
+        Some(stop)
     }
 
     /// Stop the watcher and signal the loops. Returns true when something was running. After a
     /// stop the services may be claimed again (a later consent starts them afresh).
     pub fn stop(&self) -> bool {
-        let taken = self.running.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let was_running = match taken {
+        let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let was_running = match slot.take() {
             Some(running) => {
                 running.stop.store(true, Ordering::SeqCst);
+                drop(running._watcher);
+                if let Some(search) = running.search {
+                    let _ = search.join();
+                }
                 true
             }
             None => false,
@@ -136,7 +153,15 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         },
     ).ok();
     let forwarding = watcher.is_some();
-    let stop = SERVICES.install(watcher);
+    let search_archive = archive.clone();
+    let Some(stop) = SERVICES.install(watcher, epoch, move |stop| {
+        // Failure is local to search maintenance. Pending rows retry next launch.
+        let _ = search_archive.refresh_search(|| {
+            stop.load(Ordering::SeqCst) || crate::importer::current_epoch() != epoch
+        });
+    }) else {
+        return;
+    };
     if forwarding {
         let app_handle = app.clone();
         std::thread::spawn(move || {
@@ -220,6 +245,25 @@ pub fn archive_delete(app: tauri::AppHandle, state: tauri::State<'_, CoreState>)
     match &result {
         Ok(()) => trace("cmd archive_delete ok"),
         Err(e) => trace(&format!("cmd archive_delete err {}", e.code)),
+    }
+    result
+}
+
+/// Keep the failed file as a backup and open a new archive.
+#[tauri::command]
+pub fn archive_move_aside(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CoreState>,
+    health: tauri::State<'_, crate::archive_api::ArchiveHealth>,
+) -> Result<crate::archive_api::ArchiveStatus, ApiError> {
+    let data_dir = crate::archive_api::app_data_dir_of(&app)?;
+    if health.problem.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        stop_background_services(&app);
+    }
+    let result = crate::archive_api::move_aside_core(&data_dir, &state.archive, &health);
+    match &result {
+        Ok(_) => trace("cmd archive_move_aside ok"),
+        Err(e) => trace(&format!("cmd archive_move_aside err {}", e.code)),
     }
     result
 }
@@ -377,12 +421,56 @@ mod tests {
     fn stopping_services_signals_the_detector_and_allows_a_restart() {
         let slot = ServiceSlot::new();
         assert!(slot.claim());
-        let stop = slot.install(None);
+        let _guard = crate::importer::cancel_test_guard();
+        let stop = slot.install(None, crate::importer::current_epoch(), |_| {}).unwrap();
         assert!(!stop.load(Ordering::SeqCst));
         assert!(slot.stop(), "something was running");
         assert!(stop.load(Ordering::SeqCst), "the detector loop sees the stop flag");
         assert!(!slot.stop(), "a second stop is a no-op");
         assert!(slot.claim(), "after a stop the services may start again");
+    }
+
+    #[test]
+    fn search_upgrade_delete_during_rebuild_closes_the_worker_before_reset() {
+        use crate::archive_api::{delete_data_in, import_now_core, testkit::tmp, ARCHIVE_FILE};
+        let (data, home, temp) = (tmp(), tmp(), tmp());
+        let path = data.path().join(ARCHIVE_FILE);
+        let archive = Arc::new(Archive::open(&path).unwrap());
+        let state = CoreState::new(archive.clone(), staged_targets(home.path()));
+        import_now_core(&state, None, &|_| {}).unwrap();
+        assert!(archive.stats().unwrap().sessions > 1);
+
+        let _guard = crate::importer::cancel_test_write_guard();
+        let epoch = crate::importer::current_epoch();
+        let slot = ServiceSlot::new();
+        assert!(slot.claim());
+        let (paused, ready) = crossbeam_channel::bounded(0);
+        let (closed, done) = crossbeam_channel::bounded(1);
+        let worker = archive.clone();
+        slot.install(None, epoch, move |stop| {
+            let db = rusqlite::Connection::open(path).unwrap();
+            worker.refresh_search(|| {
+                if db.query_row("SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'",
+                                [], |_| Ok(())).is_ok()
+                    && db.query_row("SELECT count(*) FROM search_rows WHERE text_version=2",
+                                    [], |r| r.get::<_, i64>(0)).unwrap() > 0 {
+                    paused.send(()).unwrap();
+                    while !stop.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
+                crate::importer::current_epoch() != epoch
+            }).unwrap();
+            drop(db);
+            closed.send(()).unwrap();
+        }).unwrap();
+        ready.recv().unwrap();
+        crate::importer::cancel_running_imports();
+        assert!(slot.stop());
+        done.try_recv().expect("stop must join the search worker");
+        delete_data_in(data.path(), temp.path(), &archive).unwrap();
+        assert_eq!(archive.stats().unwrap().sessions, 0);
+        assert_eq!(archive.stats().unwrap().search_rows, 0);
     }
 
     #[test]

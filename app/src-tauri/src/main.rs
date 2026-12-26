@@ -69,7 +69,7 @@ fn main() {
             launch::services_start,
             launch::archive_delete,
             archive_api::archive_status,
-            archive_api::archive_move_aside,
+            launch::archive_move_aside,
             launch::ui_trace,
             launch::display_context,
             #[cfg(feature = "capture")]
@@ -89,6 +89,7 @@ fn main() {
             // The PTY manager's Drop covers normal exits only; close every terminal on exit too.
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager;
+                launch::stop_background_services(app);
                 app.state::<pty::PtyState>().manager.close_all();
             }
         });

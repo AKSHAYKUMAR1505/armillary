@@ -380,22 +380,6 @@ pub fn archive_status(health: tauri::State<'_, ArchiveHealth>) -> ArchiveStatus 
     ArchiveStatus { ok: problem.is_none(), message: problem }
 }
 
-/// "Move it aside and start fresh": keeps the old file as a .bak copy, opens an empty archive.
-#[tauri::command]
-pub fn archive_move_aside(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, CoreState>,
-    health: tauri::State<'_, ArchiveHealth>,
-) -> Result<ArchiveStatus, ApiError> {
-    let data_dir = app_data_dir_of(&app)?;
-    let result = move_aside_core(&data_dir, &state.archive, &health);
-    match &result {
-        Ok(_) => trace("cmd archive_move_aside ok"),
-        Err(e) => trace(&format!("cmd archive_move_aside err {}", e.code)),
-    }
-    result
-}
-
 /// The testable part of `archive_move_aside`.
 pub fn move_aside_core(data_dir: &Path, archive: &Archive, health: &ArchiveHealth) -> Result<ArchiveStatus, ApiError> {
     // Only an archive that failed to open is moved aside: a healthy one is the user's history.

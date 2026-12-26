@@ -5,7 +5,7 @@ use crate::{
     schema,
 };
 pub use armillary_model::stable_session_id;
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -156,7 +156,6 @@ impl Archive {
                 schema::migrate(&tx, v)?;
                 // The v1 tables are moved aside by migration 2 and copied over once, right after it.
                 if v == 2 {
-                    add_search_version(&tx)?;
                     migrate_legacy(&tx)?;
                 }
             }
@@ -175,10 +174,64 @@ impl Archive {
             }
             tx.commit()?;
         }
-        upgrade_search(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+    /// Background maintenance for an open file. The caller must stop and join this
+    /// worker before replacing the file. It never holds the UI connection during repair.
+    pub fn refresh_search(&self, mut stopped: impl FnMut() -> bool) -> Result<()> {
+        let path = self.conn.lock().unwrap().path().map(str::to_owned);
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        if stopped() {
+            return Ok(());
+        }
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(250))?;
+        if !conn.prepare(HAS_SEARCH_VERSION)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            if !tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
+                tx.execute_batch("ALTER TABLE search_rows ADD COLUMN text_version INTEGER")?;
+            }
+            tx.commit()?;
+        }
+
+        // Seek past a bad session for this pass only. Committed markers survive a
+        // quit; an interrupted transaction leaves both the old hits and marker intact.
+        let mut after = String::new();
+        while !stopped() {
+            let next: Option<String> = conn.query_row(
+                "SELECT session_id FROM search_rows WHERE session_id > ?1
+                 AND coalesce(text_version,0) < 2 ORDER BY session_id LIMIT 1",
+                [&after], |row| row.get(0),
+            ).optional()?;
+            let Some(id) = next else {
+                // The existing session index serves the first pass. Build the smaller
+                // pending index only after draining it, not over every old message.
+                conn.execute_batch("CREATE INDEX IF NOT EXISTS pending_search_v2
+                    ON search_rows(session_id) WHERE coalesce(text_version,0) < 2")?;
+                break;
+            };
+            after = id;
+            let tx = writing(&mut conn)?;
+            if stopped() {
+                break;
+            }
+            match refresh_session(&tx, &after) {
+                Ok(()) if !stopped() => tx.commit()?,
+                Ok(()) => break,
+                Err(ArchiveError::Json(_)) => continue,
+                Err(e) => return Err(e),
+            }
+            // Give a waiting importer or another app a turn between write locks.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
     pub fn schema_version(&self) -> Result<u32> {
         Ok(self
@@ -969,40 +1022,30 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
     Ok(())
 }
 // Older builds name all three columns on insert. Leave the archive schema version alone:
-// their writes get NULL and the next open repairs only the sessions they reindexed.
+// their writes get NULL. Version 1 still escaped string-encoded function arguments.
 const HAS_SEARCH_VERSION: &str =
     "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
 
-fn add_search_version(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch(
-        "ALTER TABLE search_rows ADD COLUMN text_version INTEGER;
-         CREATE INDEX pending_search ON search_rows(session_id) WHERE text_version IS NULL;",
-    )?;
-    Ok(())
-}
-
-fn upgrade_search(conn: &mut Connection) -> Result<()> {
-    let pending = "SELECT DISTINCT session_id FROM search_rows WHERE text_version IS NULL";
-    if conn.prepare(HAS_SEARCH_VERSION)?.exists([])? && !conn.prepare(pending)?.exists([])? {
+fn refresh_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    // A concurrent import may already have replaced these rows.
+    if !tx.prepare("SELECT 1 FROM search_rows WHERE session_id=?1 AND coalesce(text_version,0)<2")?
+        .exists([id])? {
         return Ok(());
     }
-    // Check again under the write lock. The new rows and their markers commit together.
-    let tx = writing(conn)?;
-    if !tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
-        add_search_version(&tx)?;
+    let Some(session) = stored_session(tx, id)? else {
+        return Ok(());
+    };
+    let messages = load_messages(tx, id)?;
+    if session.id != id || messages.iter().any(|m| m.session_id != id) {
+        return Ok(());
     }
-    let ids = tx
-        .prepare(pending)?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        if let Some(session) = stored_session(&tx, &id)? {
-            index_session(&tx, &session, &load_messages(&tx, &id)?)?;
-        } else {
-            clear_index(&tx, &id)?;
-        }
+    if messages.iter().flat_map(|m| &m.blocks).any(|b| {
+        matches!(b, ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })
+    }) {
+        index_session(tx, &session, &messages)?;
+    } else {
+        tx.execute("UPDATE search_rows SET text_version=2 WHERE session_id=?1", [id])?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1012,6 +1055,12 @@ fn clear_index(tx: &Transaction<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Result<()> {
+    // An import can run before background maintenance, or after its DDL failed.
+    let insert = if tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
+        "INSERT INTO search_rows(rowid,session_id,message_id,text_version) VALUES(?1,?2,?3,2)"
+    } else {
+        "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)"
+    };
     clear_index(tx, &s.id)?;
     for m in messages {
         for (index, b) in m.blocks.iter().enumerate() {
@@ -1025,7 +1074,7 @@ fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Res
             };
             tx.execute("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![b.search_text(),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
             tx.execute(
-                "INSERT INTO search_rows(rowid,session_id,message_id,text_version) VALUES(?1,?2,?3,1)",
+                insert,
                 params![tx.last_insert_rowid(), s.id, m.id],
             )?;
         }
