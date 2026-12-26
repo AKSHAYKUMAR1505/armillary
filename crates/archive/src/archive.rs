@@ -8,6 +8,7 @@ pub use armillary_model::stable_session_id;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    cell::OnceCell,
     collections::{BTreeSet, HashMap},
     path::Path,
     sync::{atomic::AtomicUsize, Mutex},
@@ -333,15 +334,19 @@ impl Archive {
         }
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
         // or copied. The file that has more of the session is the one it is kept from.
-        let mut held_elsewhere = BTreeSet::new();
+        let mut held_elsewhere = HashMap::new();
         let mut moved_here = BTreeSet::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
                 match against_other_file(&tx, &key, normalized)? {
-                    Some(OtherFile::HasAll) => held_elsewhere.insert(normalized.session.id.clone()),
-                    Some(OtherFile::HasLess) => moved_here.insert(normalized.session.id.clone()),
-                    None => false,
-                };
+                    Some(OtherFile::HasAll { cleaned }) => {
+                        held_elsewhere.insert(normalized.session.id.clone(), cleaned);
+                    }
+                    Some(OtherFile::HasLess) => {
+                        moved_here.insert(normalized.session.id.clone());
+                    }
+                    None => {}
+                }
             }
         }
         // Refuse rebased or conflicting event sequences before any write. A
@@ -351,7 +356,7 @@ impl Archive {
         if !matches!(batch.mode, ImportMode::Append { .. }) {
             let replaces_own = matches!(batch.mode, ImportMode::Snapshot) && !new_generation;
             let checked = batch.sessions.iter().filter(|n| {
-                !held_elsewhere.contains(&n.session.id) && !moved_here.contains(&n.session.id)
+                !held_elsewhere.contains_key(&n.session.id) && !moved_here.contains(&n.session.id)
             });
             for normalized in checked {
                 for message in &normalized.messages {
@@ -400,7 +405,8 @@ impl Archive {
         }
         tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
         for normalized in &batch.sessions {
-            if held_elsewhere.contains(&normalized.session.id) {
+            if let Some(cleaned) = held_elsewhere.get(&normalized.session.id) {
+                replace_with_cleaned(&tx, &normalized.session.id, cleaned)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                     params![key, normalized.session.id],
@@ -507,9 +513,14 @@ impl Archive {
                     .optional()?;
                 if let Some(prior) = prior {
                     let old: Message = serde_json::from_str(&prior)?;
-                    if old != *message {
+                    if old == *message {
+                        continue;
+                    }
+                    if !Accepted::new(&old).is(|old| old == message) {
                         return invalid("append or rotation changes an accepted native event; request a complete snapshot");
                     }
+                    // The search text follows below, with the whole session.
+                    store_payload(&tx, message)?;
                     continue;
                 }
                 if matches!(batch.mode, ImportMode::Append { .. }) {
@@ -1298,7 +1309,7 @@ fn renumbered_only(
         };
         renumbered |= old.id != now.id;
         old.id.clone_from(&now.id);
-        if old != **now {
+        if !Accepted::new(&old).is(|old| old == *now) {
             return Ok(false);
         }
     }
@@ -1355,6 +1366,55 @@ fn drop_misread_sessions(
     }
     Ok(taken_over)
 }
+/// A message the archive holds, to compare with a new reading of it. Up to 0.1.4 the data of a picture or a document
+/// in a tool result was stored. It is left out now, so a message that differs from the new reading only by this data
+/// is the same one, and the reading can take its place. Nothing else may differ.
+struct Accepted<'a> {
+    stored: &'a Message,
+    cleaned: OnceCell<Option<Message>>,
+}
+impl<'a> Accepted<'a> {
+    fn new(stored: &'a Message) -> Self {
+        Self { stored, cleaned: OnceCell::new() }
+    }
+    fn is(&self, same: impl Fn(&Message) -> bool) -> bool {
+        same(self.stored) || self.cleaned().is_some_and(same)
+    }
+    /// The message without the data, or none when it has no such data. Made only when it is needed, and once.
+    fn cleaned(&self) -> Option<&Message> {
+        self.cleaned.get_or_init(|| without_inline_data(self.stored)).as_ref()
+    }
+}
+fn without_inline_data(stored: &Message) -> Option<Message> {
+    if !stored.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. })) {
+        return None;
+    }
+    let mut cleaned = stored.clone();
+    let mut dropped = false;
+    for block in &mut cleaned.blocks {
+        if let ContentBlock::ToolResult { output, .. } = block {
+            dropped |= drop_inline_data(output);
+        }
+    }
+    dropped.then_some(cleaned)
+}
+fn store_payload(tx: &Transaction<'_>, message: &Message) -> Result<()> {
+    tx.execute("UPDATE messages SET payload=?2 WHERE id=?1", params![message.id, serde_json::to_string(message)?])?;
+    Ok(())
+}
+/// Takes the data of pictures out of messages that stay with another file, also from the search.
+fn replace_with_cleaned(tx: &Transaction<'_>, session_id: &str, cleaned: &[Message]) -> Result<()> {
+    if cleaned.is_empty() {
+        return Ok(());
+    }
+    for message in cleaned {
+        store_payload(tx, message)?;
+    }
+    if let Some(session) = stored_session(tx, session_id)? {
+        index_session(tx, &session, &load_messages(tx, session_id)?)?;
+    }
+    Ok(())
+}
 /// Whether every one of `old` is in `new`, in the same order. The two importers may have given a message
 /// another id or another time, so what counts is who wrote it and what it says.
 fn holds_all(new: &[Message], old: &[Message]) -> bool {
@@ -1369,14 +1429,17 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
     let mut new = new.iter();
     old.iter().all(|o| {
         let wanted = content(o);
+        let wanted = Accepted::new(&wanted);
         new.any(|n| {
-            let mut found = content(n);
-            for (now, before) in found.blocks.iter_mut().zip(&wanted.blocks) {
-                if matches!(now, ContentBlock::ToolCall { .. }) && is_empty_copilot_call(before) {
-                    now.clone_from(before);
+            wanted.is(|wanted| {
+                let mut found = content(n);
+                for (now, before) in found.blocks.iter_mut().zip(&wanted.blocks) {
+                    if matches!(now, ContentBlock::ToolCall { .. }) && is_empty_copilot_call(before) {
+                        now.clone_from(before);
+                    }
                 }
-            }
-            found == wanted
+                found == *wanted
+            })
         })
     })
 }
@@ -1418,7 +1481,10 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             return false;
         };
         let mut new = new.messages.iter();
-        old.iter().all(|o| new.any(|n| n.role == o.role && (n.at.is_some() || o.at.is_none()) && has_blocks(n, o)))
+        old.iter().all(|o| {
+            let old = Accepted::new(o);
+            new.any(|n| n.role == o.role && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
+        })
     }))
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
@@ -1429,7 +1495,8 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
 }
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
-    HasAll,
+    /// With the messages whose picture data the new reading leaves out, as they are without it.
+    HasAll { cleaned: Vec<Message> },
     HasLess,
 }
 /// Compares a session with what the archive holds of it from another file. `None`: no other file has it, or
@@ -1444,12 +1511,20 @@ fn against_other_file(
     };
     let accepted = load_messages(tx, &stored.id)?;
     let (old, new) = (accepted.len(), normalized.messages.len());
-    if !accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)) {
-        return Ok(None);
+    let mut cleaned = Vec::new();
+    for (stored, now) in accepted.iter().zip(&normalized.messages) {
+        if same_message(stored, now) {
+            continue;
+        }
+        let stored = Accepted::new(stored);
+        if !stored.is(|stored| same_message(stored, now)) {
+            return Ok(None);
+        }
+        cleaned.extend(stored.cleaned().cloned());
     }
     let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
     let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
-    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll }))
+    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
 }
 /// Whether two files hold the same message. The ids of a message, and of a tool call, that the agent gave
 /// no id name the file they were read from.

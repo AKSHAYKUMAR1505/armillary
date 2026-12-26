@@ -321,6 +321,8 @@ const RULES = `
 
 /* ---------- the page ---------- */
 .folio-page {
+  /* the leaf is light paper in both themes, and so are the scroll bars on it */
+  color-scheme: light;
   position: relative;
   max-width: 1120px;
   margin: 0 auto;
@@ -638,6 +640,7 @@ button.folio-diff__path[aria-expanded="true"]::before { transform: translateY(-1
   overflow-x: auto;
 }
 
+[data-theme="dark"] .folio-code { color-scheme: dark; }
 .folio-code:focus-visible { outline: 2px solid var(--gilt); outline-offset: 1px; }
 .folio-code pre { margin: 0; font: inherit; }
 
@@ -686,6 +689,11 @@ button.folio-diff__path[aria-expanded="true"]::before { transform: translateY(-1
 
 .folio-export-doc { display: block; padding: 32px; }
 .folio-export-doc .folio-page { max-width: 960px; margin: 0 auto; padding: 32px; }
+
+/* beside the find field there is too little room for the title, so the field goes below it */
+@media (max-width: 1240px) {
+  .folio-head { flex-direction: column; align-items: flex-start; gap: 16px; }
+}
 
 @media (max-width: 960px) {
   .folio-shell {

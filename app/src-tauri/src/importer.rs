@@ -506,11 +506,11 @@ pub struct Importer {
     /// Tests only: the cancel epoch is process-wide, so a test that cancels (watcher_stop_race)
     /// waits until no other test's importer is alive instead of cancelling it.
     #[cfg(test)]
-    _cancel_guard: Option<std::sync::RwLockReadGuard<'static, ()>>,
+    _cancel_guard: Option<cancel_test_lock::Shared>,
 }
 
 #[cfg(test)]
-pub(crate) static CANCEL_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub(crate) static CANCEL_TEST_LOCK: cancel_test_lock::Lock = cancel_test_lock::Lock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -518,7 +518,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) struct CancelWriteGuard(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub(crate) struct CancelWriteGuard(#[allow(dead_code)] cancel_test_lock::Alone);
 
 #[cfg(test)]
 impl Drop for CancelWriteGuard {
@@ -529,17 +529,17 @@ impl Drop for CancelWriteGuard {
 
 #[cfg(test)]
 pub(crate) fn cancel_test_write_guard() -> CancelWriteGuard {
-    let g = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let g = CANCEL_TEST_LOCK.write();
     HOLDING_CANCEL_WRITE.with(|h| h.set(true));
     CancelWriteGuard(g)
 }
 
 #[cfg(test)]
-pub(crate) fn cancel_test_guard() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+pub(crate) fn cancel_test_guard() -> Option<cancel_test_lock::Shared> {
     if HOLDING_CANCEL_WRITE.with(|h| h.get()) {
         None
     } else {
-        Some(CANCEL_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+        Some(CANCEL_TEST_LOCK.read())
     }
 }
 
@@ -1446,6 +1446,93 @@ pub(crate) fn watch_targets(
     Ok(ImportWatcher { _stop_tx: stop_tx })
 }
 
+/// The lock behind `cancel_test_guard`. A test can hold it while another thread of the same test, such as its
+/// watcher, builds an importer and takes it once more. `std::sync::RwLock` lets a waiting writer go before that
+/// second reader, so the two waited for each other. Here only a writer that has the lock keeps a reader out.
+#[cfg(test)]
+pub(crate) mod cancel_test_lock {
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    #[derive(PartialEq)]
+    enum Held {
+        Shared(usize),
+        Alone,
+    }
+
+    pub(crate) struct Lock {
+        held: Mutex<Held>,
+        freed: Condvar,
+    }
+
+    pub(crate) struct Shared(&'static Lock);
+    pub(crate) struct Alone(&'static Lock);
+
+    impl Lock {
+        pub(crate) const fn new() -> Self {
+            Self { held: Mutex::new(Held::Shared(0)), freed: Condvar::new() }
+        }
+
+        fn held(&self) -> MutexGuard<'_, Held> {
+            self.held.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub(crate) fn read(&'static self) -> Shared {
+            let mut held = self.held();
+            loop {
+                if let Held::Shared(readers) = &mut *held {
+                    *readers += 1;
+                    return Shared(self);
+                }
+                held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        pub(crate) fn write(&'static self) -> Alone {
+            let mut held = self.held();
+            while *held != Held::Shared(0) {
+                held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            *held = Held::Alone;
+            Alone(self)
+        }
+    }
+
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            if let Held::Shared(readers) = &mut *self.0.held() {
+                *readers -= 1;
+            }
+            self.0.freed.notify_all();
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            *self.0.held() = Held::Shared(0);
+            self.0.freed.notify_all();
+        }
+    }
+
+    #[test]
+    fn a_waiting_writer_does_not_keep_a_second_reader_out() {
+        static LOCK: Lock = Lock::new();
+        let first = LOCK.read();
+        let writer = std::thread::spawn(|| drop(LOCK.write()));
+        std::thread::sleep(std::time::Duration::from_millis(100)); // the writer waits now
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            drop(LOCK.read());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second reader waits behind the writer");
+        assert!(!writer.is_finished(), "a writer has the lock together with a reader");
+        drop(first);
+        writer.join().unwrap();
+        second.join().unwrap();
+        drop(LOCK.read());
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
@@ -2340,6 +2427,234 @@ mod tests {
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
 
+    /// The data of a picture, as Armillary 0.1.4 stored it from a tool result. It is left out now.
+    const PICTURE: &str = "PICTUREDATACANARY";
+    /// History files with a picture in a tool result, and an archive that 0.1.4 made of them.
+    struct Pictures {
+        agent: &'static str,
+        version_then: &'static str,
+        targets: [ImportTarget; 1],
+        projects: PathBuf,
+        env: MockEnvironment,
+        archive: Arc<Archive>,
+        _tmp: tempfile::TempDir,
+    }
+    impl Pictures {
+        /// One for each agent whose tool results have this format.
+        fn of_each_agent() -> impl Iterator<Item = Self> {
+            let agents = [
+                ("claude-code", ".claude/projects", "1.3.0"),
+                ("factory-droid", ".factory/sessions", "0.1.0-unverified"),
+                ("iflow-cli", ".iflow/projects", "0.2.0-unverified"),
+                ("qoder-cli", ".qoder/projects", "0.2.0-unverified"),
+            ];
+            agents.into_iter().map(|(agent, folder, version_then)| {
+                let tmp = tempfile::tempdir().unwrap();
+                let home = tmp.path().canonicalize().unwrap();
+                let projects = home.join(folder);
+                std::fs::create_dir_all(projects.join("app")).unwrap();
+                let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+                let archive = Arc::new(Archive::in_memory().unwrap());
+                archive.register_agent(&catalogue_agent(&adapter)).unwrap();
+                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()] }];
+                Self { agent, version_then, targets, projects, env: scoped_env(&home), archive, _tmp: tmp }
+            })
+        }
+        fn file(&self, session: &str) -> PathBuf {
+            self.projects.join("app").join(format!("{session}.jsonl"))
+        }
+        fn line(&self, session: &str, n: u32, role: &str, content: serde_json::Value) -> String {
+            let kind = if self.agent == "factory-droid" { "message" } else { role };
+            let id = format!("{session}-{n}");
+            serde_json::json!({"type": kind, "id": id, "uuid": id, "sessionId": session, "cwd": "/work",
+                "timestamp": format!("2026-10-12T14:1{n}:00.000Z"), "message": {"role": role, "content": content}})
+            .to_string()
+        }
+        fn later(&self, session: &str, n: u32) -> String {
+            self.line(session, n, "user", serde_json::json!(format!("later{n} {session}")))
+        }
+        /// Three messages, the last one with the picture.
+        fn write(&self, session: &str) {
+            let start = serde_json::json!({"type": "session_start", "id": session, "cwd": "/work"}).to_string();
+            let messages = [
+                self.line(session, 1, "user", serde_json::json!("look at the page")),
+                self.line(session, 2, "assistant", serde_json::json!([
+                    {"type": "tool_use", "id": "c1", "name": "Screenshot", "input": {}}])),
+                self.line(session, 3, "user", serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": [
+                    {"type": "text", "text": "taken"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PICTURE}}]}])),
+            ];
+            let start = (self.agent == "factory-droid").then_some(start);
+            let lines: Vec<String> = start.into_iter().chain(messages).collect();
+            std::fs::write(self.file(session), lines.join("\n") + "\n").unwrap();
+        }
+        /// A new file with the same content, and `more` behind it, takes the place of the old one.
+        fn replace(&self, session: &str, more: &str) {
+            let copy = self.projects.join("app/copy");
+            std::fs::write(&copy, std::fs::read_to_string(self.file(session)).unwrap() + more).unwrap();
+            std::fs::rename(&copy, self.file(session)).unwrap();
+        }
+        /// What 0.1.4 stores of these sessions. It counts the files that took each other's place in `generation`.
+        fn import_with_0_1_4(&self, sessions: &[&str], generation: u64) {
+            use armillary_model::ContentBlock;
+            let mut before = self.targets[0].adapter.clone();
+            before.adapter_version = self.version_then.into();
+            let data = &self.targets[0].data_dirs[0];
+            let context = orrery_adapters::engine::SourceContext {
+                store: store_identity(&before, data),
+                approved_roots: vec![data.clone()],
+                installation_id: None,
+                generation,
+                revision: 1,
+            };
+            let mut stored = 0;
+            for source in &before.history_sources {
+                for mut batch in AdapterEngine::source_batches(&before, source, &context, &self.env).unwrap() {
+                    if !batch.sessions.iter().any(|s| sessions.contains(&s.session.native_id.as_deref().unwrap())) {
+                        continue;
+                    }
+                    for block in batch.sessions.iter_mut().flat_map(|s| &mut s.messages).flat_map(|m| &mut m.blocks) {
+                        if let ContentBlock::ToolResult { output, .. } = block {
+                            assert!(!output.to_string().contains(PICTURE), "{} stores the picture", self.agent);
+                            output[1]["source"]["data"] = PICTURE.into();
+                        }
+                    }
+                    assert!(self.archive.import_batch(&batch).unwrap().applied);
+                    stored += 1;
+                }
+            }
+            assert_eq!(stored, sessions.len());
+            assert_eq!(self.with_data(), self.messages().len(), "control: {}", self.agent);
+        }
+        fn messages(&self) -> std::collections::BTreeMap<String, Vec<armillary_model::Message>> {
+            let sessions = self.archive.sessions_query(&SessionFilter::default()).unwrap().items;
+            sessions.into_iter().map(|s| (s.native_id.unwrap(), self.archive.session_messages(&s.id).unwrap())).collect()
+        }
+        /// How many messages have the data of the picture. The search has it in the same ones.
+        fn with_data(&self) -> usize {
+            let messages = self.messages().into_values().flatten();
+            let stored = messages.filter(|m| serde_json::to_string(m).unwrap().contains(PICTURE)).count();
+            assert_eq!(self.archive.search(PICTURE, &SearchFilter::default()).unwrap().len(), stored, "{}", self.agent);
+            stored
+        }
+        /// Imports with this version. Nothing is refused, no picture data is left, and the sessions have these
+        /// numbers of messages. Each line that came later is found once.
+        fn import(&self, step: &str, expected: &[(&str, usize)]) {
+            let agent = self.agent;
+            Importer::new(self.archive.clone()).run_with_env(&self.targets, None, &self.env, &|_| {}).unwrap();
+            let told = self.archive.recent_diagnostics(100).unwrap();
+            assert!(told.is_empty(), "{agent}, {step}: {told:?}");
+            assert_eq!(self.with_data(), 0, "{agent}, {step}");
+            let counts: Vec<_> = self.messages().into_iter().map(|(id, m)| (id, m.len())).collect();
+            let wanted: Vec<_> = expected.iter().map(|(id, n)| (id.to_string(), *n)).collect();
+            assert_eq!(counts, wanted, "{agent}, {step}");
+            for (session, count) in expected {
+                for n in 4..=*count {
+                    let hits = self.archive.search(&format!("\"later{n} {session}\""), &SearchFilter::default()).unwrap();
+                    assert_eq!(hits.len(), 1, "{agent}, {step}: {session} {n}");
+                }
+            }
+        }
+    }
+
+    /// The files have not changed since, so only the reader's new version says that they have to be read again.
+    /// Without it the archive takes the new reading for a conflict, and refuses a replaced file for good.
+    #[test]
+    fn a_session_with_a_picture_in_a_tool_result_goes_on_after_an_update() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["same", "grown", "replaced", "waited"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            append_record(&p.file("waited"), &p.later("waited", 4));
+            p.import("the first import after the update", &[("grown", 3), ("replaced", 3), ("same", 3), ("waited", 4)]);
+            append_record(&p.file("grown"), &p.later("grown", 4));
+            p.replace("replaced", &(p.later("replaced", 4) + "\n"));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("grown", 4), ("replaced", 4), ("same", 3), ("waited", 4)]);
+            }
+        }
+    }
+
+    /// The equal messages of a replaced file stay as the first file gave them, so they are not read as part of the
+    /// file that is there now.
+    #[test]
+    fn a_picture_from_a_file_that_was_replaced_before_the_update_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["grown", "once", "twice"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            sessions.into_iter().for_each(|session| p.replace(session, ""));
+            p.import_with_0_1_4(&sessions, 2);
+            append_record(&p.file("grown"), &p.later("grown", 4));
+            p.replace("twice", &(p.later("twice", 4) + "\n"));
+            p.import("the first import after the update", &[("grown", 4), ("once", 3), ("twice", 4)]);
+            append_record(&p.file("grown"), &p.later("grown", 5));
+            append_record(&p.file("once"), &p.later("once", 4));
+            p.replace("twice", &(p.later("twice", 5) + "\n"));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("grown", 5), ("once", 4), ("twice", 5)]);
+            }
+        }
+    }
+
+    /// The new version has not read the file before it was replaced.
+    #[test]
+    fn a_picture_in_a_file_that_is_replaced_during_the_update_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            p.write("more");
+            p.write("same");
+            p.import_with_0_1_4(&["more", "same"], 1);
+            p.replace("more", &(p.later("more", 4) + "\n"));
+            p.replace("same", "");
+            for step in ["the first import after the update", "nothing new"] {
+                p.import(step, &[("more", 4), ("same", 3)]);
+            }
+        }
+    }
+
+    /// The messages belong to the path that the old version read.
+    #[test]
+    fn a_picture_in_a_file_that_was_moved_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["copied", "grown", "same"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            std::fs::rename(p.projects.join("app"), p.projects.join("renamed")).unwrap();
+            std::fs::create_dir(p.projects.join("app")).unwrap();
+            let renamed = |session: &str| p.projects.join("renamed").join(format!("{session}.jsonl"));
+            std::fs::copy(renamed("copied"), p.file("copied")).unwrap();
+            append_record(&renamed("grown"), &p.later("grown", 4));
+            p.import("the first import after the update", &[("copied", 3), ("grown", 4), ("same", 3)]);
+            append_record(&renamed("grown"), &p.later("grown", 5));
+            append_record(&renamed("same"), &p.later("same", 4));
+            append_record(&renamed("copied"), &p.later("copied", 4));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("copied", 4), ("grown", 5), ("same", 4)]);
+            }
+        }
+    }
+
+    /// The end of the file is gone, and the message with the picture is still in it.
+    #[test]
+    fn a_picture_in_a_file_that_was_shortened_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            p.write("short");
+            let start = std::fs::read(p.file("short")).unwrap();
+            for n in [4, 5] {
+                append_record(&p.file("short"), &p.later("short", n));
+            }
+            p.import_with_0_1_4(&["short"], 1);
+            std::fs::write(p.file("short"), start).unwrap();
+            for step in ["the first import after the update", "nothing new"] {
+                p.import(step, &[("short", 5)]);
+            }
+            for n in [4, 5, 6] {
+                append_record(&p.file("short"), &p.later("short", n));
+            }
+            p.import("new messages", &[("short", 6)]);
+        }
+    }
+
     /// Armillary 0.1.2 left the tool results out of these tasks (reader 1.0.0). The files have not changed
     /// since, so only the reader's new version says that they have to be read again.
     #[test]
@@ -2689,7 +3004,7 @@ mod watcher_stop_race {
             // Consent withdrawn: what launch::stop_background_services does.
             let at_stop = {
                 // Wait for all running importers to finish, so only this test's watcher is cancelled.
-                let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+                let _only_us = CANCEL_TEST_LOCK.write();
                 let sessions = archive.stats().unwrap().sessions;
                 cancel_running_imports();
                 drop(watcher);
@@ -2724,7 +3039,7 @@ mod watcher_stop_race {
         // Delete archive and reset: stop the services, then delete.
         {
             // Wait for other tests' importers to finish, so only this test's watcher is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            let _only_us = CANCEL_TEST_LOCK.write();
             cancel_running_imports();
             drop(watcher);
         }
@@ -2748,7 +3063,7 @@ mod cancel_stops_reading {
     fn stopped_importer(archive: Arc<Archive>) -> Importer {
         let epoch = {
             // Wait for other tests' importers to finish, so only this test's importer is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            let _only_us = CANCEL_TEST_LOCK.write();
             let epoch = current_epoch();
             cancel_running_imports();
             epoch
