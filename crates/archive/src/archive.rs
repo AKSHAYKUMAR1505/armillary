@@ -156,6 +156,7 @@ impl Archive {
                 schema::migrate(&tx, v)?;
                 // The v1 tables are moved aside by migration 2 and copied over once, right after it.
                 if v == 2 {
+                    add_search_version(&tx)?;
                     migrate_legacy(&tx)?;
                 }
             }
@@ -174,6 +175,7 @@ impl Archive {
             }
             tx.commit()?;
         }
+        upgrade_search(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -966,6 +968,44 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
     tx.execute("INSERT INTO sessions(id,agent_id,native_id,store_id,project_root,title,started_at,ended_at,status,model,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id,project_root=excluded.project_root,title=excluded.title,started_at=excluded.started_at,ended_at=excluded.ended_at,status=excluded.status,model=excluded.model,payload=excluded.payload",params![s.id,s.agent_id,s.native_id,s.provenance.store.id,s.project_root,s.title,s.started_at,s.ended_at,s.status,s.model,serde_json::to_string(s)?])?;
     Ok(())
 }
+// Older builds name all three columns on insert. Leave the archive schema version alone:
+// their writes get NULL and the next open repairs only the sessions they reindexed.
+const HAS_SEARCH_VERSION: &str =
+    "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
+
+fn add_search_version(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE search_rows ADD COLUMN text_version INTEGER;
+         CREATE INDEX pending_search ON search_rows(session_id) WHERE text_version IS NULL;",
+    )?;
+    Ok(())
+}
+
+fn upgrade_search(conn: &mut Connection) -> Result<()> {
+    let pending = "SELECT DISTINCT session_id FROM search_rows WHERE text_version IS NULL";
+    if conn.prepare(HAS_SEARCH_VERSION)?.exists([])? && !conn.prepare(pending)?.exists([])? {
+        return Ok(());
+    }
+    // Check again under the write lock. The new rows and their markers commit together.
+    let tx = writing(conn)?;
+    if !tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
+        add_search_version(&tx)?;
+    }
+    let ids = tx
+        .prepare(pending)?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        if let Some(session) = stored_session(&tx, &id)? {
+            index_session(&tx, &session, &load_messages(&tx, &id)?)?;
+        } else {
+            clear_index(&tx, &id)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn clear_index(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("DELETE FROM search_index WHERE rowid IN (SELECT rowid FROM search_rows WHERE session_id=?1)",params![id])?;
     tx.execute("DELETE FROM search_rows WHERE session_id=?1", params![id])?;
@@ -985,7 +1025,7 @@ fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Res
             };
             tx.execute("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![b.search_text(),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
             tx.execute(
-                "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)",
+                "INSERT INTO search_rows(rowid,session_id,message_id,text_version) VALUES(?1,?2,?3,1)",
                 params![tx.last_insert_rowid(), s.id, m.id],
             )?;
         }

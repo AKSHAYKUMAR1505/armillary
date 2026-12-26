@@ -630,3 +630,75 @@ fn get_message_returns_one_stored_message_by_id() {
     assert_eq!(a.get_message(&want.id).unwrap().as_ref(), Some(want));
     assert_eq!(a.get_message("nope").unwrap(), None);
 }
+
+#[test]
+fn search_tool_line_start() {
+    let a = archive();
+    a.import_batch(&multiline_tool()).unwrap();
+    let count = |q: &str| a.search(q, &SearchFilter::default()).unwrap().len();
+    assert_eq!((count("zebraflag"), count("nzebraflag")), (1, 0));
+    assert_eq!((count("nestedword"), count("tnestedword")), (1, 0));
+}
+
+fn multiline_tool() -> ImportBatch {
+    let mut b = batch(2, 1, "p");
+    b.sessions[0].messages[1].blocks.push(ContentBlock::ToolCall {
+        call_id: "c".into(),
+        native_id: Some("c".into()),
+        name: "Bash".into(),
+        input: serde_json::json!({"command": "echo first\nzebraflag --help"}),
+        files: vec![],
+    });
+    b.sessions[0].messages[1].blocks.push(ContentBlock::ToolResult {
+        call_id: "c".into(),
+        output: serde_json::json!({"lines": ["first\tnestedword"]}),
+        is_error: None,
+    });
+    b
+}
+
+#[test]
+fn search_upgrade_retries_once_and_accepts_older_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let b = multiline_tool();
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    a.import_batch(&b).unwrap();
+    drop(a);
+
+    // Recreate the released search schema and interrupt the first rebuild.
+    let sql = |s: &str| rusqlite::Connection::open(&path).unwrap().execute_batch(s).unwrap();
+    let interrupt = "CREATE TRIGGER interrupt_build BEFORE INSERT ON search_rows
+                     BEGIN SELECT RAISE(ABORT, 'interrupted'); END;";
+    sql("DROP INDEX pending_search;
+         ALTER TABLE search_rows DROP COLUMN text_version;
+         UPDATE search_index SET text='nzebraflag' WHERE block_index=1;");
+    sql(interrupt);
+    assert!(matches!(Archive::open(&path), Err(e) if e.to_string().contains("interrupted")));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM search_index WHERE search_index MATCH 'nzebraflag'", [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(count, 1, "the previous index survived the interruption");
+    drop(db);
+    sql("DROP TRIGGER interrupt_build;");
+
+    let check = || {
+        let a = Archive::open(&path).unwrap();
+        assert_eq!(a.schema_version().unwrap(), 5);
+        assert_eq!(a.stats().unwrap().search_rows, 4);
+        assert_eq!(a.search("zebraflag", &SearchFilter::default()).unwrap().len(), 1);
+        assert!(a.search("nzebraflag", &SearchFilter::default()).unwrap().is_empty());
+        assert_eq!(a.session_messages(&b.sessions[0].session.id).unwrap(), b.sessions[0].messages);
+        assert!(!a.import_batch(&b).unwrap().applied);
+    };
+    check();
+    sql(interrupt);
+    check(); // Opening again must not reindex a second time.
+    sql("DROP TRIGGER interrupt_build;
+         UPDATE search_index SET text='nzebraflag' WHERE block_index=1;
+         INSERT OR REPLACE INTO search_rows(rowid,session_id,message_id)
+         SELECT rowid,session_id,message_id FROM search_index WHERE block_index=1;");
+    check();
+}

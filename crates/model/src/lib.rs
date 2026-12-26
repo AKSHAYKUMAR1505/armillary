@@ -356,6 +356,20 @@ pub enum ContentBlock {
         label: Option<String>,
     },
 }
+// Keep the words in JSON keys and values, not the escape letters introduced by serialization.
+fn tool_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(tool_text).collect::<Vec<_>>().join(" "),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| format!("{key} {}", tool_text(value)))
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => other.to_string(),
+    }
+}
+
 impl ContentBlock {
     pub fn search_text(&self) -> String {
         match self {
@@ -363,11 +377,8 @@ impl ContentBlock {
             Self::Code { code, .. } => code.clone(),
             Self::ToolCall {
                 name, input, files, ..
-            } => format!("{} {} {}", name, input, files.join(" ")),
-            Self::ToolResult { output, .. } => output
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| output.to_string()),
+            } => format!("{} {} {}", name, tool_text(input), files.join(" ")),
+            Self::ToolResult { output, .. } => tool_text(output),
             Self::Edit {
                 path,
                 before,
