@@ -179,6 +179,14 @@ impl Archive {
             }
             tx.commit()?;
         }
+        let read_again = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_again'";
+        if !conn.prepare(read_again)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            if !tx.prepare(read_again)?.exists([])? {
+                tx.execute_batch(schema::READ_AGAIN)?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),

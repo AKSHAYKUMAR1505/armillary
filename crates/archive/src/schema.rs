@@ -4,7 +4,7 @@
 use rusqlite::Transaction;
 
 /// Current schema version. Bump and append a migration when the shape changes.
-pub const LATEST_VERSION: u32 = 6;
+pub const LATEST_VERSION: u32 = 5;
 
 pub fn current_version(tx: &Transaction<'_>) -> rusqlite::Result<u32> {
     tx.query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -22,7 +22,6 @@ pub fn migrate(tx: &Transaction<'_>, v: u32) -> rusqlite::Result<()> {
         3 => tx.execute_batch(SCHEMA_V3),
         4 => tx.execute_batch(SCHEMA_V4),
         5 => tx.execute_batch(SCHEMA_V5),
-        6 => tx.execute_batch(SCHEMA_V6),
         _ => panic!("no migration for version {v}"),
     }
 }
@@ -218,8 +217,9 @@ ALTER TABLE earlier_usage_new RENAME TO earlier_usage;
 /// lost messages that this one may still have. Old archives did not remember
 /// such rewrites, so once consider every other live source of a shared session.
 /// This queues a real reread rather than guessing which messages the copy had.
-const SCHEMA_V6: &str = r#"
-CREATE TABLE IF NOT EXISTS read_again (source_key TEXT PRIMARY KEY REFERENCES sources(source_key) ON DELETE CASCADE);
+/// The version stays, because released versions can work on beside this table.
+pub const READ_AGAIN: &str = r#"
+CREATE TABLE read_again (source_key TEXT PRIMARY KEY REFERENCES sources(source_key) ON DELETE CASCADE);
 INSERT OR IGNORE INTO read_again(source_key)
 SELECT o.source_key FROM source_sessions o
 JOIN sources s ON s.source_key=o.source_key

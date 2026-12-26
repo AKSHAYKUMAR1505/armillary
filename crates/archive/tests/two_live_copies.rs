@@ -185,7 +185,7 @@ fn a_file_that_was_emptied_gets_its_messages_back_from_the_copy() {
 }
 
 #[test]
-fn a_schema_five_archive_with_an_emptied_copy_reads_live_copies_again() {
+fn an_older_archive_with_an_emptied_copy_reads_live_copies_again() {
     for ids in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("archive.db");
@@ -202,10 +202,10 @@ fn a_schema_five_archive_with_an_emptied_copy_reads_live_copies_again() {
         }
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch("DROP TABLE read_again; PRAGMA user_version=5").unwrap();
+            conn.execute_batch("DROP TABLE read_again").unwrap();
         }
         let archive = Archive::open(&path).unwrap();
-        assert_eq!(archive.schema_version().unwrap(), 6);
+        assert_eq!(archive.schema_version().unwrap(), 5);
         assert!(archive.needs_reading(&b.source.key()).unwrap());
         assert!(archive.import_batch(&b).unwrap().applied);
         assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
