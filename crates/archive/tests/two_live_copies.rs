@@ -503,3 +503,31 @@ fn repeated_recovery_counts_each_usage_record_once() {
         assert_eq!(archive.import_batch(&next).unwrap().reason.as_deref(), Some("replay"));
     }
 }
+
+#[test]
+fn a_backup_from_another_importer_cannot_erase_an_earlier_generations_counts() {
+    let archive = archive();
+    let a = |n, size, generation, rev, tokens| {
+        let mut b = from_file(first(n, size, rev, "a.jsonl", false), "a.jsonl", "2");
+        b.source.generation = generation;
+        revision(&mut b, rev);
+        let mut b = nameless(count(b, tokens));
+        let usage = &mut b.sessions[0].session.usage;
+        for (i, o) in usage.observations.iter_mut().enumerate() {
+            o.at = Some(1_700_000_000_000 + i as i64);
+        }
+        b
+    };
+    let backup = count(first(5, 5, 1, "b.jsonl", false), 5);
+    archive.import_batch(&a(5, 5, 1, 1, 5)).unwrap();
+    archive.import_batch(&backup).unwrap();
+    // The replacement has all the messages but only two usage records.
+    archive.import_batch(&a(5, 5, 2, 1, 2)).unwrap();
+    let short = a(2, 6, 2, 2, 2);
+    archive.import_batch(&short).unwrap();
+    assert_eq!(tokens(&archive), 50);
+    assert!(archive.import_batch(&backup).unwrap().applied);
+    assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
+    assert!(archive.import_batch(&a(3, 7, 2, 3, 2)).unwrap().applied);
+    assert_eq!(tokens(&archive), 50);
+}

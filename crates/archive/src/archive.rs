@@ -1687,6 +1687,11 @@ fn restore_tail(
     // Reuse the same merge on the owner's next snapshot and on checkpoint replay.
     let mut earlier = EarlierUsage::of(&copy.session);
     if let Some(kept) = EarlierUsage::load(tx, &owner.provenance.key(), id)? {
+        // A different importer may have counted the same events differently. Its
+        // observations cannot be merged and must not displace the owner's saved counts.
+        if earlier.adapter_version != owner.provenance.adapter_version {
+            return finish_session(tx, &mut owner);
+        }
         if kept.adapter_version == earlier.adapter_version {
             earlier.observations = merge_usage(&kept.observations, &earlier.observations);
         }
