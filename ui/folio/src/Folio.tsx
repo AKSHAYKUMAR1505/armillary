@@ -294,10 +294,13 @@ export function Folio(props: FolioProps) {
             data-rendered-blocks={visible.length}
           >
             {marginalia && !plan.blocks.length && plan.marginalia.length > 0 && (
-              <div className="folio-margin" id="row-0">
-                {plan.marginalia.map((note) => (
-                  <Marginalia key={note.id} note={note} find={find} />
-                ))}
+              <div className="folio-row" id="row-0">
+                <div className="folio-body" />
+                <div className="folio-margin">
+                  {plan.marginalia.map((note) => (
+                    <Marginalia key={note.id} note={note} find={find} />
+                  ))}
+                </div>
               </div>
             )}
             {visible.map((block) => (
