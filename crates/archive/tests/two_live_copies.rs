@@ -217,6 +217,79 @@ fn an_older_archive_with_an_emptied_copy_reads_live_copies_again() {
 }
 
 #[test]
+fn a_rewrite_by_an_older_build_queues_the_copy_again_once() {
+    for ids in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("archive.db");
+        let a = first(5, 5, 1, "a.jsonl", ids);
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        let short = first(0, 6, 2, "a.jsonl", ids);
+        {
+            let archive = Archive::open(&path).unwrap();
+            archive.register_agent(&agent("test")).unwrap();
+            archive.import_batch(&a).unwrap();
+            archive.import_batch(&b).unwrap();
+        }
+        assert!(!Archive::open(&path).unwrap().needs_reading(&b.source.key()).unwrap());
+
+        // The old writer advances the checkpoint and replaces a session with an
+        // empty snapshot. It knows nothing about the existing read_again table.
+        {
+            let mut db = rusqlite::Connection::open(&path).unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned)
+                 VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",
+                rusqlite::params![a.source.key(), a.source.store.id, a.source.source_path,
+                                  serde_json::to_string(&short.source).unwrap()],
+            ).unwrap();
+            tx.execute("UPDATE sessions SET payload=?1",
+                [serde_json::to_string(&short.sessions[0].session).unwrap()]).unwrap();
+            tx.execute_batch("DELETE FROM messages; DELETE FROM search_index; DELETE FROM search_rows;").unwrap();
+            tx.commit().unwrap();
+        }
+        {
+            let archive = Archive::open(&path).unwrap();
+            assert_eq!(archive.schema_version().unwrap(), 5);
+            assert_eq!(archive.stats().unwrap().messages, 0);
+            assert!(!archive.needs_reading(&a.source.key()).unwrap());
+            assert!(archive.needs_reading(&b.source.key()).unwrap());
+            assert!(archive.import_batch(&b).unwrap().applied);
+            assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+            assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
+        }
+        let archive = Archive::open(&path).unwrap();
+        assert!(!archive.needs_reading(&b.source.key()).unwrap());
+        assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+        assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+    }
+}
+
+#[test]
+fn an_archive_with_an_existing_empty_reread_list_is_checked_on_upgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("archive.db");
+    let b = first(5, 5, 1, "b.jsonl", false);
+    {
+        let archive = Archive::open(&path).unwrap();
+        archive.register_agent(&agent("test")).unwrap();
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
+        archive.import_batch(&b).unwrap();
+        archive.import_batch(&first(2, 6, 2, "a.jsonl", false)).unwrap();
+    }
+    // State left when an older writer shortened a session after 0.1.6 had run.
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "DROP TRIGGER remember_source_update; DROP TABLE unchecked_sources; DELETE FROM read_again;"
+    ).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    assert!(archive.needs_reading(&b.source.key()).unwrap());
+    assert!(archive.import_batch(&b).unwrap().applied);
+    assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+    drop(archive);
+    assert!(!Archive::open(&path).unwrap().needs_reading(&b.source.key()).unwrap());
+}
+
+#[test]
 fn deleting_a_noted_source_clears_its_reread_request() {
     let archive = archive();
     let b = first(5, 5, 1, "b.jsonl", true);

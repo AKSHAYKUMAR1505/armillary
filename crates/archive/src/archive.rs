@@ -200,12 +200,32 @@ impl Archive {
             }
             tx.commit()?;
         }
-        let read_again = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_again'";
-        if !conn.prepare(read_again)?.exists([])? {
+        // Also fill once on archives where an earlier build already made read_again.
+        let read_again = "SELECT count(*)=2 FROM sqlite_master WHERE type='table'
+                          AND name IN ('read_again','unchecked_sources')";
+        if !conn.query_row(read_again, [], |r| r.get::<_, bool>(0))? {
             let tx = writing(&mut conn)?;
-            if !tx.prepare(read_again)?.exists([])? {
+            if !tx.query_row(read_again, [], |r| r.get::<_, bool>(0))? {
                 tx.execute_batch(schema::READ_AGAIN)?;
             }
+            tx.commit()?;
+        }
+        // Older writers advance checkpoints without asking for another read.
+        // Process only their updates, once, even if several copies open together.
+        if conn.prepare("SELECT 1 FROM unchecked_sources")?.exists([])? {
+            let tx = writing(&mut conn)?;
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO read_again(source_key)
+                 SELECT other.source_key FROM unchecked_sources changed
+                 JOIN sources writer ON writer.source_key=changed.source_key
+                 JOIN source_sessions own ON own.source_key=changed.source_key
+                 JOIN source_sessions other ON other.session_id=own.session_id
+                 JOIN sources s ON s.source_key=other.source_key
+                 JOIN sessions session ON session.id=own.session_id
+                 WHERE other.source_key<>changed.source_key AND s.tombstoned=0 AND writer.tombstoned=0
+                   AND writer.source_path=json_extract(session.payload,'$.provenance.source_path');
+                 DELETE FROM unchecked_sources;",
+            )?;
             tx.commit()?;
         }
         // Older builds name the message columns on insert. Their rows remain ordinary history.
@@ -450,6 +470,10 @@ impl Archive {
         }
         if !replay {
             tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
+            // Our own snapshot handles shortening below, in this transaction.
+            if prior.is_some() {
+                tx.execute("DELETE FROM unchecked_sources WHERE source_key=?1", params![key])?;
+            }
         }
         for normalized in &batch.sessions {
             // A requested replay only fills gaps, or takes over from a deleted owner.
