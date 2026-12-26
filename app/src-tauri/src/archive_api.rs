@@ -328,6 +328,8 @@ fn open_problem_text(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("newer than this build") {
         "The archive was made by a newer version of Armillary, so this version cannot open it.".into()
+    } else if lower.contains("database or disk is full") || lower.contains("no space left on device") {
+        "There is not enough space to open the archive. Free up space on your Mac, then reopen Armillary.".into()
     } else if lower.contains("not a database") || lower.contains("malformed") || lower.contains("schema") {
         "The archive file is damaged or is not an Armillary archive, so it could not be opened.".into()
     } else {
@@ -1330,6 +1332,23 @@ mod tests {
         let problem = problem.expect("the open failure is reported");
         assert!(!problem.contains("damaged"), "{problem}");
         assert!(problem.starts_with("The archive file could not be opened"), "{problem}");
+    }
+
+    #[test]
+    fn a_full_disk_suggests_freeing_space_before_reopening() {
+        // Ask SQLite to hit a page limit without filling the machine's disk.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA max_page_count=1").unwrap();
+        let err = db.execute_batch("CREATE TABLE example(id INTEGER)").unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        for error in [
+            format!("failed to open archive: {}", orrery_archive::ArchiveError::Sqlite(err)),
+            format!("failed to create data dir: {}", std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        ] {
+            let message = open_problem_text(&error);
+            assert!(message.contains("Free up space"), "{message}");
+            assert!(!message.contains("in use") && !message.contains("damaged"), "{message}");
+        }
     }
 
     /// V-REG-10 (a): Move it aside is refused while the archive opened normally.
