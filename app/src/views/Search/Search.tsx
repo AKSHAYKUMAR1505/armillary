@@ -231,13 +231,23 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     listRef.current?.querySelector<HTMLElement>(`[data-hit-index="${index}"]`)?.focus();
   };
 
+  const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.key !== "ArrowDown" || loading || hits.length === 0) return;
+    e.preventDefault();
+    focusHit(0);
+  };
+
   const onHitKeyDown = (e: React.KeyboardEvent<HTMLElement>, index: number) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       focusHit(Math.min(hits.length - 1, index + 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      focusHit(Math.max(0, index - 1));
+      if (index === 0) {
+        searchInputRef.current?.focus();
+      } else {
+        focusHit(index - 1);
+      }
     }
   };
 
@@ -282,6 +292,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
             className="search-box__input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={onSearchKeyDown}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             placeholder="Prompts, replies, tool names, file paths"
