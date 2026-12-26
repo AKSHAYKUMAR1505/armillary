@@ -244,17 +244,27 @@ pub fn delete_data_in(data_dir: &Path, temp_dir: &Path, archive: &Archive) -> Re
     })
 }
 
+fn cleanup_entries(dir: &Path) -> Result<Option<std::fs::ReadDir>, ApiError> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ApiError::archive_failed(format!("could not list {}: {e}", dir.display()))),
+    }
+}
+
 /// Everything Delete archive and reset removes after the archive itself.
 fn delete_the_rest(data_dir: &Path, temp_dir: &Path) -> Result<(), ApiError> {
     remove_if_present(&data_dir.join(consent::CONSENT_FILE))?;
     remove_if_present(&data_dir.join("firstrun.json.tmp"))?;
     // PRIV-2: copies kept by "Move it aside" (<archive>.bak-<time>, with -wal and -shm) are full
     // archives too.
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
+    if let Some(entries) = cleanup_entries(data_dir)? {
         let aside = format!("{ARCHIVE_FILE}.bak-");
-        for entry in entries.flatten() {
-            let is_file = entry.file_type().map(|t| !t.is_dir()).unwrap_or(false);
-            if is_file && entry.file_name().to_string_lossy().starts_with(&aside) {
+        for entry in entries {
+            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
+            if entry.file_name().to_string_lossy().starts_with(&aside)
+                && !entry.file_type().map_err(|e| ApiError::archive_failed(e.to_string()))?.is_dir()
+            {
                 remove_if_present(&entry.path())?;
             }
         }
@@ -269,8 +279,9 @@ pub fn remove_stale_snapshots(temp_dir: &Path) {
 }
 
 fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(), ApiError> {
-    if let Ok(entries) = std::fs::read_dir(temp_dir) {
-        for entry in entries.flatten() {
+    if let Some(entries) = cleanup_entries(temp_dir)? {
+        for entry in entries {
+            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list snapshots: {e}")))?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !SNAPSHOT_PREFIXES.iter().any(|p| name.starts_with(p)) {
                 continue;
@@ -1273,6 +1284,34 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "old archive copies survive Delete archive and reset: {left:?}");
         assert!(data.path().join("armillary-archive-notes.txt").exists(), "other files stay");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_reports_an_unreadable_snapshot_directory() {
+        use crate::archive_api::testkit::tmp;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tmp();
+        let temp = tmp();
+        let archive = open_archive_in(data.path()).unwrap();
+        let snapshot = temp.path().join("armillary-sqlite-test");
+        fs::create_dir(&snapshot).unwrap();
+        fs::write(snapshot.join("snapshot.db"), "synthetic").unwrap();
+        let original = fs::metadata(temp.path()).unwrap().permissions();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let can_list = fs::read_dir(temp.path()).is_ok();
+        let result = delete_data_in(data.path(), temp.path(), &archive);
+        fs::set_permissions(temp.path(), original).unwrap();
+        if can_list {
+            // A privileged test runner can still list and remove the snapshot.
+            result.unwrap();
+            assert!(!snapshot.exists());
+        } else {
+            assert!(snapshot.join("snapshot.db").exists());
+            assert_eq!(result.unwrap_err().code, "partly_deleted");
+        }
     }
 
     /// V-REG-10 (b): when the archive is emptied but a later file cannot be removed, the error says
