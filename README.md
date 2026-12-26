@@ -81,7 +81,7 @@ An app you built yourself can also have its quarantine flag removed with `xattr 
 
 ```sh
 npm install                        # from the repo root: installs app, design and the ui packages (npm workspaces)
-tools/build-release.sh [out-dir]   # frontend, release binary and the .app bundle; copies Armillary.app to out-dir (default ./build)
+tools/build-release.sh             # builds the app in ./build. Pass a folder name to use another location.
 ```
 
 - `cargo` downloads the Rust crates as needed. If you already have them in your local cargo cache and want to build without network access, run the script with `ARMILLARY_OFFLINE=1`. `tools/test-all.sh` and `tools/capture-app/run.sh` honour the same switch.
