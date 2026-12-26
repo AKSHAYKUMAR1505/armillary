@@ -319,8 +319,13 @@ fn both_copies_get_shorter_in_either_order() {
                 assert!(!archive.needs_reading(&b.source.key()).unwrap());
                 assert!(!archive.needs_reading(&a.source.key()).unwrap());
                 let id = &a.sessions[0].session.id;
-                let mut expected = a.sessions[0].messages.clone();
-                expected.extend(b.sessions[0].messages.iter().skip(lengths.0).cloned());
+                // When the longer copy changed since its last read it takes over.
+                // An unchanged, requested replay supplies only the missing messages.
+                let moved = !backup_first && lengths.1 > lengths.0;
+                let owner = if moved { &b } else { &a };
+                assert_eq!(archive.get_session(id).unwrap().unwrap().provenance, owner.source);
+                let mut expected = owner.sessions[0].messages.clone();
+                expected.extend(b.sessions[0].messages.iter().skip(expected.len()).cloned());
                 assert_eq!(archive.session_messages(id).unwrap(), expected);
                 assert_eq!(archive.import_batch(&a).unwrap().reason.as_deref(), Some("replay"));
                 assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
@@ -619,5 +624,139 @@ fn two_requested_copies_cannot_mix_different_messages_at_one_position() {
     assert!(!archive.needs_reading(&c.source.key()).unwrap());
     assert_eq!(words(&archive), [1, 1, 1, 1, 0, 0]);
     assert_eq!(found(&archive, "otherfour"), 0);
+    assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
+}
+
+fn grown_copy(ids: bool) -> ImportBatch {
+    let mut b = cumulative(first(6, 7, 2, "b.jsonl", ids));
+    let session = &mut b.sessions[0].session;
+    session.title = Some("Continued elsewhere".into());
+    session.status = "done".into();
+    session.completion = Some(evidence("finished"));
+    session.ended_at = Some(1_700_000_008_000);
+    b
+}
+
+fn check_takeover(archive: &Archive, b: &ImportBatch) {
+    let expected = &b.sessions[0];
+    assert!(archive.import_batch(b).unwrap().applied);
+    let session = archive.get_session(&expected.session.id).unwrap().unwrap();
+    assert_eq!(session.provenance, b.source);
+    assert_eq!(session, expected.session);
+    assert_eq!(archive.session_messages(&session.id).unwrap(), expected.messages);
+    assert_eq!(archive.source_totals(&b.source.key()).unwrap(), (1, 6));
+    assert_eq!(words(archive), [1; 6]);
+    assert_eq!(archive.import_batch(b).unwrap().reason.as_deref(), Some("replay"));
+}
+
+#[test]
+fn a_growing_copy_takes_over_after_restoring_even_if_the_owner_was_deleted() {
+    for ids in [true, false] {
+        for deleted in [false, true] {
+            let archive = archive();
+            let b = cumulative(first(5, 5, 1, "b.jsonl", ids));
+            let short = cumulative(first(2, 6, 2, "a.jsonl", ids));
+            archive.import_batch(&cumulative(first(5, 5, 1, "a.jsonl", ids))).unwrap();
+            archive.import_batch(&b).unwrap();
+            archive.import_batch(&short).unwrap();
+            archive.import_batch(&b).unwrap();
+            if deleted {
+                archive.confirm_source_deleted(&ConfirmedSourceDeletion {
+                    source: short.source.clone(),
+                    evidence: evidence("confirmed_source_deletion"),
+                }).unwrap();
+            }
+            check_takeover(&archive, &grown_copy(ids));
+        }
+    }
+}
+
+#[test]
+fn a_requested_copy_can_take_over_when_the_owner_is_already_deleted() {
+    let archive = archive();
+    let b = first(5, 5, 1, "b.jsonl", false);
+    let short = first(2, 6, 2, "a.jsonl", false);
+    archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
+    archive.import_batch(&b).unwrap();
+    archive.import_batch(&short).unwrap();
+    archive.confirm_source_deleted(&ConfirmedSourceDeletion {
+        source: short.source,
+        evidence: evidence("confirmed_source_deletion"),
+    }).unwrap();
+    assert!(archive.needs_reading(&b.source.key()).unwrap());
+    assert!(archive.import_batch(&b).unwrap().applied);
+    let id = &b.sessions[0].session.id;
+    assert_eq!(archive.get_session(id).unwrap().unwrap().provenance, b.source);
+    assert_eq!(archive.session_messages(id).unwrap(), b.sessions[0].messages);
+}
+
+#[test]
+fn the_upgrade_request_does_not_hide_a_move_to_a_growing_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("archive.db");
+    {
+        let archive = Archive::open(&path).unwrap();
+        archive.register_agent(&agent("test")).unwrap();
+        for file in ["a.jsonl", "b.jsonl"] {
+            archive.import_batch(&cumulative(first(5, 5, 1, file, false))).unwrap();
+        }
+    }
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "DROP TABLE read_again; DROP INDEX idx_restored; ALTER TABLE messages DROP COLUMN restored;"
+    ).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    let b = grown_copy(false);
+    assert!(archive.needs_reading(&b.source.key()).unwrap());
+    check_takeover(&archive, &b);
+    assert!(!archive.needs_reading(&b.source.key()).unwrap());
+}
+
+#[test]
+fn when_both_go_on_the_second_branch_is_refused_whole() {
+    for ids in [true, false] {
+        for copy_first in [true, false] {
+            let archive = archive();
+            let b = cumulative(first(5, 5, 1, "b.jsonl", ids));
+            let short = cumulative(first(2, 6, 2, "a.jsonl", ids));
+            archive.import_batch(&cumulative(first(5, 5, 1, "a.jsonl", ids))).unwrap();
+            archive.import_batch(&b).unwrap();
+            archive.import_batch(&short).unwrap();
+            archive.import_batch(&b).unwrap();
+            let a = cumulative(continued(3, ids));
+            let b = grown_copy(ids);
+            let (first, second) = if copy_first { (&b, &a) } else { (&a, &b) };
+            assert!(archive.import_batch(first).unwrap().applied);
+            let id = &a.sessions[0].session.id;
+            let before = archive.get_session(id).unwrap();
+            let messages = archive.session_messages(id).unwrap();
+            let result = archive.import_batch(second).unwrap();
+            assert_eq!(result.reason.as_deref(), Some("conflicting_sequence"));
+            assert_eq!(archive.get_session(id).unwrap(), before);
+            assert_eq!(archive.session_messages(id).unwrap(), messages);
+            assert_eq!(found(&archive, "fresh3"), usize::from(!copy_first));
+            assert_eq!(found(&archive, "canary6"), usize::from(copy_first));
+            assert_eq!(archive.import_batch(first).unwrap().reason.as_deref(), Some("replay"));
+        }
+    }
+}
+
+#[test]
+fn a_new_generation_cannot_mix_a_changed_recovered_row_with_its_new_tail() {
+    let archive = archive();
+    let b = first(5, 5, 1, "b.jsonl", false);
+    let short = first(2, 6, 2, "a.jsonl", false);
+    archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
+    archive.import_batch(&b).unwrap();
+    archive.import_batch(&short).unwrap();
+    archive.import_batch(&b).unwrap();
+    let mut changed = first(6, 6, 1, "b.jsonl", false);
+    changed.source.generation = 2;
+    revision(&mut changed, 1);
+    say(&mut changed, 4, "otherfive");
+    let outcome = archive.import_batch(&nameless(changed)).unwrap();
+    assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
+    assert_eq!(archive.source_checkpoint(&b.source.key()).unwrap(), Some(b.source));
+    assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+    assert_eq!(found(&archive, "otherfive"), 0);
     assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
 }
