@@ -397,7 +397,7 @@ impl Archive {
             for normalized in &batch.sessions {
                 match against_other_file(tx, &key, normalized, replay)? {
                     Some(OtherFile::Conflict(seq)) => {
-                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq);
+                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq, true);
                     }
                     Some(OtherFile::Restore { common }) => {
                         restore.insert(normalized.session.id.clone(), common);
@@ -439,7 +439,7 @@ impl Archive {
                     {
                         continue;
                     }
-                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq);
+                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq, owner != key);
                 }
             }
         }
@@ -1638,7 +1638,13 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::ToolCall { name, input, files, .. }
         if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
-fn conflicting_sequence(tx: &Transaction<'_>, source: &SourceProvenance, id: &str, seq: u32) -> Result<ImportOutcome> {
+fn conflicting_sequence(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    id: &str,
+    seq: u32,
+    other_file: bool,
+) -> Result<ImportOutcome> {
     diagnostic(
         tx,
         &source.adapter_id,
@@ -1651,6 +1657,20 @@ fn conflicting_sequence(tx: &Transaction<'_>, source: &SourceProvenance, id: &st
             retryable: false,
         },
     )?;
+    // Keep the technical diagnostic above. The Field Guide needs the rejected
+    // file's relative name, even when it has no accepted checkpoint.
+    if other_file {
+        diagnostic(
+            tx,
+            &source.adapter_id,
+            &ImportDiagnostic {
+                source_key: source.key(),
+                code: "conflict".into(),
+                message: format!("Not updated, conflicting messages in {}", source.source_path),
+                retryable: false,
+            },
+        )?;
+    }
     Ok(ImportOutcome {
         applied: false,
         sessions: 0,
