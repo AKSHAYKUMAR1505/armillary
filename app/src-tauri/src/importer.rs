@@ -2671,27 +2671,38 @@ mod watcher_stop_race {
 
     #[test]
     fn a_watcher_in_its_debounce_window_does_not_import_after_stop() {
-        let home = crate::archive_api::testkit::tmp();
-        let targets = staged_targets(home.path());
-        let archive = Arc::new(Archive::in_memory().unwrap());
-        let session = first_claude_session(home.path());
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();
-        std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
-        let (stop_writer, writer) = keep_writing(session);
-        std::thread::sleep(Duration::from_millis(800)); // the watcher is now inside its debounce loop
-        assert_eq!(archive.stats().unwrap().sessions, 0, "control: nothing imported while events keep coming");
-        // Consent withdrawn: what launch::stop_background_services does.
-        {
-            // Wait for other tests' importers to finish, so only this test's watcher is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
-            cancel_running_imports();
-            drop(watcher);
+        // A busy machine can hold the writer up for longer than the debounce. Then an import came
+        // before the stop, which is right but not the case under test, so the scene is set again.
+        // What happens after the stop is judged once.
+        for _ in 0..10 {
+            let home = crate::archive_api::testkit::tmp();
+            let targets = staged_targets(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let session = first_claude_session(home.path());
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();
+            std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
+            let (stop_writer, writer) = keep_writing(session);
+            std::thread::sleep(Duration::from_millis(800)); // the watcher is now inside its debounce loop
+            // Consent withdrawn: what launch::stop_background_services does.
+            let at_stop = {
+                // Wait for all running importers to finish, so only this test's watcher is cancelled.
+                let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+                let sessions = archive.stats().unwrap().sessions;
+                cancel_running_imports();
+                drop(watcher);
+                sessions
+            };
+            stop_writer.store(true, std::sync::atomic::Ordering::SeqCst);
+            writer.join().unwrap();
+            if at_stop > 0 {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(archive.stats().unwrap().sessions, 0, "an import still ran after consent was withdrawn");
+            return;
         }
-        stop_writer.store(true, std::sync::atomic::Ordering::SeqCst);
-        writer.join().unwrap();
-        std::thread::sleep(Duration::from_millis(2500));
-        assert_eq!(archive.stats().unwrap().sessions, 0, "an import still ran after consent was withdrawn");
+        panic!("control: the watcher imported every time although events kept coming");
     }
 
     #[test]
