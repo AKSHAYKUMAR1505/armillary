@@ -382,7 +382,7 @@ describe("Search View (SPEC 2.7)", () => {
     expect(searchBox).toHaveValue("lantern");
   });
 
-  it("leaves ArrowDown alone when there are no hits or text composition is active", async () => {
+  it("leaves ArrowDown alone when there are no hits, with a modifier key or while text is composed", async () => {
     const { client } = fakeClient(3);
     setArchiveClient(client);
     render(<SearchView initialQuery="zzz" />);
@@ -397,6 +397,10 @@ describe("Search View (SPEC 2.7)", () => {
     await userEvent.type(searchBox, "lantern");
     await waitFor(() => expect(screen.getAllByTestId("search-hit-item")).toHaveLength(3));
     await userEvent.click(searchBox);
+    for (const modifier of ["shiftKey", "metaKey", "altKey", "ctrlKey"]) {
+      expect(fireEvent.keyDown(searchBox, { key: "ArrowDown", cancelable: true, [modifier]: true })).toBe(true);
+      expect(searchBox).toHaveFocus();
+    }
     const composingDown = new KeyboardEvent("keydown", { key: "ArrowDown", cancelable: true });
     Object.defineProperty(composingDown, "isComposing", { value: true });
     expect(fireEvent(searchBox, composingDown)).toBe(true);

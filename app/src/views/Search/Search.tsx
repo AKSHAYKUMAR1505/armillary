@@ -233,6 +233,8 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
 
   const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing || e.key !== "ArrowDown" || loading || hits.length === 0) return;
+    // With a modifier the key moves or selects text in the box.
+    if (e.shiftKey || e.metaKey || e.altKey || e.ctrlKey) return;
     e.preventDefault();
     focusHit(0);
   };
