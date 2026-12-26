@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, within, waitFor } from "@testing-library/react";
+import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import { readFileSync } from "node:fs";
@@ -147,6 +147,58 @@ describe("Search View (SPEC 2.7)", () => {
     await userEvent.type(box, "y");
     expect(await screen.findAllByTestId("search-hit-item")).toHaveLength(2);
     expect(screen.queryByText("Search failed. Please try again.")).not.toBeInTheDocument();
+  });
+
+  it("retries the same search and filters once, without typing", async () => {
+    (window as unknown as { __ARMILLARY_NOW__: number }).__ARMILLARY_NOW__ = NOW;
+    const { client } = fakeClient(1);
+    const search = vi.spyOn(client, "search");
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    await screen.findByTestId("search-hit-item");
+    const agent = screen.getByRole("combobox", { name: "Agent" });
+    const project = screen.getByRole("combobox", { name: "Project" });
+    await waitFor(() => expect(within(project).getAllByRole("option").length).toBeGreaterThan(1));
+    await userEvent.selectOptions(agent, "claude-code");
+    await userEvent.selectOptions(project, within(project).getAllByRole("option")[1]);
+    search.mockRejectedValueOnce(new Error("Unavailable"));
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Date" }), "Today");
+
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    const failed = search.mock.calls[search.mock.calls.length - 1];
+    const before = search.mock.calls.length;
+    await userEvent.click(retry);
+    expect(await screen.findByTestId("search-hit-item")).toBeInTheDocument();
+    expect(search.mock.calls.slice(before)).toEqual([failed]);
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("offers another retry on failure and ignores a late result after clearing", async () => {
+    const { client } = fakeClient(1);
+    const search = vi.spyOn(client, "search");
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    await screen.findByTestId("search-hit-item");
+    search.mockRejectedValueOnce(new Error("Offline")).mockRejectedValueOnce(new Error("Still offline"));
+    const box = screen.getByRole("searchbox");
+    await userEvent.type(box, "x");
+    const retry = () => screen.findByRole("button", { name: "Try again" });
+    await userEvent.click(await retry());
+
+    let finish!: () => void;
+    search.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ items: [hit(1)], limit: 20, offset: 0, has_more: false });
+    }));
+    await userEvent.click(await retry());
+    expect(screen.getByText("Searching")).toBeInTheDocument();
+    expect(box).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
+    await userEvent.clear(box);
+    await act(async () => finish());
+    expect(screen.getByText("Search every session you have archived.")).toBeInTheDocument();
+    expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
   });
 
   it("groups hits under a header per session with agent, title, project, date and count", async () => {
