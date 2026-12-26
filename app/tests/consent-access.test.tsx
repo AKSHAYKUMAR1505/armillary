@@ -279,6 +279,25 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
     expect(screen.queryByText(/session abc/)).toBeNull();
   });
 
+  it("keeps a skipped file visible among conflicting copies and lets you read every notice", async () => {
+    const skipped = "Skipped, too large (over 64 MiB): projects/app/big.jsonl";
+    const copies = Array.from({ length: 6 }, (_, i) => ({
+      code: "conflict", message: `Not updated, conflicting messages in copy${i}.jsonl`,
+    }));
+    core({ consented: true, completed: true }, {
+      import_diagnostics: [...copies, copies[0], { code: "limit", message: skipped }],
+    });
+    const { FieldGuideView } = await import("../src/views/FieldGuide");
+    render(<FieldGuideView initialAgents={[]} />);
+    await screen.findByText(copies[0].message);
+    expect(screen.getByText(skipped)).toBeInTheDocument();
+    expect(screen.getAllByText(/conflicting messages/)).toHaveLength(4);
+    fireEvent.click(screen.getByRole("button", { name: "Show all 7 file notices" }));
+    for (const copy of copies) expect(screen.getByText(copy.message)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show fewer file notices" }));
+    expect(screen.getAllByText(/conflicting messages/)).toHaveLength(4);
+  });
+
   it("shows sessions left out of a database", async () => {
     const text = "Left out 3 sessions, cannot read their rows in db/sessions.db";
     const row = (code: string, message: string) => ({ source_key: "a".repeat(64), code, message, retryable: false });
