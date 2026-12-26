@@ -506,11 +506,11 @@ pub struct Importer {
     /// Tests only: the cancel epoch is process-wide, so a test that cancels (watcher_stop_race)
     /// waits until no other test's importer is alive instead of cancelling it.
     #[cfg(test)]
-    _cancel_guard: Option<std::sync::RwLockReadGuard<'static, ()>>,
+    _cancel_guard: Option<cancel_test_lock::Shared>,
 }
 
 #[cfg(test)]
-pub(crate) static CANCEL_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub(crate) static CANCEL_TEST_LOCK: cancel_test_lock::Lock = cancel_test_lock::Lock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -518,7 +518,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) struct CancelWriteGuard(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub(crate) struct CancelWriteGuard(#[allow(dead_code)] cancel_test_lock::Alone);
 
 #[cfg(test)]
 impl Drop for CancelWriteGuard {
@@ -529,17 +529,17 @@ impl Drop for CancelWriteGuard {
 
 #[cfg(test)]
 pub(crate) fn cancel_test_write_guard() -> CancelWriteGuard {
-    let g = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let g = CANCEL_TEST_LOCK.write();
     HOLDING_CANCEL_WRITE.with(|h| h.set(true));
     CancelWriteGuard(g)
 }
 
 #[cfg(test)]
-pub(crate) fn cancel_test_guard() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+pub(crate) fn cancel_test_guard() -> Option<cancel_test_lock::Shared> {
     if HOLDING_CANCEL_WRITE.with(|h| h.get()) {
         None
     } else {
-        Some(CANCEL_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+        Some(CANCEL_TEST_LOCK.read())
     }
 }
 
@@ -1444,6 +1444,93 @@ pub(crate) fn watch_targets(
     });
 
     Ok(ImportWatcher { _stop_tx: stop_tx })
+}
+
+/// The lock behind `cancel_test_guard`. A test can hold it while another thread of the same test, such as its
+/// watcher, builds an importer and takes it once more. `std::sync::RwLock` lets a waiting writer go before that
+/// second reader, so the two waited for each other. Here only a writer that has the lock keeps a reader out.
+#[cfg(test)]
+pub(crate) mod cancel_test_lock {
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    #[derive(PartialEq)]
+    enum Held {
+        Shared(usize),
+        Alone,
+    }
+
+    pub(crate) struct Lock {
+        held: Mutex<Held>,
+        freed: Condvar,
+    }
+
+    pub(crate) struct Shared(&'static Lock);
+    pub(crate) struct Alone(&'static Lock);
+
+    impl Lock {
+        pub(crate) const fn new() -> Self {
+            Self { held: Mutex::new(Held::Shared(0)), freed: Condvar::new() }
+        }
+
+        fn held(&self) -> MutexGuard<'_, Held> {
+            self.held.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub(crate) fn read(&'static self) -> Shared {
+            let mut held = self.held();
+            loop {
+                if let Held::Shared(readers) = &mut *held {
+                    *readers += 1;
+                    return Shared(self);
+                }
+                held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        pub(crate) fn write(&'static self) -> Alone {
+            let mut held = self.held();
+            while *held != Held::Shared(0) {
+                held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            *held = Held::Alone;
+            Alone(self)
+        }
+    }
+
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            if let Held::Shared(readers) = &mut *self.0.held() {
+                *readers -= 1;
+            }
+            self.0.freed.notify_all();
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            *self.0.held() = Held::Shared(0);
+            self.0.freed.notify_all();
+        }
+    }
+
+    #[test]
+    fn a_waiting_writer_does_not_keep_a_second_reader_out() {
+        static LOCK: Lock = Lock::new();
+        let first = LOCK.read();
+        let writer = std::thread::spawn(|| drop(LOCK.write()));
+        std::thread::sleep(std::time::Duration::from_millis(100)); // the writer waits now
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            drop(LOCK.read());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second reader waits behind the writer");
+        assert!(!writer.is_finished(), "a writer has the lock together with a reader");
+        drop(first);
+        writer.join().unwrap();
+        second.join().unwrap();
+        drop(LOCK.read());
+    }
 }
 
 #[cfg(test)]
@@ -2800,7 +2887,7 @@ mod watcher_stop_race {
             // Consent withdrawn: what launch::stop_background_services does.
             let at_stop = {
                 // Wait for all running importers to finish, so only this test's watcher is cancelled.
-                let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+                let _only_us = CANCEL_TEST_LOCK.write();
                 let sessions = archive.stats().unwrap().sessions;
                 cancel_running_imports();
                 drop(watcher);
@@ -2835,7 +2922,7 @@ mod watcher_stop_race {
         // Delete archive and reset: stop the services, then delete.
         {
             // Wait for other tests' importers to finish, so only this test's watcher is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            let _only_us = CANCEL_TEST_LOCK.write();
             cancel_running_imports();
             drop(watcher);
         }
@@ -2859,7 +2946,7 @@ mod cancel_stops_reading {
     fn stopped_importer(archive: Arc<Archive>) -> Importer {
         let epoch = {
             // Wait for other tests' importers to finish, so only this test's importer is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            let _only_us = CANCEL_TEST_LOCK.write();
             let epoch = current_epoch();
             cancel_running_imports();
             epoch
