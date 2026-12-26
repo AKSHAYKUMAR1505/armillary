@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, render, screen, within, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import { readFileSync } from "node:fs";
@@ -363,6 +363,48 @@ describe("Search View (SPEC 2.7)", () => {
     hits[4].focus();
     await userEvent.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(hits[5]);
+  });
+
+  it("moves from the search box to the first hit and back without clearing the query", async () => {
+    const { client } = fakeClient(3);
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    await waitFor(() => expect(screen.getAllByTestId("search-hit-item")).toHaveLength(3));
+
+    const searchBox = screen.getByRole("searchbox");
+    const firstHit = screen.getAllByTestId("search-hit-item")[0];
+    await userEvent.click(searchBox);
+    await userEvent.keyboard("{ArrowDown}");
+    expect(firstHit).toHaveFocus();
+
+    await userEvent.keyboard("{ArrowUp}");
+    expect(searchBox).toHaveFocus();
+    expect(searchBox).toHaveValue("lantern");
+  });
+
+  it("leaves ArrowDown alone when there are no hits, with a modifier key or while text is composed", async () => {
+    const { client } = fakeClient(3);
+    setArchiveClient(client);
+    render(<SearchView initialQuery="zzz" />);
+    await waitFor(() => expect(screen.getByText("Nothing matches")).toBeInTheDocument());
+
+    const searchBox = screen.getByRole("searchbox");
+    await userEvent.click(searchBox);
+    expect(fireEvent.keyDown(searchBox, { key: "ArrowDown", cancelable: true })).toBe(true);
+    expect(searchBox).toHaveFocus();
+
+    await userEvent.clear(searchBox);
+    await userEvent.type(searchBox, "lantern");
+    await waitFor(() => expect(screen.getAllByTestId("search-hit-item")).toHaveLength(3));
+    await userEvent.click(searchBox);
+    for (const modifier of ["shiftKey", "metaKey", "altKey", "ctrlKey"]) {
+      expect(fireEvent.keyDown(searchBox, { key: "ArrowDown", cancelable: true, [modifier]: true })).toBe(true);
+      expect(searchBox).toHaveFocus();
+    }
+    const composingDown = new KeyboardEvent("keydown", { key: "ArrowDown", cancelable: true });
+    Object.defineProperty(composingDown, "isComposing", { value: true });
+    expect(fireEvent(searchBox, composingDown)).toBe(true);
+    expect(searchBox).toHaveFocus();
   });
 
   it("twinkles each hit once, staggered and capped, and not at all under reduced motion", async () => {
