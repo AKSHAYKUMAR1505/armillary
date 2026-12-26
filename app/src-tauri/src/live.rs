@@ -227,6 +227,7 @@ impl LiveDetector {
         }
 
         let mut results = Vec::new();
+        let mut next_tracker = HashMap::new();
         let mut seen_sessions = HashMap::new();
         // A process is evidence for at most one session: the newest file that matches it.
         let mut claimed_pids: HashSet<u32> = HashSet::new();
@@ -272,10 +273,13 @@ impl LiveDetector {
                     project_root.as_deref(),
                     &running_processes,
                 );
+                // Prefer the closest cwd so a parent project leaves a nested
+                // project's process available. Equal depths keep scanner order.
                 let matching_process = candidates
                     .iter()
                     .copied()
-                    .find(|p| !claimed_pids.contains(&p.pid));
+                    .filter(|p| !claimed_pids.contains(&p.pid))
+                    .min_by_key(|p| p.cwd.as_ref().map(|cwd| cwd.components().count()));
                 if matching_process.is_none() && !candidates.is_empty() {
                     // Every process that fits this file is busy with a newer session, so this
                     // file is neither live nor known to be finished: do not list it.
@@ -378,8 +382,7 @@ impl LiveDetector {
                     Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since),
                     _ => Some(now_ms),
                 };
-                self.state_tracker
-                    .insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
+                next_tracker.insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
 
                 results.push(Live {
                     session_id,
@@ -397,6 +400,8 @@ impl LiveDetector {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
+        // Only consecutive observations count toward the same wait.
+        self.state_tracker = next_tracker;
         Some(results)
     }
 
@@ -688,6 +693,10 @@ pub struct SessionHeader {
 struct ClaudeRecordHeader {
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: Option<serde_json::Value>,
+    #[serde(rename = "agentId")]
+    agent_id: Option<serde_json::Value>,
     cwd: Option<String>,
 }
 
@@ -724,7 +733,15 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
         if agent_id == "claude-code" {
             if let Ok(parsed) = serde_json::from_str::<ClaudeRecordHeader>(trimmed) {
                 if header.session_id.is_none() && parsed.session_id.is_some() {
-                    header.session_id = parsed.session_id;
+                    // Claude 2.0 sidechains carry the parent's sessionId. Match the
+                    // importer's choice on the first record that names the session.
+                    let sidechain = matches!(parsed.is_sidechain, Some(serde_json::Value::Bool(true)));
+                    let child = parsed.agent_id.filter(|_| sidechain);
+                    header.session_id = match child {
+                        Some(serde_json::Value::String(id)) if !id.is_empty() => Some(id),
+                        Some(serde_json::Value::Number(id)) if id.is_i64() => Some(id.to_string()),
+                        _ => parsed.session_id,
+                    };
                 }
                 if header.cwd.is_none() && parsed.cwd.is_some() {
                     header.cwd = parsed.cwd;
@@ -2277,5 +2294,63 @@ mod tests {
             detector.scan_until(ms(now), &stop).is_none(),
             "a live scan pass must stop immediately when stop is set during the pass"
         );
+    }
+
+    #[test]
+    fn waiting_sidechain_uses_its_archived_id() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "f0.jsonl", "f0", "/proj", false,
+                             now - Duration::from_secs(30));
+        let side = write_claude_session(dir.path(), "agent-7c1.jsonl", "f0", "/proj", true, now);
+        let body = fs::read_to_string(&side).unwrap()
+            .replacen('{', r#"{"isSidechain":true,"agentId":"7c1","#, 1);
+        fs::write(&side, body).unwrap();
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(10, "/proj")]);
+        let list = detector.scan(ms(now) + 1000);
+        let waiting = list.iter().find(|l| l.state == LiveState::Waiting).unwrap();
+        assert_eq!(waiting.session_id, expected_session_id(&detector, &side, "7c1"));
+    }
+
+    #[test]
+    fn resumed_session_does_not_inherit_a_previous_wait() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "a", "/proj", true, now);
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(11, "/proj")]);
+        let first = detector.scan(ms(now));
+        assert_eq!(first[0].state, LiveState::Waiting);
+        assert_eq!(first[0].since, Some(ms(now)));
+
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![]));
+        assert!(detector.scan(ms(now) + 601_000).is_empty());
+
+        let resumed = now + Duration::from_secs(900);
+        write_claude_session(dir.path(), "a.jsonl", "a", "/proj", true, resumed);
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![claude_proc(12, "/proj")]));
+        let next = detector.scan(ms(resumed));
+        assert_eq!(next[0].session_id, first[0].session_id);
+        assert_eq!(next[0].state, LiveState::Waiting);
+        assert_eq!(next[0].since, Some(ms(resumed)));
+        assert_eq!(detector.scan(ms(resumed) + 2000)[0].since, next[0].since);
+    }
+
+    #[test]
+    fn nested_project_keeps_its_waiting_process() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                                         now - Duration::from_secs(30));
+        for procs in [
+            vec![claude_proc(11, "/proj/sub"), claude_proc(12, "/proj")],
+            vec![claude_proc(12, "/proj"), claude_proc(11, "/proj/sub")],
+        ] {
+            let mut detector = claim_detector(dir.path(), procs);
+            let list = detector.scan(ms(now));
+            let id = expected_session_id(&detector, &child, "inner");
+            assert!(list.iter().any(|l| l.session_id == id && l.state == LiveState::Waiting
+                && l.process.as_ref().map(|p| p.pid) == Some(11)), "{list:?}");
+        }
     }
 }
