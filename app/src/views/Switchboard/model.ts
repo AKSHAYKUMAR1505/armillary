@@ -27,7 +27,7 @@ export function coverageLabel(present: number, total: number): string {
 
 /** Same notion of "wiring" as the core: transport, command, arguments and url. */
 function signature(server: McpServer): string {
-  return [server.transport, server.command ?? "", server.args.join(" "), server.url ?? ""].join("|");
+  return JSON.stringify([server.transport, server.command ?? "", server.args, server.url ?? ""]);
 }
 
 /** A server differs when the agents that have it do not all wire it the same way. */

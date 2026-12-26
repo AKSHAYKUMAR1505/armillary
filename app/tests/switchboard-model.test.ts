@@ -27,6 +27,14 @@ function agent(id: string, servers: McpServer[]): AgentConfig {
 }
 
 describe("Switchboard model", () => {
+  it("distinguishes one argument with spaces from two arguments", () => {
+    const agents = [
+      agent("a", [server("a", "ctx", { args: ["one two"] })]),
+      agent("b", [server("b", "ctx", { args: ["one", "two"] })]),
+    ];
+    expect(differingAgentCount(agents, "ctx")).toBe(1);
+  });
+
   it("words coverage plainly", () => {
     expect(coverageLabel(1, 8)).toBe("In 1 of 8 agents");
     expect(coverageLabel(5, 8)).toBe("In 5 of 8 agents");

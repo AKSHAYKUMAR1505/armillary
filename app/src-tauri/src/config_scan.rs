@@ -541,7 +541,7 @@ fn read_bare_name(chars: &[char], cursor: &mut usize) -> String {
     name
 }
 
-fn push_unique(list: &mut Vec<String>, value: String) {
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, value: T) {
     if !list.contains(&value) {
         list.push(value);
     }
@@ -2575,7 +2575,7 @@ fn build_matrix(agents: &[AgentConfig]) -> Vec<ServerPresence> {
         .map(|name| {
             let mut present_in: Vec<String> = Vec::new();
             let mut missing_from: Vec<String> = Vec::new();
-            let mut signatures: Vec<String> = Vec::new();
+            let mut signatures = Vec::new();
             for agent in agents {
                 let entries: Vec<&McpServer> = agent
                     .servers
@@ -2588,12 +2588,11 @@ fn build_matrix(agents: &[AgentConfig]) -> Vec<ServerPresence> {
                 }
                 present_in.push(agent.agent.clone());
                 for server in entries {
-                    let signature = format!(
-                        "{:?}|{}|{}|{}",
+                    let signature = (
                         server.transport,
-                        server.command.clone().unwrap_or_default(),
-                        server.args.join(" "),
-                        server.url.clone().unwrap_or_default()
+                        server.command.as_deref().unwrap_or_default(),
+                        &server.args,
+                        server.url.as_deref().unwrap_or_default(),
                     );
                     push_unique(&mut signatures, signature);
                 }
@@ -3375,6 +3374,17 @@ mod tests {
     }
 
     // -- difference highlighting -------------------------------------------
+
+    #[test]
+    fn server_matrix_keeps_argument_boundaries() {
+        let mut a = scan_all().agents.into_iter().find(|a| !a.servers.is_empty()).unwrap();
+        a.servers.truncate(1);
+        a.servers[0].args = vec!["one two".into()];
+        let mut b = a.clone();
+        b.agent = "other".into();
+        b.servers[0].args = vec!["one".into(), "two".into()];
+        assert_eq!(build_matrix(&[a, b])[0].definitions, 2);
+    }
 
     #[test]
     fn server_matrix_marks_what_differs_between_agents() {
