@@ -362,6 +362,76 @@ describe("Almanac view", () => {
       expect(screen.getByRole("button", { name: /Date range/i })).toHaveTextContent("All dates");
     });
 
+    it.each([
+      {
+        today: new Date(2024, 0, 31, 12),
+        from: "January 31, 2024", to: "February 1, 2024", month: "February 2024",
+        arrow: "{ArrowRight}", reverse: "{ArrowLeft}",
+      },
+      {
+        today: new Date(2024, 1, 29, 12),
+        from: "February 29, 2024", to: "March 1, 2024", month: "March 2024",
+        arrow: "{ArrowRight}", reverse: "{ArrowLeft}",
+      },
+      {
+        today: new Date(2024, 11, 29, 12),
+        from: "December 29, 2024", to: "January 5, 2025", month: "January 2025",
+        arrow: "{ArrowDown}", reverse: "{ArrowUp}",
+      },
+    ])("moves calendar focus from $from to $to and back", async ({ today, from, to, month, arrow, reverse }) => {
+      (window as unknown as Record<string, unknown>).__ARMILLARY_NOW__ = today.getTime();
+      useFixture();
+      render(<AlmanacView />);
+      await loaded();
+
+      const user = userEvent.setup();
+      const trigger = screen.getByRole("button", { name: /Date range/i });
+      await user.click(trigger);
+      const popover = within(screen.getByTestId("date-range-popover"));
+      const expectFocusedDay = (name: string) => {
+        const day = popover.getByRole("gridcell", { name });
+        expect(day).toHaveFocus();
+        expect(popover.getAllByRole("gridcell").filter((cell) => cell.tabIndex === 0)).toEqual([day]);
+        expect(day).toHaveAttribute("aria-selected", "false");
+      };
+
+      expectFocusedDay(from);
+      await user.keyboard(arrow);
+      expect(screen.getByTestId("calendar-month-heading")).toHaveTextContent(month);
+      expectFocusedDay(to);
+      await user.keyboard(reverse);
+      expectFocusedDay(from);
+      expect(trigger).toHaveTextContent("All dates");
+    });
+
+    it("selects a range across two months with Enter and Space, then closes with Escape", async () => {
+      (window as unknown as Record<string, unknown>).__ARMILLARY_NOW__ = new Date(2024, 0, 31, 12).getTime();
+      useFixture();
+      render(<AlmanacView />);
+      await loaded();
+
+      const user = userEvent.setup();
+      const trigger = screen.getByRole("button", { name: /Date range/i });
+      await user.click(trigger);
+      const popover = within(screen.getByTestId("date-range-popover"));
+      expect(popover.getByRole("gridcell", { name: "January 31, 2024" })).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(trigger).toHaveTextContent("From Jan 31, 2024");
+
+      await user.keyboard("{ArrowRight}");
+      const end = popover.getByRole("gridcell", { name: "February 1, 2024" });
+      expect(end).toHaveFocus();
+      expect(end).toHaveAttribute("aria-selected", "false");
+      expect(trigger).toHaveTextContent("From Jan 31, 2024");
+      await user.keyboard(" ");
+      expect(end).toHaveAttribute("aria-selected", "true");
+      expect(trigger).toHaveTextContent("Jan 31 to Feb 1, 2024");
+
+      await user.keyboard("{Escape}");
+      expect(screen.queryByTestId("date-range-popover")).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+    });
+
     it("closes with Escape while focus is still on the trigger", async () => {
       useFixture();
       render(<AlmanacView />);
