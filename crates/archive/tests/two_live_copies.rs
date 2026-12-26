@@ -760,3 +760,25 @@ fn a_new_generation_cannot_mix_a_changed_recovered_row_with_its_new_tail() {
     assert_eq!(found(&archive, "otherfive"), 0);
     assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
 }
+
+#[test]
+fn a_third_copy_keeps_what_the_restoring_copy_drops_later() {
+    for ids in [true, false] {
+        let archive = archive();
+        let c = first(5, 5, 1, "c.jsonl", ids);
+        for path in ["a.jsonl", "b.jsonl", "c.jsonl"] {
+            archive.import_batch(&first(5, 5, 1, path, ids)).unwrap();
+        }
+        archive.import_batch(&first(2, 6, 2, "a.jsonl", ids)).unwrap();
+        archive.import_batch(&first(5, 5, 1, "b.jsonl", ids)).unwrap();
+        archive.import_batch(&c).unwrap();
+        archive.import_batch(&first(4, 6, 2, "b.jsonl", ids)).unwrap();
+        assert!(archive.needs_reading(&c.source.key()).unwrap());
+        assert!(archive.import_batch(&c).unwrap().applied);
+        assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+        for replay in [first(2, 6, 2, "a.jsonl", ids), first(4, 6, 2, "b.jsonl", ids), c.clone()] {
+            assert_eq!(archive.import_batch(&replay).unwrap().reason.as_deref(), Some("replay"));
+        }
+        assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+    }
+}

@@ -448,6 +448,8 @@ impl Archive {
                     "DELETE FROM messages WHERE session_id=?1 AND restored=1 AND source_key=?2 AND source_generation=?3 AND seq>?4",
                     params![id, key, batch.source.generation as i64, last],
                 )? > 0 {
+                    // A third live file can still have them.
+                    read_others_again(tx, &key, id)?;
                     if let Some(mut owner) = stored_session(tx, id)? {
                         finish_session(tx, &mut owner)?;
                     }
@@ -536,12 +538,7 @@ impl Archive {
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
                 if only_got_shorter(tx, &key, batch.source.generation, normalized)? {
                     // Another live file can still have the messages that go now.
-                    tx.execute(
-                        "INSERT OR IGNORE INTO read_again(source_key)
-                         SELECT o.source_key FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
-                         WHERE o.session_id=?1 AND o.source_key<>?2 AND s.tombstoned=0",
-                        params![session.id, key],
-                    )?;
+                    read_others_again(tx, &key, &session.id)?;
                 }
                 // Source absence is not deletion. Only content for sessions
                 // explicitly present in this complete snapshot is replaced.
@@ -1047,6 +1044,16 @@ fn load_messages(conn: &Connection, id: &str) -> Result<Vec<Message>> {
 }
 fn is_read_again(conn: &Connection, key: &str) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM read_again JOIN sources USING(source_key) WHERE source_key=?1 AND tombstoned=0)", params![key], |r| r.get(0))?)
+}
+/// Asks for one more read of the other live files that have a session.
+fn read_others_again(tx: &Transaction<'_>, key: &str, session: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO read_again(source_key)
+         SELECT o.source_key FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+         WHERE o.session_id=?1 AND o.source_key<>?2 AND s.tombstoned=0",
+        params![session, key],
+    )?;
+    Ok(())
 }
 /// Whether a file that was rewritten in place has only the first messages of what was accepted from it.
 fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<bool> {
