@@ -227,6 +227,7 @@ impl LiveDetector {
         }
 
         let mut results = Vec::new();
+        let mut next_tracker = HashMap::new();
         let mut seen_sessions = HashMap::new();
         // A process is evidence for at most one session: the newest file that matches it.
         let mut claimed_pids: HashSet<u32> = HashSet::new();
@@ -381,8 +382,7 @@ impl LiveDetector {
                     Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since),
                     _ => Some(now_ms),
                 };
-                self.state_tracker
-                    .insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
+                next_tracker.insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
 
                 results.push(Live {
                     session_id,
@@ -400,6 +400,8 @@ impl LiveDetector {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
+        // Only consecutive observations count toward the same wait.
+        self.state_tracker = next_tracker;
         Some(results)
     }
 
@@ -2308,6 +2310,29 @@ mod tests {
         let list = detector.scan(ms(now) + 1000);
         let waiting = list.iter().find(|l| l.state == LiveState::Waiting).unwrap();
         assert_eq!(waiting.session_id, expected_session_id(&detector, &side, "7c1"));
+    }
+
+    #[test]
+    fn resumed_session_does_not_inherit_a_previous_wait() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "a", "/proj", true, now);
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(11, "/proj")]);
+        let first = detector.scan(ms(now));
+        assert_eq!(first[0].state, LiveState::Waiting);
+        assert_eq!(first[0].since, Some(ms(now)));
+
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![]));
+        assert!(detector.scan(ms(now) + 601_000).is_empty());
+
+        let resumed = now + Duration::from_secs(900);
+        write_claude_session(dir.path(), "a.jsonl", "a", "/proj", true, resumed);
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![claude_proc(12, "/proj")]));
+        let next = detector.scan(ms(resumed));
+        assert_eq!(next[0].session_id, first[0].session_id);
+        assert_eq!(next[0].state, LiveState::Waiting);
+        assert_eq!(next[0].since, Some(ms(resumed)));
+        assert_eq!(detector.scan(ms(resumed) + 2000)[0].since, next[0].since);
     }
 
     #[test]
