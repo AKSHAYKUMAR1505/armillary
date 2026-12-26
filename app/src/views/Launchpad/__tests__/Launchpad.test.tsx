@@ -290,6 +290,17 @@ describe("Launchpad View", () => {
     }
   });
 
+  it("does not start a terminal without its output listener and lets the user retry", async () => {
+    mockListen.mockRejectedValueOnce(new Error("Output unavailable"));
+    render(<Launchpad />);
+    await launch();
+    expect(mockInvoke).not.toHaveBeenCalledWith("pty_open", expect.anything());
+    expect(screen.getByRole("alert")).toHaveTextContent("Output unavailable");
+    await launch();
+    expect(await screen.findByTestId("terminal-tab")).toBeInTheDocument();
+    expect(mockListen).toHaveBeenCalledTimes(2);
+  });
+
   it("opens the agent in an xterm.js terminal when the user clicks Launch", async () => {
     render(<Launchpad />);
     await launch();
