@@ -200,12 +200,19 @@ impl Archive {
             }
             tx.commit()?;
         }
-        let read_again = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='read_again'";
-        if !conn.prepare(read_again)?.exists([])? {
+        // Also fill once on archives where an earlier build already made read_again.
+        let read_again = "SELECT count(*)=2 FROM sqlite_master WHERE type='table'
+                          AND name IN ('read_again','unchecked_sources')";
+        if !conn.query_row(read_again, [], |r| r.get::<_, bool>(0))? {
             let tx = writing(&mut conn)?;
-            if !tx.prepare(read_again)?.exists([])? {
+            if !tx.query_row(read_again, [], |r| r.get::<_, bool>(0))? {
                 tx.execute_batch(schema::READ_AGAIN)?;
             }
+            tx.commit()?;
+        }
+        if older_writer_seen(&conn)? {
+            let tx = writing(&mut conn)?;
+            queue_copies_of_older_writes(&tx)?;
             tx.commit()?;
         }
         // Older builds name the message columns on insert. Their rows remain ordinary history.
@@ -265,6 +272,11 @@ impl Archive {
         let key = batch.source.key();
         let mut conn = self.conn.lock().unwrap();
         let tx = writing(&mut conn)?;
+        // An older version can write while this archive is open. Act on its notes
+        // before this batch replaces the checkpoint and removes the note.
+        if older_writer_seen(&tx)? {
+            queue_copies_of_older_writes(&tx)?;
+        }
         // Only a complete snapshot spends the request, even if refused. A failed read
         // can be tried on the next scan, and a database failure rolls back the request.
         let again = batch.read_status == ReadStatus::Complete
@@ -397,7 +409,7 @@ impl Archive {
             for normalized in &batch.sessions {
                 match against_other_file(tx, &key, normalized, replay)? {
                     Some(OtherFile::Conflict(seq)) => {
-                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq);
+                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq, true);
                     }
                     Some(OtherFile::Restore { common }) => {
                         restore.insert(normalized.session.id.clone(), common);
@@ -439,7 +451,7 @@ impl Archive {
                     {
                         continue;
                     }
-                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq);
+                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq, owner != key);
                 }
             }
         }
@@ -450,6 +462,10 @@ impl Archive {
         }
         if !replay {
             tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
+            // Our own snapshot handles shortening below, in this transaction.
+            if prior.is_some() {
+                tx.execute("DELETE FROM unchecked_sources WHERE source_key=?1", params![key])?;
+            }
         }
         for normalized in &batch.sessions {
             // A requested replay only fills gaps, or takes over from a deleted owner.
@@ -1067,6 +1083,26 @@ fn load_messages(conn: &Connection, id: &str) -> Result<Vec<Message>> {
     let mut s = conn.prepare("SELECT payload FROM messages WHERE session_id=?1 ORDER BY seq")?;
     decode_rows(&mut s, params![id])
 }
+fn older_writer_seen(conn: &Connection) -> Result<bool> {
+    Ok(conn.prepare("SELECT 1 FROM unchecked_sources")?.exists([])?)
+}
+/// Older writers advance checkpoints without asking for another read of the other
+/// copies. Handle each of their updates once, even if several apps are open.
+fn queue_copies_of_older_writes(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO read_again(source_key)
+         SELECT other.source_key FROM unchecked_sources changed
+         JOIN sources writer ON writer.source_key=changed.source_key
+         JOIN source_sessions own ON own.source_key=changed.source_key
+         JOIN source_sessions other ON other.session_id=own.session_id
+         JOIN sources s ON s.source_key=other.source_key
+         JOIN sessions session ON session.id=own.session_id
+         WHERE other.source_key<>changed.source_key AND s.tombstoned=0 AND writer.tombstoned=0
+           AND writer.source_path=json_extract(session.payload,'$.provenance.source_path');
+         DELETE FROM unchecked_sources;",
+    )?;
+    Ok(())
+}
 fn is_read_again(conn: &Connection, key: &str) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM read_again JOIN sources USING(source_key) WHERE source_key=?1 AND tombstoned=0)", params![key], |r| r.get(0))?)
 }
@@ -1638,7 +1674,13 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::ToolCall { name, input, files, .. }
         if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
-fn conflicting_sequence(tx: &Transaction<'_>, source: &SourceProvenance, id: &str, seq: u32) -> Result<ImportOutcome> {
+fn conflicting_sequence(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    id: &str,
+    seq: u32,
+    other_file: bool,
+) -> Result<ImportOutcome> {
     diagnostic(
         tx,
         &source.adapter_id,
@@ -1651,6 +1693,20 @@ fn conflicting_sequence(tx: &Transaction<'_>, source: &SourceProvenance, id: &st
             retryable: false,
         },
     )?;
+    // Keep the technical diagnostic above. The Field Guide needs the rejected
+    // file's relative name, even when it has no accepted checkpoint.
+    if other_file {
+        diagnostic(
+            tx,
+            &source.adapter_id,
+            &ImportDiagnostic {
+                source_key: source.key(),
+                code: "conflict".into(),
+                message: format!("Not updated, conflicting messages in {}", source.source_path),
+                retryable: false,
+            },
+        )?;
+    }
     Ok(ImportOutcome {
         applied: false,
         sessions: 0,

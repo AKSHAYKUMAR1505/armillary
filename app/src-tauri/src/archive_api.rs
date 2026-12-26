@@ -262,7 +262,8 @@ fn delete_the_rest(data_dir: &Path, temp_dir: &Path) -> Result<(), ApiError> {
         let aside = format!("{ARCHIVE_FILE}.bak-");
         for entry in entries {
             let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
-            if entry.file_name().to_string_lossy().starts_with(&aside)
+            let name = entry.file_name();
+            if (name.to_string_lossy().starts_with(&aside) || space_check_pid(&name).is_some())
                 && !entry.file_type().map_err(|e| ApiError::archive_failed(e.to_string()))?.is_dir()
             {
                 remove_if_present(&entry.path())?;
@@ -312,6 +313,7 @@ fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(),
 /// in-memory archive and return a plain reason (R2-REV-7). The file is never changed here: the
 /// user decides to move it aside (`move_archive_aside_in`).
 pub fn open_or_recover_in(data_dir: &Path) -> (Arc<Archive>, Option<ArchiveProblem>) {
+    remove_stale_space_checks(data_dir);
     match open_archive_in(data_dir) {
         Ok(archive) => (archive, None),
         Err(err) => {
@@ -367,18 +369,44 @@ fn full_disk_problem() -> ArchiveProblem {
     }
 }
 
+fn space_check_pid(name: &std::ffi::OsStr) -> Option<u32> {
+    let suffix = name.to_str()?.strip_prefix(".space-check-")?;
+    let pid = suffix.parse::<u32>().ok()?;
+    (pid != 0 && pid.to_string() == suffix).then_some(pid)
+}
+
+/// Like snapshots, leave recent checks from other instances alone. This
+/// process cannot already be checking the disk at startup, even on PID reuse.
+fn remove_stale_space_checks(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Some(pid) = space_check_pid(&entry.file_name()) else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
+        if !meta.is_dir() && (pid == std::process::id() || age.is_some_and(|a| a.as_secs() >= 3600)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// On a full disk SQLite often says only "unable to open database file" or "disk I/O error". The free space
 /// the system reports is no help either, so write a small file and remove it.
 fn disk_is_full(dir: &Path) -> bool {
     use std::io::{ErrorKind, Write};
     let path = dir.join(format!(".space-check-{}", std::process::id()));
+    // A killed check may still own this name even if the directory listing failed.
+    let _ = std::fs::remove_file(&path);
     let mut file = match std::fs::File::create_new(&path) {
         Ok(file) => file,
         Err(e) => return e.kind() == ErrorKind::StorageFull,
     };
+    // Unlink before writing so a kill during the write does not leave 4 MiB behind.
+    let unlinked = std::fs::remove_file(&path).is_ok();
     let written = file.write_all(&vec![0xA5; 4 << 20]).and_then(|()| file.sync_all());
     drop(file);
-    let _ = std::fs::remove_file(&path);
+    if !unlinked {
+        let _ = std::fs::remove_file(&path);
+    }
     written.is_err_and(|e| e.kind() == ErrorKind::StorageFull)
 }
 
@@ -1438,6 +1466,45 @@ mod tests {
     }
 
     #[test]
+    fn space_check_from_a_reused_pid_does_not_block_the_next_probe() {
+        let data = testkit::tmp();
+        let path = data.path().join(format!(".space-check-{}", std::process::id()));
+        std::fs::write(&path, "interrupted").unwrap();
+        assert!(!disk_is_full(data.path()));
+        assert!(!path.exists(), "the previous probe still occupies this process's name");
+    }
+
+    #[test]
+    fn space_checks_are_cleaned_at_launch_and_reset() {
+        let data = testkit::tmp();
+        let temp = testkit::tmp();
+        let dir = data.path();
+        let current = dir.join(format!(".space-check-{}", std::process::id()));
+        let old = dir.join(".space-check-1234567");
+        let recent = dir.join(".space-check-1234568");
+        let unrelated = [".space-check-", ".space-check-123.txt", ".space-check-+1", ".space-check-001"];
+        for name in unrelated {
+            std::fs::write(dir.join(name), "keep").unwrap();
+        }
+        std::fs::create_dir(dir.join(".space-check-1234569")).unwrap();
+        std::fs::write(&current, "interrupted").unwrap();
+        std::fs::write(&recent, "another instance").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::create(&old).unwrap().set_modified(earlier).unwrap();
+
+        let (archive, problem) = open_or_recover_in(dir);
+        assert!(problem.is_none());
+        assert!(!current.exists() && !old.exists());
+        assert!(recent.exists());
+        delete_data_in(dir, temp.path(), &archive).unwrap();
+        assert!(!recent.exists());
+        assert!(dir.join(".space-check-1234569").is_dir());
+        for name in unrelated {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
     fn a_disk_with_room_is_not_called_full_and_keeps_no_trace_of_the_check() {
         let data = testkit::tmp();
         assert!(!disk_is_full(data.path()));
@@ -1466,6 +1533,9 @@ mod tests {
             let outcome = std::panic::catch_unwind(|| {
                 drop(open_archive_in(&disk).unwrap());
                 let before = std::fs::read(disk.join(ARCHIVE_FILE)).unwrap();
+                // A previous probe died before cleanup and this launch reused its PID.
+                let probe = disk.join(format!(".space-check-{}", std::process::id()));
+                std::fs::write(&probe, []).unwrap();
                 let filler = disk.join("filler");
                 let mut file = std::fs::File::create(&filler).unwrap();
                 for size in [1 << 20, 4096, 512] {
@@ -1473,6 +1543,7 @@ mod tests {
                 }
                 drop(file);
                 let (fallback, problem) = open_or_recover_in(&disk);
+                assert!(!probe.exists());
                 let health = ArchiveHealth { problem: Mutex::new(problem) };
                 let status = health.status();
                 assert!(status.message.clone().unwrap().contains("Free up space"), "{format}: {status:?}");

@@ -142,6 +142,40 @@ describe("virtualised page", () => {
     expect(shown(long)).toBe("true");
   });
 
+  it.each([false, true])("keeps a hit through a late switch to windowing unless the reader moved (%s)", async (moved) => {
+    const session = makeLongSession(400);
+    const page = (count: number) => (
+      <Folio {...session} messages={session.messages.slice(0, count)} toolCalls={[]} expectedBlocks={120}
+        anchorSeq={session.messages[79].seq} anchorPart={{ kind: "body", index: 0 }} />
+    );
+    const original = HTMLElement.prototype.scrollIntoView;
+    const jump = vi.fn(function (this: HTMLElement) {
+      const row = this.closest<HTMLElement>("[id^=row-]")!;
+      const top = /translateY\((.+)px\)/.exec(row.style.transform);
+      this.closest("[data-folio-scroll]")!.scrollTop = top ? Number(top[1]) : 7900;
+    });
+    HTMLElement.prototype.scrollIntoView = jump;
+    try {
+      const view = render(page(100));
+      const area = view.container.querySelector<HTMLElement>("[data-folio-scroll]")!;
+      expect(area.scrollTop).toBe(7900);
+      if (moved) await scrollTo(area, 1200);
+      jump.mockClear();
+      view.rerender(page(400));
+      expect(area.querySelector(".folio-page")?.getAttribute("data-virtualized")).toBe("true");
+      if (moved) {
+        expect(jump).not.toHaveBeenCalled();
+        expect(area.scrollTop).toBe(1200);
+      } else {
+        expect(jump).toHaveBeenCalled();
+        expect(area.querySelector<HTMLElement>("#row-79")?.style.transform).toBe(`translateY(${area.scrollTop}px)`);
+      }
+    } finally {
+      if (original) HTMLElement.prototype.scrollIntoView = original;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
   it("keeps the row of a margin note that was asked for while its notes hang below it", async () => {
     const session = makeLongSession(300);
     const index = buildBlocks(session.messages, session.toolCalls).marginalia.findIndex((note) => note.anchorIndex! > 100);

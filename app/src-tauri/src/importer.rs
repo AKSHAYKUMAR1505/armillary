@@ -475,9 +475,8 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
     out
 }
 
-/// The diagnostics that the Field Guide shows: a file too large to read, one with a damaged line, and a
-/// database with sessions that cannot be read.
-pub(crate) const NOTICES: [&str; 3] = ["limit", "damaged_line", "left_out"];
+/// Plain file notices retained for the Field Guide until the source is repaired or removed.
+pub(crate) const NOTICES: [&str; 4] = ["limit", "damaged_line", "left_out", "conflict"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -1076,6 +1075,9 @@ impl Importer {
                             // diagnostic; surface it so a corrupt file never looks like a clean import.
                             let read_error = if batch.read_status == ReadStatus::Failed {
                                 batch.diagnostics.first().map(|d| d.message.clone())
+                            } else if outcome.reason.as_deref() == Some("conflicting_sequence") {
+                                self.archive.diagnostics(&key).map_err(|e| e.to_string())?
+                                    .into_iter().find(|d| d.code == "conflict").map(|d| d.message)
                             } else {
                                 None
                             };
@@ -3433,6 +3435,42 @@ mod skip_notices {
     fn notices(archive: &Archive) -> Vec<String> {
         let listed = crate::archive_api::import_diagnostics_core(archive, None).unwrap();
         listed.into_iter().filter(|d| NOTICES.contains(&d.code.as_str())).map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn a_conflicting_copy_is_named_until_repaired_or_removed() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let accepted = appended_user_record_with_uuid("original", "one");
+        let other = appended_user_record_with_uuid("different", "two");
+        let copy = project.join("copy.jsonl");
+        std::fs::write(project.join("a.jsonl"), &accepted).unwrap();
+        run(&archive, &targets);
+        assert_eq!(archive.stats().unwrap().messages, 1);
+
+        for repair in [true, false] {
+            std::fs::write(&copy, &other).unwrap();
+            for _ in 0..2 {
+                let (errors, _) = run(&archive, &targets);
+                let told = "Not updated, conflicting messages in projects/app/copy.jsonl";
+                assert!(archive.recent_diagnostics(10).unwrap().iter().any(|d| d.code == "conflicting_sequence"));
+                assert_eq!(notices(&archive), [told]);
+                assert!(errors.iter().any(|e| e == told), "{errors:?}");
+                assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
+                assert!(archive.search("different", &Default::default()).unwrap().is_empty());
+            }
+            if repair {
+                std::fs::write(&copy, &accepted).unwrap();
+            } else {
+                std::fs::remove_file(&copy).unwrap();
+            }
+            run(&archive, &targets);
+            assert!(notices(&archive).is_empty());
+        }
     }
 
     #[test]

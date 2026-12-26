@@ -266,6 +266,19 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
     await waitFor(() => expect(screen.queryByText(other)).toBeNull());
   });
 
+  it("names a refused copy without showing the internal session diagnostic", async () => {
+    const text = "Not updated, conflicting messages in projects/app/copy.jsonl";
+    const row = (code: string, message: string) => ({ source_key: "a".repeat(64), code, message, retryable: false });
+    core(
+      { consented: true, completed: true },
+      { import_diagnostics: [row("conflicting_sequence", "session abc at seq 1"), row("conflict", text)] },
+    );
+    const { FieldGuideView } = await import("../src/views/FieldGuide");
+    render(<FieldGuideView initialAgents={[]} />);
+    expect((await screen.findByText(text)).closest(".fg-notice")).toHaveAttribute("role", "status");
+    expect(screen.queryByText(/session abc/)).toBeNull();
+  });
+
   it("shows sessions left out of a database", async () => {
     const text = "Left out 3 sessions, cannot read their rows in db/sessions.db";
     const row = (code: string, message: string) => ({ source_key: "a".repeat(64), code, message, retryable: false });

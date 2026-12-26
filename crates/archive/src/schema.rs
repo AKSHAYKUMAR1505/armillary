@@ -219,7 +219,13 @@ ALTER TABLE earlier_usage_new RENAME TO earlier_usage;
 /// This queues a real reread rather than guessing which messages the copy had.
 /// The version stays, because released versions can work on beside this table.
 pub const READ_AGAIN: &str = r#"
-CREATE TABLE read_again (source_key TEXT PRIMARY KEY REFERENCES sources(source_key) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS read_again (source_key TEXT PRIMARY KEY REFERENCES sources(source_key) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS unchecked_sources (source_key TEXT PRIMARY KEY REFERENCES sources(source_key) ON DELETE CASCADE);
+CREATE TRIGGER IF NOT EXISTS remember_source_update AFTER UPDATE OF provenance ON sources
+WHEN NEW.provenance <> OLD.provenance
+BEGIN
+    INSERT INTO unchecked_sources(source_key) VALUES (NEW.source_key) ON CONFLICT DO NOTHING;
+END;
 INSERT OR IGNORE INTO read_again(source_key)
 SELECT o.source_key FROM source_sessions o
 JOIN sources s ON s.source_key=o.source_key
