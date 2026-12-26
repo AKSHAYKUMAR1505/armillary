@@ -1,6 +1,6 @@
-//! Repair the text of individual tool hits without replacing other hits or
+//! Repair the text of individual hits without replacing other hits or
 //! holding a writer while reading and decoding messages.
-use super::{stored_session, writing, Archive, HAS_SEARCH_VERSION};
+use super::{index_text, stored_session, writing, Archive, HAS_SEARCH_VERSION, SEARCH_TEXT_VERSION};
 use crate::{ArchiveError, ContentBlock, Message, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::sync::{atomic::Ordering, Arc, TryLockError};
@@ -141,12 +141,12 @@ impl Page {
         }
         {
             let mut update = tx.prepare_cached("UPDATE search_index SET text=?1 WHERE rowid=?2")?;
-            let mut mark = tx.prepare_cached("UPDATE search_rows SET text_version=2 WHERE rowid=?1")?;
+            let mut mark = tx.prepare_cached("UPDATE search_rows SET text_version=?2 WHERE rowid=?1")?;
             for (id, text) in self.rows {
                 if let Some(text) = text {
                     update.execute(params![text, id])?;
                 }
-                mark.execute([id])?;
+                mark.execute([id, SEARCH_TEXT_VERSION])?;
             }
         }
         tx.commit()?;
@@ -217,12 +217,14 @@ fn prepare_page(
     let mut session = None;
     let (mut writes, mut bytes) = (0, 0);
     let mut hit = db.prepare_cached(
-        "SELECT kind,block_index,CASE WHEN kind='tool' THEN text ELSE '' END FROM search_index
+        "SELECT kind,block_index,
+                CASE WHEN (kind='tool' AND ?4<2) OR instr(text,char(0))>0 THEN text END
+         FROM search_index
          WHERE rowid=?1 AND session_id=?2 AND message_id=?3",
     )?;
     let mut payload = db.prepare_cached("SELECT payload FROM messages WHERE id=?1 AND session_id=?2")?;
     for (id, sid, mid, version) in candidates {
-        if version >= 2 {
+        if version >= SEARCH_TEXT_VERSION {
             page.last = id;
             continue;
         }
@@ -246,11 +248,11 @@ fn prepare_page(
             }
         }
         let old = hit
-            .query_row(params![id, sid, mid], |r| {
+            .query_row(params![id, sid, mid, version], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, u32>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                 ))
             })
             .optional()?;
@@ -259,20 +261,24 @@ fn prepare_page(
             continue;
         };
         let mut replacement = None;
-        if kind == "tool" {
+        if let Some(old) = old {
             if !page.rows.is_empty() && bytes + old.len() > MAX_BYTES {
                 break;
             }
-            let block = cache
-                .get(&mut payload, db_version, sid, mid)?
-                .and_then(|m| m.blocks.get(index as usize));
-            let Some(block @ (ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })) = block
-            else {
-                // Do not mark undecodable content. Retry it on the next launch.
-                page.last = id;
-                continue;
+            let new = if kind == "tool" && version < 2 {
+                let block = cache
+                    .get(&mut payload, db_version, sid, mid)?
+                    .and_then(|m| m.blocks.get(index as usize));
+                let Some(block @ (ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })) = block
+                else {
+                    // Do not mark undecodable content. Retry it on the next launch.
+                    page.last = id;
+                    continue;
+                };
+                index_text(block)
+            } else {
+                old.replace('\0', " ")
             };
-            let new = block.search_text();
             if new != old {
                 // An indivisible large FTS hit gets a transaction to itself.
                 bytes += new.len() + old.len();

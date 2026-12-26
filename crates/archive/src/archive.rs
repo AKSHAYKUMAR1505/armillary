@@ -984,6 +984,8 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
 }
 // Older builds name all three columns on insert. Leave the archive schema version alone:
 // their writes get NULL. Version 1 still escaped string-encoded function arguments.
+// Version 2 could include NULs, which truncate parts of FTS5 snippets.
+const SEARCH_TEXT_VERSION: i64 = 3;
 const HAS_SEARCH_VERSION: &str =
     "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
 
@@ -992,12 +994,23 @@ fn clear_index(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("DELETE FROM search_rows WHERE session_id=?1", params![id])?;
     Ok(())
 }
+// A NUL separates tokens, but snippet() can drop everything from it to the
+// next highlight or the end. Change only the indexed copy.
+fn index_text(block: &ContentBlock) -> String {
+    let text = block.search_text();
+    if text.contains('\0') {
+        text.replace('\0', " ")
+    } else {
+        text
+    }
+}
+
 fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Result<()> {
     // An import can run before background maintenance, or after its DDL failed.
     let insert = if tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
-        "INSERT INTO search_rows(rowid,session_id,message_id,text_version) VALUES(?1,?2,?3,2)"
+        format!("INSERT INTO search_rows(rowid,session_id,message_id,text_version) VALUES(?1,?2,?3,{SEARCH_TEXT_VERSION})")
     } else {
-        "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)"
+        "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)".to_owned()
     };
     clear_index(tx, &s.id)?;
     for m in messages {
@@ -1010,9 +1023,9 @@ fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Res
             } else {
                 "message"
             };
-            tx.execute("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![b.search_text(),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
+            tx.execute("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![index_text(b),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
             tx.execute(
-                insert,
+                &insert,
                 params![tx.last_insert_rowid(), s.id, m.id],
             )?;
         }
