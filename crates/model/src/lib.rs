@@ -356,6 +356,24 @@ pub enum ContentBlock {
         label: Option<String>,
     },
 }
+/// Remove the base64 data of the `image` and `document` parts of a content list, and say whether there was any. A
+/// document can hold a content list of its own, with text and images, in its source.
+pub fn drop_inline_data(content: &mut Value) -> bool {
+    let mut dropped = false;
+    for part in content.as_array_mut().into_iter().flatten() {
+        if !matches!(part.get("type").and_then(Value::as_str), Some("image" | "document")) {
+            continue;
+        }
+        let Some(source) = part.get_mut("source").and_then(Value::as_object_mut) else { continue };
+        match source.get("type").and_then(Value::as_str) {
+            Some("base64") => dropped |= source.remove("data").is_some(),
+            Some("content") => dropped |= source.get_mut("content").is_some_and(drop_inline_data),
+            _ => {}
+        }
+    }
+    dropped
+}
+
 // Keep the words in JSON keys and values, not the escape letters introduced by serialization.
 fn tool_text(value: &Value) -> String {
     match value {

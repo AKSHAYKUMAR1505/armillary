@@ -2427,114 +2427,231 @@ mod tests {
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
 
-    /// Armillary 0.1.4 stored the data of a picture in a tool result, which is left out now. The files have not
-    /// changed since, so only the reader's new version says that they have to be read again. Without it the
-    /// archive takes the new reading for a conflict, and refuses a replaced file for good.
-    #[test]
-    fn a_session_with_a_picture_in_a_tool_result_goes_on_after_an_update() {
-        use armillary_model::ContentBlock;
-        const DATA: &str = "PICTUREDATACANARY";
-        for (agent, folder, version_then) in [
-            ("claude-code", ".claude/projects", "1.3.0"),
-            ("factory-droid", ".factory/sessions", "0.1.0-unverified"),
-            ("iflow-cli", ".iflow/projects", "0.2.0-unverified"),
-            ("qoder-cli", ".qoder/projects", "0.2.0-unverified"),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            let home = tmp.path().canonicalize().unwrap();
-            let project = home.join(folder).join("app");
-            std::fs::create_dir_all(&project).unwrap();
-            let file = |session: &str| project.join(format!("{session}.jsonl"));
-            let line = |session: &str, n: u32, role: &str, content: serde_json::Value| {
-                let kind = if agent == "factory-droid" { "message" } else { role };
-                let id = format!("{session}-{n}");
-                serde_json::json!({"type": kind, "id": id, "uuid": id, "sessionId": session, "cwd": "/work",
-                    "timestamp": format!("2026-10-12T14:1{n}:00.000Z"), "message": {"role": role, "content": content}})
-                .to_string()
-            };
-            let later = |session: &str| line(session, 4, "user", serde_json::json!(format!("later {session}")));
-            let sessions = ["same", "grown", "replaced", "waited"];
-            for session in sessions {
-                let start = serde_json::json!({"type": "session_start", "id": session, "cwd": "/work"}).to_string();
-                let messages = [
-                    line(session, 1, "user", serde_json::json!("look at the page")),
-                    line(session, 2, "assistant", serde_json::json!([
-                        {"type": "tool_use", "id": "c1", "name": "Screenshot", "input": {}}])),
-                    line(session, 3, "user", serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": [
-                        {"type": "text", "text": "taken"},
-                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": DATA}}]}])),
-                ];
-                let start = (agent == "factory-droid").then_some(start);
-                let lines: Vec<String> = start.into_iter().chain(messages).collect();
-                std::fs::write(file(session), lines.join("\n") + "\n").unwrap();
-            }
-
-            let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
-            let data = home.join(folder.split('/').next().unwrap());
-            let env = scoped_env(&home);
-            let archive = Arc::new(Archive::in_memory().unwrap());
-            archive.register_agent(&catalogue_agent(&adapter)).unwrap();
-
-            // What 0.1.4 stored.
+    /// The data of a picture, as Armillary 0.1.4 stored it from a tool result. It is left out now.
+    const PICTURE: &str = "PICTUREDATACANARY";
+    /// History files with a picture in a tool result, and an archive that 0.1.4 made of them.
+    struct Pictures {
+        agent: &'static str,
+        version_then: &'static str,
+        targets: [ImportTarget; 1],
+        projects: PathBuf,
+        env: MockEnvironment,
+        archive: Arc<Archive>,
+        _tmp: tempfile::TempDir,
+    }
+    impl Pictures {
+        /// One for each agent whose tool results have this format.
+        fn of_each_agent() -> impl Iterator<Item = Self> {
+            let agents = [
+                ("claude-code", ".claude/projects", "1.3.0"),
+                ("factory-droid", ".factory/sessions", "0.1.0-unverified"),
+                ("iflow-cli", ".iflow/projects", "0.2.0-unverified"),
+                ("qoder-cli", ".qoder/projects", "0.2.0-unverified"),
+            ];
+            agents.into_iter().map(|(agent, folder, version_then)| {
+                let tmp = tempfile::tempdir().unwrap();
+                let home = tmp.path().canonicalize().unwrap();
+                let projects = home.join(folder);
+                std::fs::create_dir_all(projects.join("app")).unwrap();
+                let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+                let archive = Arc::new(Archive::in_memory().unwrap());
+                archive.register_agent(&catalogue_agent(&adapter)).unwrap();
+                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()] }];
+                Self { agent, version_then, targets, projects, env: scoped_env(&home), archive, _tmp: tmp }
+            })
+        }
+        fn file(&self, session: &str) -> PathBuf {
+            self.projects.join("app").join(format!("{session}.jsonl"))
+        }
+        fn line(&self, session: &str, n: u32, role: &str, content: serde_json::Value) -> String {
+            let kind = if self.agent == "factory-droid" { "message" } else { role };
+            let id = format!("{session}-{n}");
+            serde_json::json!({"type": kind, "id": id, "uuid": id, "sessionId": session, "cwd": "/work",
+                "timestamp": format!("2026-10-12T14:1{n}:00.000Z"), "message": {"role": role, "content": content}})
+            .to_string()
+        }
+        fn later(&self, session: &str, n: u32) -> String {
+            self.line(session, n, "user", serde_json::json!(format!("later{n} {session}")))
+        }
+        /// Three messages, the last one with the picture.
+        fn write(&self, session: &str) {
+            let start = serde_json::json!({"type": "session_start", "id": session, "cwd": "/work"}).to_string();
+            let messages = [
+                self.line(session, 1, "user", serde_json::json!("look at the page")),
+                self.line(session, 2, "assistant", serde_json::json!([
+                    {"type": "tool_use", "id": "c1", "name": "Screenshot", "input": {}}])),
+                self.line(session, 3, "user", serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": [
+                    {"type": "text", "text": "taken"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PICTURE}}]}])),
+            ];
+            let start = (self.agent == "factory-droid").then_some(start);
+            let lines: Vec<String> = start.into_iter().chain(messages).collect();
+            std::fs::write(self.file(session), lines.join("\n") + "\n").unwrap();
+        }
+        /// A new file with the same content, and `more` behind it, takes the place of the old one.
+        fn replace(&self, session: &str, more: &str) {
+            let copy = self.projects.join("app/copy");
+            std::fs::write(&copy, std::fs::read_to_string(self.file(session)).unwrap() + more).unwrap();
+            std::fs::rename(&copy, self.file(session)).unwrap();
+        }
+        /// What 0.1.4 stores of these sessions. It counts the files that took each other's place in `generation`.
+        fn import_with_0_1_4(&self, sessions: &[&str], generation: u64) {
+            use armillary_model::ContentBlock;
+            let mut before = self.targets[0].adapter.clone();
+            before.adapter_version = self.version_then.into();
+            let data = &self.targets[0].data_dirs[0];
             let context = orrery_adapters::engine::SourceContext {
-                store: store_identity(&adapter, &data),
+                store: store_identity(&before, data),
                 approved_roots: vec![data.clone()],
                 installation_id: None,
-                generation: 1,
+                generation,
                 revision: 1,
             };
-            let mut before = adapter.clone();
-            before.adapter_version = version_then.into();
+            let mut stored = 0;
             for source in &before.history_sources {
-                for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap() {
+                for mut batch in AdapterEngine::source_batches(&before, source, &context, &self.env).unwrap() {
+                    if !batch.sessions.iter().any(|s| sessions.contains(&s.session.native_id.as_deref().unwrap())) {
+                        continue;
+                    }
                     for block in batch.sessions.iter_mut().flat_map(|s| &mut s.messages).flat_map(|m| &mut m.blocks) {
                         if let ContentBlock::ToolResult { output, .. } = block {
-                            assert!(!output.to_string().contains(DATA), "{agent} stores the picture");
-                            output[1]["source"]["data"] = DATA.into();
+                            assert!(!output.to_string().contains(PICTURE), "{} stores the picture", self.agent);
+                            output[1]["source"]["data"] = PICTURE.into();
                         }
                     }
-                    assert!(archive.import_batch(&batch).unwrap().applied);
+                    assert!(self.archive.import_batch(&batch).unwrap().applied);
+                    stored += 1;
                 }
             }
-            let messages = || {
-                let mut all = std::collections::BTreeMap::new();
-                for s in archive.sessions_query(&SessionFilter::default()).unwrap().items {
-                    all.insert(s.native_id.clone().unwrap(), archive.session_messages(&s.id).unwrap());
+            assert_eq!(stored, sessions.len());
+            assert_eq!(self.with_data(), self.messages().len(), "control: {}", self.agent);
+        }
+        fn messages(&self) -> std::collections::BTreeMap<String, Vec<armillary_model::Message>> {
+            let sessions = self.archive.sessions_query(&SessionFilter::default()).unwrap().items;
+            sessions.into_iter().map(|s| (s.native_id.unwrap(), self.archive.session_messages(&s.id).unwrap())).collect()
+        }
+        /// How many messages have the data of the picture. The search has it in the same ones.
+        fn with_data(&self) -> usize {
+            let messages = self.messages().into_values().flatten();
+            let stored = messages.filter(|m| serde_json::to_string(m).unwrap().contains(PICTURE)).count();
+            assert_eq!(self.archive.search(PICTURE, &SearchFilter::default()).unwrap().len(), stored, "{}", self.agent);
+            stored
+        }
+        /// Imports with this version. Nothing is refused, no picture data is left, and the sessions have these
+        /// numbers of messages. Each line that came later is found once.
+        fn import(&self, step: &str, expected: &[(&str, usize)]) {
+            let agent = self.agent;
+            Importer::new(self.archive.clone()).run_with_env(&self.targets, None, &self.env, &|_| {}).unwrap();
+            let told = self.archive.recent_diagnostics(100).unwrap();
+            assert!(told.is_empty(), "{agent}, {step}: {told:?}");
+            assert_eq!(self.with_data(), 0, "{agent}, {step}");
+            let counts: Vec<_> = self.messages().into_iter().map(|(id, m)| (id, m.len())).collect();
+            let wanted: Vec<_> = expected.iter().map(|(id, n)| (id.to_string(), *n)).collect();
+            assert_eq!(counts, wanted, "{agent}, {step}");
+            for (session, count) in expected {
+                for n in 4..=*count {
+                    let hits = self.archive.search(&format!("\"later{n} {session}\""), &SearchFilter::default()).unwrap();
+                    assert_eq!(hits.len(), 1, "{agent}, {step}: {session} {n}");
                 }
-                all
-            };
-            let with_data = || {
-                let stored = messages().into_values().flatten();
-                let stored = stored.filter(|m| serde_json::to_string(m).unwrap().contains(DATA)).count();
-                (stored, archive.search(DATA, &SearchFilter::default()).unwrap().len())
-            };
-            assert_eq!(with_data(), (4, 4), "control: {agent}");
+            }
+        }
+    }
 
-            let targets = [ImportTarget { adapter, data_dirs: vec![data] }];
-            let import = |step: &str| {
-                let importer = Importer::new(archive.clone());
-                importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
-                let told = archive.recent_diagnostics(100).unwrap();
-                assert!(told.is_empty(), "{agent}, {step}: {told:?}");
-                assert_eq!(with_data(), (0, 0), "{agent}, {step}");
-            };
-            append_record(&file("waited"), &later("waited"));
-            import("the first import after the update");
-            append_record(&file("grown"), &later("grown"));
-            let copy = project.join("copy");
-            let replaced = std::fs::read_to_string(file("replaced")).unwrap();
-            std::fs::write(&copy, format!("{replaced}{}\n", later("replaced"))).unwrap();
-            std::fs::rename(&copy, file("replaced")).unwrap();
+    /// The files have not changed since, so only the reader's new version says that they have to be read again.
+    /// Without it the archive takes the new reading for a conflict, and refuses a replaced file for good.
+    #[test]
+    fn a_session_with_a_picture_in_a_tool_result_goes_on_after_an_update() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["same", "grown", "replaced", "waited"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            append_record(&p.file("waited"), &p.later("waited", 4));
+            p.import("the first import after the update", &[("grown", 3), ("replaced", 3), ("same", 3), ("waited", 4)]);
+            append_record(&p.file("grown"), &p.later("grown", 4));
+            p.replace("replaced", &(p.later("replaced", 4) + "\n"));
             for step in ["new messages", "nothing new"] {
-                import(step);
-                let counts: Vec<_> = messages().into_iter().map(|(id, m)| (id, m.len())).collect();
-                let expected = [("grown", 4), ("replaced", 4), ("same", 3), ("waited", 4)];
-                assert_eq!(counts, expected.map(|(id, n)| (id.to_string(), n)), "{agent}, {step}");
-                for session in ["grown", "replaced", "waited"] {
-                    let hits = archive.search(&format!("\"later {session}\""), &SearchFilter::default()).unwrap();
-                    assert_eq!(hits.len(), 1, "{agent}, {step}: {session}");
-                }
+                p.import(step, &[("grown", 4), ("replaced", 4), ("same", 3), ("waited", 4)]);
             }
+        }
+    }
+
+    /// The equal messages of a replaced file stay as the first file gave them, so they are not read as part of the
+    /// file that is there now.
+    #[test]
+    fn a_picture_from_a_file_that_was_replaced_before_the_update_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["grown", "once", "twice"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            sessions.into_iter().for_each(|session| p.replace(session, ""));
+            p.import_with_0_1_4(&sessions, 2);
+            append_record(&p.file("grown"), &p.later("grown", 4));
+            p.replace("twice", &(p.later("twice", 4) + "\n"));
+            p.import("the first import after the update", &[("grown", 4), ("once", 3), ("twice", 4)]);
+            append_record(&p.file("grown"), &p.later("grown", 5));
+            append_record(&p.file("once"), &p.later("once", 4));
+            p.replace("twice", &(p.later("twice", 5) + "\n"));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("grown", 5), ("once", 4), ("twice", 5)]);
+            }
+        }
+    }
+
+    /// The new version has not read the file before it was replaced.
+    #[test]
+    fn a_picture_in_a_file_that_is_replaced_during_the_update_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            p.write("more");
+            p.write("same");
+            p.import_with_0_1_4(&["more", "same"], 1);
+            p.replace("more", &(p.later("more", 4) + "\n"));
+            p.replace("same", "");
+            for step in ["the first import after the update", "nothing new"] {
+                p.import(step, &[("more", 4), ("same", 3)]);
+            }
+        }
+    }
+
+    /// The messages belong to the path that the old version read.
+    #[test]
+    fn a_picture_in_a_file_that_was_moved_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["copied", "grown", "same"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            std::fs::rename(p.projects.join("app"), p.projects.join("renamed")).unwrap();
+            std::fs::create_dir(p.projects.join("app")).unwrap();
+            let renamed = |session: &str| p.projects.join("renamed").join(format!("{session}.jsonl"));
+            std::fs::copy(renamed("copied"), p.file("copied")).unwrap();
+            append_record(&renamed("grown"), &p.later("grown", 4));
+            p.import("the first import after the update", &[("copied", 3), ("grown", 4), ("same", 3)]);
+            append_record(&renamed("grown"), &p.later("grown", 5));
+            append_record(&renamed("same"), &p.later("same", 4));
+            append_record(&renamed("copied"), &p.later("copied", 4));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("copied", 4), ("grown", 5), ("same", 4)]);
+            }
+        }
+    }
+
+    /// The end of the file is gone, and the message with the picture is still in it.
+    #[test]
+    fn a_picture_in_a_file_that_was_shortened_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            p.write("short");
+            let start = std::fs::read(p.file("short")).unwrap();
+            for n in [4, 5] {
+                append_record(&p.file("short"), &p.later("short", n));
+            }
+            p.import_with_0_1_4(&["short"], 1);
+            std::fs::write(p.file("short"), start).unwrap();
+            for step in ["the first import after the update", "nothing new"] {
+                p.import(step, &[("short", 5)]);
+            }
+            for n in [4, 5, 6] {
+                append_record(&p.file("short"), &p.later("short", n));
+            }
+            p.import("new messages", &[("short", 6)]);
         }
     }
 

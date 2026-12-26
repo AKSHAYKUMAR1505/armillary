@@ -995,28 +995,6 @@ fn gemini_part(v: &Value) -> Option<Option<ContentBlock>> {
         label: Some(kind.into()),
     }))
 }
-/// Remove the base64 data of the `image` and `document` parts of a content list. A document can hold a
-/// content list of its own, with text and images, in its source.
-fn drop_inline_data(content: &mut Value) {
-    let Some(parts) = content.as_array_mut() else { return };
-    for part in parts {
-        if !matches!(part.get("type").and_then(Value::as_str), Some("image" | "document")) {
-            continue;
-        }
-        let Some(source) = part.get_mut("source").and_then(Value::as_object_mut) else { continue };
-        match source.get("type").and_then(Value::as_str) {
-            Some("base64") => {
-                source.remove("data");
-            }
-            Some("content") => {
-                if let Some(inner) = source.get_mut("content") {
-                    drop_inline_data(inner);
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
 fn tool_block(
     v: &Value,
