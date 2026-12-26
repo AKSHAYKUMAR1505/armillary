@@ -494,7 +494,7 @@ mod tests {
             worker.refresh_search(|| {
                 if db.query_row("SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'",
                                 [], |_| Ok(())).is_ok()
-                    && db.query_row("SELECT count(*) FROM search_rows WHERE text_version=2",
+                    && db.query_row("SELECT count(*) FROM search_rows WHERE text_version=3",
                                     [], |r| r.get::<_, i64>(0)).unwrap() > 0 {
                     paused.send(()).unwrap();
                     while !stop.load(Ordering::SeqCst) {

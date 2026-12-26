@@ -329,7 +329,10 @@ describe("Search View (SPEC 2.7)", () => {
     expect(CSS).toMatch(/@keyframes\s+search-twinkle/);
 
     const reduced = CSS.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
-    expect(reduced).toMatch(/\.search-hit__glint[\s\S]*display:\s*none/);
+    const glint = reduced.match(/\.search-hit__glint\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(glint).not.toMatch(/display:\s*none/); // Keep the first grid column occupied.
+    expect(glint).toMatch(/visibility:\s*hidden/);
+    expect(glint).toMatch(/animation:\s*none/);
   });
 
   it("restarts the glint only when a new result set arrives", async () => {

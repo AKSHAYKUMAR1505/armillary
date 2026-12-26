@@ -1,6 +1,6 @@
-//! Repair the text of individual tool hits without replacing other hits or
+//! Repair the text of individual hits without replacing other hits or
 //! holding a writer while reading and decoding messages.
-use super::{stored_session, writing, Archive, HAS_SEARCH_VERSION};
+use super::{index_text, stored_session, writing, Archive, HAS_SEARCH_VERSION, SEARCH_TEXT_VERSION};
 use crate::{ArchiveError, ContentBlock, Message, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::sync::{atomic::Ordering, Arc, TryLockError};
@@ -38,10 +38,11 @@ impl Archive {
         mut wait: impl FnMut(Duration),
     ) -> Result<()> {
         let mut worker = None;
+        let mut cache = MessageCache::default();
         let mut after = 0;
         let mut delay = Duration::from_millis(5);
         while !stopped() {
-            match self.refresh_step(&mut worker, after, &mut stopped) {
+            match self.refresh_step(&mut worker, &mut cache, after, &mut stopped) {
                 Ok(Step::Done) => break,
                 Ok(Step::Next(last)) => {
                     after = last;
@@ -67,6 +68,7 @@ impl Archive {
     fn refresh_step(
         &self,
         worker: &mut Option<Connection>,
+        cache: &mut MessageCache,
         after: i64,
         stopped: &mut impl FnMut() -> bool,
     ) -> Result<Step> {
@@ -99,7 +101,7 @@ impl Archive {
             return Ok(Step::Next(after));
         };
         let version = data_version(db)?;
-        let page = prepare_page(db, after, stopped)?;
+        let page = prepare_page(db, after, version, cache, stopped)?;
         if page.last == after || stopped() {
             return Ok(Step::Done);
         }
@@ -139,12 +141,12 @@ impl Page {
         }
         {
             let mut update = tx.prepare_cached("UPDATE search_index SET text=?1 WHERE rowid=?2")?;
-            let mut mark = tx.prepare_cached("UPDATE search_rows SET text_version=2 WHERE rowid=?1")?;
+            let mut mark = tx.prepare_cached("UPDATE search_rows SET text_version=?2 WHERE rowid=?1")?;
             for (id, text) in self.rows {
                 if let Some(text) = text {
                     update.execute(params![text, id])?;
                 }
-                mark.execute([id])?;
+                mark.execute([id, SEARCH_TEXT_VERSION])?;
             }
         }
         tx.commit()?;
@@ -152,7 +154,46 @@ impl Page {
     }
 }
 
-fn prepare_page(db: &Connection, after: i64, stopped: &mut impl FnMut() -> bool) -> Result<Page> {
+// index_session writes each message's blocks together. Keep just that message,
+// even across write steps, until another connection commits or the ids change.
+#[derive(Default)]
+struct MessageCache {
+    version: i64,
+    session_id: String,
+    message_id: String,
+    message: Option<Message>,
+}
+
+impl MessageCache {
+    fn get(
+        &mut self,
+        payload: &mut rusqlite::Statement<'_>,
+        version: i64,
+        sid: String,
+        mid: String,
+    ) -> rusqlite::Result<Option<&Message>> {
+        if self.version != version || self.session_id != sid || self.message_id != mid {
+            *self = Self::default();
+            let raw: Option<String> = payload.query_row(params![mid, sid], |r| r.get(0)).optional()?;
+            self.message = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Message>(s).ok())
+                .filter(|m| m.id == mid && m.session_id == sid);
+            self.version = version;
+            self.session_id = sid;
+            self.message_id = mid;
+        }
+        Ok(self.message.as_ref())
+    }
+}
+
+fn prepare_page(
+    db: &Connection,
+    after: i64,
+    db_version: i64,
+    cache: &mut MessageCache,
+    stopped: &mut impl FnMut() -> bool,
+) -> Result<Page> {
     // Page on the existing integer primary key. Building a new partial index on
     // a large file would itself need an archive-wide write lock.
     let candidates = db
@@ -176,12 +217,14 @@ fn prepare_page(db: &Connection, after: i64, stopped: &mut impl FnMut() -> bool)
     let mut session = None;
     let (mut writes, mut bytes) = (0, 0);
     let mut hit = db.prepare_cached(
-        "SELECT kind,block_index,CASE WHEN kind='tool' THEN text ELSE '' END FROM search_index
+        "SELECT kind,block_index,
+                CASE WHEN (kind='tool' AND ?4<2) OR instr(text,char(0))>0 THEN text END
+         FROM search_index
          WHERE rowid=?1 AND session_id=?2 AND message_id=?3",
     )?;
     let mut payload = db.prepare_cached("SELECT payload FROM messages WHERE id=?1 AND session_id=?2")?;
     for (id, sid, mid, version) in candidates {
-        if version >= 2 {
+        if version >= SEARCH_TEXT_VERSION {
             page.last = id;
             continue;
         }
@@ -205,11 +248,11 @@ fn prepare_page(db: &Connection, after: i64, stopped: &mut impl FnMut() -> bool)
             }
         }
         let old = hit
-            .query_row(params![id, sid, mid], |r| {
+            .query_row(params![id, sid, mid, version], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, u32>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                 ))
             })
             .optional()?;
@@ -218,25 +261,24 @@ fn prepare_page(db: &Connection, after: i64, stopped: &mut impl FnMut() -> bool)
             continue;
         };
         let mut replacement = None;
-        if kind == "tool" {
+        if let Some(old) = old {
             if !page.rows.is_empty() && bytes + old.len() > MAX_BYTES {
                 break;
             }
-            let raw: Option<String> = payload.query_row(params![mid, sid], |r| r.get(0)).optional()?;
-            let message = raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Message>(s).ok());
-            let block = message
-                .as_ref()
-                .filter(|m| m.id == mid && m.session_id == sid)
-                .and_then(|m| m.blocks.get(index as usize));
-            let Some(block @ (ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })) = block
-            else {
-                // Do not mark undecodable content. Retry it on the next launch.
-                page.last = id;
-                continue;
+            let new = if kind == "tool" && version < 2 {
+                let block = cache
+                    .get(&mut payload, db_version, sid, mid)?
+                    .and_then(|m| m.blocks.get(index as usize));
+                let Some(block @ (ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })) = block
+                else {
+                    // Do not mark undecodable content. Retry it on the next launch.
+                    page.last = id;
+                    continue;
+                };
+                index_text(block)
+            } else {
+                old.replace('\0', " ")
             };
-            let new = block.search_text();
             if new != old {
                 // An indivisible large FTS hit gets a transaction to itself.
                 bytes += new.len() + old.len();
@@ -259,6 +301,30 @@ fn prepare_page(db: &Connection, after: i64, stopped: &mut impl FnMut() -> bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_hits_read_one_payload_until_another_writer_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let db = Connection::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE messages(payload TEXT)").unwrap();
+        let message = r#"{"id":"m","session_id":"s","seq":1,"role":"user","blocks":[]}"#;
+        db.execute("INSERT INTO messages VALUES(?1)", [message]).unwrap();
+        let mut payload = db.prepare("SELECT payload FROM messages WHERE ?1='m' AND ?2='s'").unwrap();
+        let mut cache = MessageCache::default();
+        let mut read = |mid: &str| {
+            cache.get(&mut payload, data_version(&db).unwrap(), "s".into(), mid.into())
+                .unwrap().map(|m| m.seq)
+        };
+        assert_eq!(read("m"), Some(1));
+        assert_eq!(read("m"), Some(1));
+        other.execute("UPDATE messages SET payload=json_set(payload,'$.seq',2)", []).unwrap();
+        assert_eq!(read("m"), Some(2));
+        assert_eq!(read("missing"), None);
+        assert_eq!(read("missing"), None);
+        assert_eq!(payload.get_status(rusqlite::StatementStatus::Run), 3);
+    }
 
     #[test]
     fn import_then_busy_writer_back_off_and_resume_the_same_pass() {
