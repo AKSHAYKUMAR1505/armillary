@@ -10,9 +10,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::Mutex,
+    sync::{atomic::AtomicUsize, Mutex},
     time::{Duration, Instant},
 };
+
+mod search_refresh;
+pub use search_refresh::ImportGuard;
 
 /// Private-use sentinels that wrap a hit inside an FTS snippet. Source text can legitimately
 /// contain any markup (including `<mark>`), so highlighting never uses markup.
@@ -89,6 +92,7 @@ pub struct ImportOutcome {
 }
 pub struct Archive {
     conn: Mutex<Connection>,
+    imports: AtomicUsize,
 }
 impl Archive {
     pub fn in_memory() -> Result<Self> {
@@ -176,6 +180,7 @@ impl Archive {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            imports: AtomicUsize::new(0),
         })
     }
     pub fn schema_version(&self) -> Result<u32> {
@@ -966,12 +971,23 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
     tx.execute("INSERT INTO sessions(id,agent_id,native_id,store_id,project_root,title,started_at,ended_at,status,model,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id,project_root=excluded.project_root,title=excluded.title,started_at=excluded.started_at,ended_at=excluded.ended_at,status=excluded.status,model=excluded.model,payload=excluded.payload",params![s.id,s.agent_id,s.native_id,s.provenance.store.id,s.project_root,s.title,s.started_at,s.ended_at,s.status,s.model,serde_json::to_string(s)?])?;
     Ok(())
 }
+// Older builds name all three columns on insert. Leave the archive schema version alone:
+// their writes get NULL. Version 1 still escaped string-encoded function arguments.
+const HAS_SEARCH_VERSION: &str =
+    "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
+
 fn clear_index(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("DELETE FROM search_index WHERE rowid IN (SELECT rowid FROM search_rows WHERE session_id=?1)",params![id])?;
     tx.execute("DELETE FROM search_rows WHERE session_id=?1", params![id])?;
     Ok(())
 }
 fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Result<()> {
+    // An import can run before background maintenance, or after its DDL failed.
+    let insert = if tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
+        "INSERT INTO search_rows(rowid,session_id,message_id,text_version) VALUES(?1,?2,?3,2)"
+    } else {
+        "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)"
+    };
     clear_index(tx, &s.id)?;
     for m in messages {
         for (index, b) in m.blocks.iter().enumerate() {
@@ -985,7 +1001,7 @@ fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Res
             };
             tx.execute("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![b.search_text(),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
             tx.execute(
-                "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)",
+                insert,
                 params![tx.last_insert_rowid(), s.id, m.id],
             )?;
         }
@@ -1450,7 +1466,7 @@ fn without_ids(m: &Message) -> Message {
     }
     m
 }
-fn stored_session(tx: &Transaction<'_>, id: &str) -> Result<Option<Session>> {
+fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
     let payload: Option<String> = tx
         .query_row("SELECT payload FROM sessions WHERE id=?1", params![id], |r| r.get(0))
         .optional()?;

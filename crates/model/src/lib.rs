@@ -356,6 +356,33 @@ pub enum ContentBlock {
         label: Option<String>,
     },
 }
+// Keep the words in JSON keys and values, not the escape letters introduced by serialization.
+fn tool_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(tool_text).collect::<Vec<_>>().join(" "),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| format!("{key} {}", tool_text(value)))
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => other.to_string(),
+    }
+}
+
+// Codex stores function arguments as one JSON string. Decode that envelope only,
+// never strings inside it. serde_json also rejects nesting beyond its depth limit.
+fn tool_input_text(input: &Value) -> String {
+    if let Value::String(text) = input {
+        if text.len() <= 1024 * 1024 && text.trim_start().starts_with(['{', '[']) {
+            if let Ok(decoded @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
+                return tool_text(&decoded);
+            }
+        }
+    }
+    tool_text(input)
+}
+
 impl ContentBlock {
     pub fn search_text(&self) -> String {
         match self {
@@ -363,11 +390,8 @@ impl ContentBlock {
             Self::Code { code, .. } => code.clone(),
             Self::ToolCall {
                 name, input, files, ..
-            } => format!("{} {} {}", name, input, files.join(" ")),
-            Self::ToolResult { output, .. } => output
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| output.to_string()),
+            } => format!("{} {} {}", name, tool_input_text(input), files.join(" ")),
+            Self::ToolResult { output, .. } => tool_text(output),
             Self::Edit {
                 path,
                 before,

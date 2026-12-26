@@ -153,6 +153,14 @@ function renderSession(session: NormalizedSession, props: { virtualize?: boolean
   );
 }
 
+it("shows every tool note when there are no messages to anchor them", () => {
+  renderSession(sessionWith([{ input_summary: "ls src" }, { result_summary: "done reading" }], 0), { virtualize: true });
+  expect(screen.getByText("ls src")).toBeVisible();
+  expect(screen.getByText("done reading")).toBeVisible();
+  const row = document.querySelector(".folio-page > .folio-row#row-0");
+  expect(row?.querySelector(".folio-body + .folio-margin")).toContainElement(screen.getByText("ls src"));
+});
+
 async function relayout() {
   await act(async () => {
     window.dispatchEvent(new Event("resize"));

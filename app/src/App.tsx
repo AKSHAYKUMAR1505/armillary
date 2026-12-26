@@ -96,6 +96,16 @@ function DeleteArchiveDialog({
     cancelRef.current?.focus();
     return () => previous?.focus();
   }, [trigger]);
+  useEffect(() => {
+    // A click on the scrim or plain text can leave focus on the document.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      if (!busy) onCancel();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [busy, onCancel]);
   const confirm = () => {
     setBusy(true);
     setError(null);
@@ -115,10 +125,7 @@ function DeleteArchiveDialog({
         aria-modal="true"
         aria-labelledby="delete-confirm-title"
         aria-describedby="delete-confirm-body"
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === "Escape" && !busy) onCancel();
-        }}
+        onKeyDown={(e) => e.stopPropagation()}
       >
         <h2 id="delete-confirm-title" className="delete-confirm__title">
           Delete the archive?
