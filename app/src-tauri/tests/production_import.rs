@@ -1410,3 +1410,40 @@ fn codex_keeps_writing_after_a_backup_restores_the_end_of_a_rollout() {
         }
     }
 }
+
+#[test]
+fn an_unreadable_copy_is_tried_once_per_import_until_it_can_restore() {
+    let lab = Lab::empty("claude-code");
+    let primary = ".claude/projects/app/z.jsonl";
+    let backup = ".claude/projects/app/a.jsonl";
+    let one = CLAUDE_USER.replace("SESSION", "shared").replace("ID", "one");
+    let two = CLAUDE_USER.replace("SESSION", "shared").replace("ID", "two").replace("hello", "second");
+    lab.write(primary, &[&one, &two]);
+    assert!(lab.import().is_empty());
+    lab.write(backup, &[&one, &two]);
+    assert!(lab.import().is_empty());
+    assert_eq!(lab.archive.stats().unwrap().messages, 2);
+    let mut copy = lab.archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0).provenance;
+    copy.source_path = copy.source_path.replace("z.jsonl", "a.jsonl");
+    assert!(lab.archive.source_checkpoint(&copy.key()).unwrap().is_some());
+    let padding = format!(r#"{{"type":"ignored","padding":"{}"}}"#, "x".repeat(1000));
+    lab.write(primary, &[&one, &padding]);
+    fs::write(lab.home.join(backup), [0xff, 0xff]).unwrap();
+    let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+    for _ in 0..2 {
+        let errors = std::cell::Cell::new(0);
+        Importer::new(lab.archive.clone()).run_reporting(
+            &discover_targets(&env, &SystemFileSystem), Some(lab.agent), &env, &|event| {
+                if event.phase == "progress" && event.error.is_some() {
+                    errors.set(errors.get() + 1);
+                }
+            },
+        ).unwrap();
+        assert_eq!(errors.get(), 1);
+        assert!(lab.archive.needs_reading(&copy.key()).unwrap());
+        assert_eq!(lab.archive.stats().unwrap().messages, 1);
+    }
+    lab.write(backup, &[&one, &two]);
+    assert!(lab.import().is_empty());
+    assert_eq!(lab.archive.stats().unwrap().messages, 2);
+}

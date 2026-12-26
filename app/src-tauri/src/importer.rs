@@ -888,6 +888,7 @@ impl Importer {
                 };
 
                 let first_seen = seen.len();
+                let mut incomplete = std::collections::HashSet::new();
                 let mut retry = None::<HashMap<String, armillary_model::SourceProvenance>>;
                 // Visit the declared sources normally, then once more for files
                 // seen earlier in this store that the archive has since noted.
@@ -900,7 +901,9 @@ impl Importer {
                     if reread && retry.is_none() {
                         let mut noted = HashMap::new();
                         for key in &seen[first_seen..] {
-                            if self.archive.needs_reading(key).map_err(|e| e.to_string())? {
+                            // A failed read keeps its request for the next scan. Do not
+                            // reopen the file or report the same error twice in this one.
+                            if !incomplete.contains(key) && self.archive.needs_reading(key).map_err(|e| e.to_string())? {
                                 if let Some(p) = self.archive.source_checkpoint(key).map_err(|e| e.to_string())? {
                                     noted.insert(key.clone(), p);
                                 }
@@ -947,6 +950,9 @@ impl Importer {
                                 return Err(IMPORT_CANCELLED.to_string());
                             }
                             let key = batch.source.key();
+                            if batch.read_status != ReadStatus::Complete {
+                                incomplete.insert(key.clone());
+                            }
                             let prior = self.archive.source_checkpoint(&key).map_err(|e| e.to_string())?;
 
                             let mut unchanged = false;

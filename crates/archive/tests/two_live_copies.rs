@@ -400,8 +400,8 @@ fn dropping_a_middle_message_is_not_a_prefix_rewrite() {
 }
 
 #[test]
-fn a_refused_or_failed_reread_consumes_the_request_only_once() {
-    for failed in [true, false] {
+fn only_a_complete_reread_consumes_the_request_even_if_refused() {
+    for status in [ReadStatus::Failed, ReadStatus::Incomplete, ReadStatus::Complete] {
         let archive = archive();
         let mut b = first(5, 5, 1, "b.jsonl", false);
         archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
@@ -409,17 +409,24 @@ fn a_refused_or_failed_reread_consumes_the_request_only_once() {
         archive.import_batch(&first(2, 6, 2, "a.jsonl", false)).unwrap();
         assert!(archive.needs_reading(&b.source.key()).unwrap());
         let accepted = b.source.clone();
-        if failed {
-            b.read_status = ReadStatus::Failed;
+        let incomplete = status != ReadStatus::Complete;
+        if incomplete {
+            b.read_status = status;
             assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("incomplete"));
         } else {
             b.source.checkpoint.digest = stable_id("checkpoint", &["different"]);
             revision(&mut b, 1);
             assert!(matches!(archive.import_batch(&b), Err(ArchiveError::Invalid(_))));
         }
-        assert!(!archive.needs_reading(&b.source.key()).unwrap());
+        assert_eq!(archive.needs_reading(&b.source.key()).unwrap(), incomplete);
         assert_eq!(archive.source_checkpoint(&b.source.key()).unwrap(), Some(accepted));
         assert_eq!(words(&archive), [1, 1, 0, 0, 0, 0]);
+        if incomplete {
+            b.read_status = ReadStatus::Complete;
+            assert!(archive.import_batch(&b).unwrap().applied);
+            assert!(!archive.needs_reading(&b.source.key()).unwrap());
+            assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+        }
     }
 }
 

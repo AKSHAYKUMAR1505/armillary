@@ -244,9 +244,11 @@ impl Archive {
         let key = batch.source.key();
         let mut conn = self.conn.lock().unwrap();
         let tx = writing(&mut conn)?;
-        // One request buys one full read. Even a refused read must not force every later scan
-        // to open the same file. Keep the request on a database failure or a cancelled write.
-        let again = matches!(batch.mode, ImportMode::Snapshot) && is_read_again(&tx, &key)?;
+        // Only a complete snapshot spends the request, even if refused. A failed read
+        // can be tried on the next scan, and a database failure rolls back the request.
+        let again = batch.read_status == ReadStatus::Complete
+            && matches!(batch.mode, ImportMode::Snapshot)
+            && is_read_again(&tx, &key)?;
         if again {
             tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
             tx.execute_batch("SAVEPOINT reread")?;
