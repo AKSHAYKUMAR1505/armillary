@@ -216,6 +216,45 @@ fn an_older_archive_with_an_emptied_copy_reads_live_copies_again() {
     }
 }
 
+/// The old writer advances the checkpoint and replaces a session with an
+/// empty snapshot. It knows nothing about the existing read_again table.
+fn old_write(path: &std::path::Path, a: &ImportBatch, short: &ImportBatch) {
+    let mut db = rusqlite::Connection::open(path).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned)
+         VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",
+        rusqlite::params![a.source.key(), a.source.store.id, a.source.source_path,
+                          serde_json::to_string(&short.source).unwrap()],
+    ).unwrap();
+    tx.execute("UPDATE sessions SET payload=?1",
+        [serde_json::to_string(&short.sessions[0].session).unwrap()]).unwrap();
+    tx.execute_batch("DELETE FROM messages; DELETE FROM search_index; DELETE FROM search_rows;").unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn a_rewrite_by_an_older_build_is_noticed_while_this_one_stays_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("archive.db");
+    let a = first(5, 5, 1, "a.jsonl", true);
+    let b = first(5, 5, 1, "b.jsonl", true);
+    let archive = Archive::open(&path).unwrap();
+    archive.register_agent(&agent("test")).unwrap();
+    archive.import_batch(&a).unwrap();
+    archive.import_batch(&b).unwrap();
+
+    old_write(&path, &a, &first(0, 6, 2, "a.jsonl", true));
+    assert_eq!(archive.stats().unwrap().messages, 0);
+
+    // This version imports the next revision of the same file and replaces the checkpoint.
+    assert!(archive.import_batch(&first(0, 7, 3, "a.jsonl", true)).unwrap().applied);
+    assert!(archive.needs_reading(&b.source.key()).unwrap());
+    assert!(archive.import_batch(&b).unwrap().applied);
+    assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+    assert!(!archive.needs_reading(&b.source.key()).unwrap());
+}
+
 #[test]
 fn a_rewrite_by_an_older_build_queues_the_copy_again_once() {
     for ids in [true, false] {
@@ -232,22 +271,7 @@ fn a_rewrite_by_an_older_build_queues_the_copy_again_once() {
         }
         assert!(!Archive::open(&path).unwrap().needs_reading(&b.source.key()).unwrap());
 
-        // The old writer advances the checkpoint and replaces a session with an
-        // empty snapshot. It knows nothing about the existing read_again table.
-        {
-            let mut db = rusqlite::Connection::open(&path).unwrap();
-            let tx = db.transaction().unwrap();
-            tx.execute(
-                "INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned)
-                 VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",
-                rusqlite::params![a.source.key(), a.source.store.id, a.source.source_path,
-                                  serde_json::to_string(&short.source).unwrap()],
-            ).unwrap();
-            tx.execute("UPDATE sessions SET payload=?1",
-                [serde_json::to_string(&short.sessions[0].session).unwrap()]).unwrap();
-            tx.execute_batch("DELETE FROM messages; DELETE FROM search_index; DELETE FROM search_rows;").unwrap();
-            tx.commit().unwrap();
-        }
+        old_write(&path, &a, &short);
         {
             let archive = Archive::open(&path).unwrap();
             assert_eq!(archive.schema_version().unwrap(), 5);
