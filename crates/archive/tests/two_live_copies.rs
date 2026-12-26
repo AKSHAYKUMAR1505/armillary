@@ -570,3 +570,29 @@ fn two_copies_with_running_totals_allow_the_owner_to_replay() {
         assert_eq!(session.usage.output_tokens, Some(5));
     }
 }
+
+#[test]
+fn a_second_restore_repairs_a_missing_source_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("archive.db");
+    let archive = Archive::open(&path).unwrap();
+    archive.register_agent(&agent("test")).unwrap();
+    let b = first(5, 5, 1, "b.jsonl", false);
+    archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
+    archive.import_batch(&b).unwrap();
+    archive.import_batch(&first(3, 6, 2, "a.jsonl", false)).unwrap();
+    archive.import_batch(&b).unwrap();
+    let short = first(2, 7, 3, "a.jsonl", false);
+    archive.import_batch(&short).unwrap();
+    // The request and the two recovered rows still identify the copy.
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "DELETE FROM source_sessions WHERE source_key=?1", [b.source.key()],
+    ).unwrap();
+    assert!(archive.import_batch(&b).unwrap().applied);
+    assert_eq!(archive.source_totals(&b.source.key()).unwrap(), (1, 3));
+    archive.confirm_source_deleted(&ConfirmedSourceDeletion {
+        source: short.source,
+        evidence: evidence("confirmed_source_deletion"),
+    }).unwrap();
+    assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+}

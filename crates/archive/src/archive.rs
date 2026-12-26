@@ -1670,6 +1670,10 @@ fn restore_tail(
     let Some(mut owner) = stored_session(tx, id)? else {
         return invalid("missing session for a live copy");
     };
+    tx.execute(
+        "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
+        params![key, id],
+    )?;
     let generation = copy.session.provenance.generation as i64;
     if !replay {
         // The backup can itself get shorter. Replace only what it contributed in this generation.
