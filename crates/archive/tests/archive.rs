@@ -742,6 +742,60 @@ fn search_upgrade_skips_unreadable_session() {
 }
 
 #[test]
+fn search_upgrade_stops_inside_one_session_and_resumes_only_unfinished_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    let mut b = batch(48, 1, "large");
+    for m in &mut b.sessions[0].messages {
+        m.blocks = vec![ContentBlock::ToolResult {
+            call_id: m.id.clone(),
+            output: serde_json::json!({"line": "shared\nnewword"}),
+            is_error: None,
+        }];
+    }
+    a.import_batch(&b).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE search_index SET text='shared oldword';").unwrap();
+    let count = |word| a.search(word, &SearchFilter { limit: Some(100), ..Default::default() }).unwrap().len();
+    a.refresh_search(|| count("newword") > 0).unwrap();
+    let done = count("newword");
+    assert!((1..48).contains(&done), "stopped after {done} of 48 rows");
+    assert_eq!(count("oldword"), 48 - done);
+    assert_eq!(count("shared"), 48);
+    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=2
+                      BEGIN SELECT RAISE(ABORT,'already done'); END;
+                      CREATE TRIGGER keep_row BEFORE DELETE ON search_rows
+                      BEGIN SELECT RAISE(ABORT,'whole session rewrite'); END;").unwrap();
+    Archive::open(&path).unwrap().refresh_search(|| false).unwrap();
+    assert_eq!((count("newword"), count("oldword"), count("shared")), (48, 0, 48));
+}
+
+#[test]
+fn search_upgrade_gives_an_oversized_hit_its_own_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    let mut b = batch(3, 1, "large");
+    for m in &mut b.sessions[0].messages {
+        m.blocks = vec![ContentBlock::ToolResult {
+            call_id: m.id.clone(),
+            output: serde_json::json!(format!("newword {}", "abc ".repeat(20_000))),
+            is_error: None,
+        }];
+    }
+    a.import_batch(&b).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE search_index SET text='oldword';").unwrap();
+    a.refresh_search(|| hits(&a, "newword") > 0).unwrap();
+    assert_eq!((hits(&a, "newword"), hits(&a, "oldword")), (1, 2));
+    a.refresh_search(|| false).unwrap();
+    assert_eq!(hits(&a, "newword"), 3);
+}
+
+#[test]
 fn search_upgrade_stops_and_resumes_between_sessions() {
     let (_dir, path) = old_search(&["p", "q", "r"]);
     let a = Archive::open(&path).unwrap();
@@ -750,7 +804,7 @@ fn search_upgrade_stops_and_resumes_between_sessions() {
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nzebraflag")), (1, 2));
     drop(a);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER no_repeat BEFORE DELETE ON search_rows WHEN OLD.text_version=2
+    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=2
                       BEGIN SELECT RAISE(ABORT, 'repeated session'); END;").unwrap();
     let reopened = Archive::open(&path).unwrap();
     reopened.refresh_search(|| false).unwrap();
@@ -788,7 +842,6 @@ fn search_upgrade_locked_schema_does_not_block_open_or_require_a_marker_for_impo
     let writer = rusqlite::Connection::open(&path).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
     let a = Archive::open(&path).unwrap();
-    assert!(a.refresh_search(|| false).is_err());
     assert_eq!(hits(&a, "nzebraflag"), 1);
     writer.execute_batch("ROLLBACK;").unwrap();
     a.import_batch(&batch(1, 1, "ordinary")).unwrap();
@@ -806,9 +859,10 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
     let (_dir, path) = old_search(&["p"]);
     let b = multiline_tool();
 
-    // Interrupt the first rebuild after deleting the old hits.
+    // Fail the marker write after the new text has been written.
     let sql = |s: &str| rusqlite::Connection::open(&path).unwrap().execute_batch(s).unwrap();
-    let interrupt = "CREATE TRIGGER interrupt_build BEFORE INSERT ON search_rows
+    let interrupt = "CREATE TRIGGER interrupt_build BEFORE UPDATE ON search_rows WHEN OLD.rowid IN
+                     (SELECT rowid FROM search_index WHERE search_index MATCH 'zebraflag')
                      BEGIN SELECT RAISE(ABORT, 'interrupted'); END;";
     sql(interrupt);
     let a = Archive::open(&path).unwrap();

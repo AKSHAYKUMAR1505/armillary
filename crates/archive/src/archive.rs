@@ -5,14 +5,17 @@ use crate::{
     schema,
 };
 pub use armillary_model::stable_session_id;
-use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::Mutex,
+    sync::{atomic::AtomicUsize, Mutex},
     time::{Duration, Instant},
 };
+
+mod search_refresh;
+pub use search_refresh::ImportGuard;
 
 /// Private-use sentinels that wrap a hit inside an FTS snippet. Source text can legitimately
 /// contain any markup (including `<mark>`), so highlighting never uses markup.
@@ -89,6 +92,7 @@ pub struct ImportOutcome {
 }
 pub struct Archive {
     conn: Mutex<Connection>,
+    imports: AtomicUsize,
 }
 impl Archive {
     pub fn in_memory() -> Result<Self> {
@@ -176,62 +180,8 @@ impl Archive {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            imports: AtomicUsize::new(0),
         })
-    }
-    /// Background maintenance for an open file. The caller must stop and join this
-    /// worker before replacing the file. It never holds the UI connection during repair.
-    pub fn refresh_search(&self, mut stopped: impl FnMut() -> bool) -> Result<()> {
-        let path = self.conn.lock().unwrap().path().map(str::to_owned);
-        let Some(path) = path.filter(|p| !p.is_empty()) else {
-            return Ok(());
-        };
-        if stopped() {
-            return Ok(());
-        }
-        let mut conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(Duration::from_millis(250))?;
-        if !conn.prepare(HAS_SEARCH_VERSION)?.exists([])? {
-            let tx = writing(&mut conn)?;
-            if !tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
-                tx.execute_batch("ALTER TABLE search_rows ADD COLUMN text_version INTEGER")?;
-            }
-            tx.commit()?;
-        }
-
-        // Seek past a bad session for this pass only. Committed markers survive a
-        // quit; an interrupted transaction leaves both the old hits and marker intact.
-        let mut after = String::new();
-        while !stopped() {
-            let next: Option<String> = conn.query_row(
-                "SELECT session_id FROM search_rows WHERE session_id > ?1
-                 AND coalesce(text_version,0) < 2 ORDER BY session_id LIMIT 1",
-                [&after], |row| row.get(0),
-            ).optional()?;
-            let Some(id) = next else {
-                // The existing session index serves the first pass. Build the smaller
-                // pending index only after draining it, not over every old message.
-                conn.execute_batch("CREATE INDEX IF NOT EXISTS pending_search_v2
-                    ON search_rows(session_id) WHERE coalesce(text_version,0) < 2")?;
-                break;
-            };
-            after = id;
-            let tx = writing(&mut conn)?;
-            if stopped() {
-                break;
-            }
-            match refresh_session(&tx, &after) {
-                Ok(()) if !stopped() => tx.commit()?,
-                Ok(()) => break,
-                Err(ArchiveError::Json(_)) => continue,
-                Err(e) => return Err(e),
-            }
-            // Give a waiting importer or another app a turn between write locks.
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        Ok(())
     }
     pub fn schema_version(&self) -> Result<u32> {
         Ok(self
@@ -1026,29 +976,6 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
 const HAS_SEARCH_VERSION: &str =
     "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
 
-fn refresh_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    // A concurrent import may already have replaced these rows.
-    if !tx.prepare("SELECT 1 FROM search_rows WHERE session_id=?1 AND coalesce(text_version,0)<2")?
-        .exists([id])? {
-        return Ok(());
-    }
-    let Some(session) = stored_session(tx, id)? else {
-        return Ok(());
-    };
-    let messages = load_messages(tx, id)?;
-    if session.id != id || messages.iter().any(|m| m.session_id != id) {
-        return Ok(());
-    }
-    if messages.iter().flat_map(|m| &m.blocks).any(|b| {
-        matches!(b, ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })
-    }) {
-        index_session(tx, &session, &messages)?;
-    } else {
-        tx.execute("UPDATE search_rows SET text_version=2 WHERE session_id=?1", [id])?;
-    }
-    Ok(())
-}
-
 fn clear_index(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("DELETE FROM search_index WHERE rowid IN (SELECT rowid FROM search_rows WHERE session_id=?1)",params![id])?;
     tx.execute("DELETE FROM search_rows WHERE session_id=?1", params![id])?;
@@ -1539,7 +1466,7 @@ fn without_ids(m: &Message) -> Message {
     }
     m
 }
-fn stored_session(tx: &Transaction<'_>, id: &str) -> Result<Option<Session>> {
+fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
     let payload: Option<String> = tx
         .query_row("SELECT payload FROM sessions WHERE id=?1", params![id], |r| r.get(0))
         .optional()?;

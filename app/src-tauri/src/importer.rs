@@ -654,6 +654,7 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
+        let _priority = self.archive.prioritize_import();
         // Fail early, and quietly, when the archive cannot be read at all.
         self.archive.agents().map_err(|e| e.to_string())?;
 
@@ -813,6 +814,7 @@ impl Importer {
         emit: &dyn Fn(ImportProgress),
         observe: &dyn Fn(BatchProgress),
     ) -> Result<ImportSummary, String> {
+        let _priority = self.archive.prioritize_import();
         self.run_observed_seen(targets, agent_filter, env, emit, observe, &mut Vec::new())
     }
 

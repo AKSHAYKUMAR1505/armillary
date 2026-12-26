@@ -95,6 +95,7 @@ impl ServiceSlot {
                 running.stop.store(true, Ordering::SeqCst);
                 drop(running._watcher);
                 if let Some(search) = running.search {
+                    search.thread().unpark();
                     let _ = search.join();
                 }
                 true
@@ -153,6 +154,8 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         },
     ).ok();
     let forwarding = watcher.is_some();
+    // Reserve the launch import's turn before either thread can start.
+    let launch_priority = archive.prioritize_import();
     let search_archive = archive.clone();
     let Some(stop) = SERVICES.install(watcher, epoch, move |stop| {
         // Failure is local to search maintenance. Pending rows retry next launch.
@@ -180,6 +183,7 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if !targets.is_empty() {
         let app_handle = app.clone();
         std::thread::spawn(move || {
+            let _priority = launch_priority;
             let emit = |p| {
                 let _ = app_handle.emit("import:progress", &p);
             };
@@ -428,6 +432,44 @@ mod tests {
         assert!(stop.load(Ordering::SeqCst), "the detector loop sees the stop flag");
         assert!(!slot.stop(), "a second stop is a no-op");
         assert!(slot.claim(), "after a stop the services may start again");
+    }
+
+    #[test]
+    fn search_upgrade_yields_to_both_agents_inside_a_large_session() {
+        let home = crate::archive_api::testkit::tmp();
+        let data = crate::archive_api::testkit::tmp();
+        let targets = staged_targets(home.path());
+        let file = targets[0].data_dirs[0].join("projects/my-web-app/session-001.jsonl");
+        for i in 0..64 {
+            let record = serde_json::json!({
+                "type":"assistant", "uuid":format!("step{i}"), "sessionId":"claude-sess-alpha-001",
+                "timestamp":"2026-10-12T14:11:00.000Z", "cwd":"/Users/developer/code/my-web-app",
+                "message":{"role":"assistant","content":[{"type":"tool_use","id":format!("tool{i}"),
+                    "name":"shell","input":{"cmd":format!("{}\nnewword", "echo ".repeat(800))}}]}
+            });
+            crate::importer::testutil::append_record(&file, &record.to_string());
+        }
+        let path = data.path().join("archive.db");
+        let archive = Arc::new(Archive::open(&path).unwrap());
+        let importer = crate::importer::Importer::new(archive.clone());
+        importer.run_reporting_inferred(&targets[..1], None, &|_| {}).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let changed = db.execute("UPDATE search_index SET text='oldword' WHERE search_index MATCH 'newword'", []).unwrap();
+        assert_eq!(changed, 64);
+        let mut imported = false;
+        archive.refresh_search(|| {
+            if !imported && !archive.search("newword", &Default::default()).unwrap().is_empty() {
+                assert!(!archive.search("oldword", &Default::default()).unwrap().is_empty());
+                let summary = importer.run_reporting_inferred(&targets, None, &|p| {
+                    assert!(p.error.is_none(), "{:?}", p.error);
+                }).unwrap();
+                assert_eq!((summary.adapters, summary.sessions), (2, 2));
+                imported = true;
+            }
+            false
+        }).unwrap();
+        assert!(imported);
+        assert!(archive.search("oldword", &Default::default()).unwrap().is_empty());
     }
 
     #[test]
