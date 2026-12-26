@@ -1,6 +1,7 @@
 //! Archive acceptance tests migrated to the frozen contract without losing the original query/search gates.
 mod common;
 use common::*;
+use orrery_adapters::{engine::AdapterEngine, get_builtin_adapter};
 use orrery_archive::*;
 #[test]
 fn model_serde_roundtrip() {
@@ -638,6 +639,49 @@ fn search_tool_line_start() {
     let count = |q: &str| a.search(q, &SearchFilter::default()).unwrap().len();
     assert_eq!((count("zebraflag"), count("nzebraflag")), (1, 0));
     assert_eq!((count("nestedword"), count("tnestedword")), (1, 0));
+}
+
+fn hits(a: &Archive, word: &str) -> usize {
+    a.search(word, &SearchFilter::default()).unwrap().len()
+}
+
+#[test]
+fn search_codex_string_arguments() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("sessions/2026/12/24/rollout-2026-12-24T09-00-00-0193.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, r#"{"timestamp":"2026-12-24T15:00:00.000Z","type":"session_meta","payload":{"session_id":"0193","id":"0193","cwd":"/work/app"}}
+{"timestamp":"2026-12-24T15:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"run a command"}}
+{"timestamp":"2026-12-24T15:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"cmd\":\"echo first\\nzebraflag --help\"}","call_id":"call_1"}}
+"#).unwrap();
+    let a = archive();
+    a.register_agent(&agent("codex-cli")).unwrap();
+    let def = get_builtin_adapter("codex-cli").unwrap();
+    for batch in AdapterEngine::fixture_batches(&def, home.path()).unwrap() {
+        a.import_batch(&batch).unwrap();
+    }
+    assert_eq!((hits(&a, "zebraflag"), hits(&a, "nzebraflag")), (1, 0));
+}
+
+#[test]
+fn search_decodes_only_one_bounded_argument_container() {
+    let rendered = |s: &str| ContentBlock::ToolCall {
+        call_id: "c".into(),
+        native_id: None,
+        name: "run".into(),
+        input: serde_json::json!(s),
+        files: vec![],
+    }.search_text();
+    assert_eq!(rendered(r#" ["a\nb", "{\"x\":1}"] "#), "run a\nb {\"x\":1} ");
+    for s in [
+        r#"echo a\nb"#.to_string(),
+        r#""a\nb""#.to_string(),
+        "{not json}".to_string(),
+        format!("[\"{}\"]", "x".repeat(1024 * 1024)),
+        format!("{}1{}", "[".repeat(150), "]".repeat(150)),
+    ] {
+        assert_eq!(rendered(&s), format!("run {s} "));
+    }
 }
 
 fn multiline_tool() -> ImportBatch {

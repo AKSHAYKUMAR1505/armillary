@@ -370,6 +370,19 @@ fn tool_text(value: &Value) -> String {
     }
 }
 
+// Codex stores function arguments as one JSON string. Decode that envelope only,
+// never strings inside it. serde_json also rejects nesting beyond its depth limit.
+fn tool_input_text(input: &Value) -> String {
+    if let Value::String(text) = input {
+        if text.len() <= 1024 * 1024 && text.trim_start().starts_with(['{', '[']) {
+            if let Ok(decoded @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
+                return tool_text(&decoded);
+            }
+        }
+    }
+    tool_text(input)
+}
+
 impl ContentBlock {
     pub fn search_text(&self) -> String {
         match self {
@@ -377,7 +390,7 @@ impl ContentBlock {
             Self::Code { code, .. } => code.clone(),
             Self::ToolCall {
                 name, input, files, ..
-            } => format!("{} {} {}", name, tool_text(input), files.join(" ")),
+            } => format!("{} {} {}", name, tool_input_text(input), files.join(" ")),
             Self::ToolResult { output, .. } => tool_text(output),
             Self::Edit {
                 path,
