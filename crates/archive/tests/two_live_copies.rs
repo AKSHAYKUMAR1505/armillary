@@ -596,3 +596,28 @@ fn a_second_restore_repairs_a_missing_source_link() {
     }).unwrap();
     assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
 }
+
+#[test]
+fn two_requested_copies_cannot_mix_different_messages_at_one_position() {
+    let archive = archive();
+    let b = first(4, 4, 1, "b.jsonl", false);
+    archive.import_batch(&first(4, 4, 1, "a.jsonl", false)).unwrap();
+    archive.import_batch(&b).unwrap();
+    let mut revised = first(5, 5, 2, "a.jsonl", false);
+    say(&mut revised, 3, "otherfour");
+    archive.import_batch(&revised).unwrap();
+    let mut c = first(5, 5, 1, "c.jsonl", false);
+    say(&mut c, 3, "otherfour");
+    archive.import_batch(&c).unwrap();
+    let short = first(2, 6, 3, "a.jsonl", false);
+    archive.import_batch(&short).unwrap();
+    archive.import_batch(&b).unwrap();
+    assert!(archive.needs_reading(&c.source.key()).unwrap());
+    let outcome = archive.import_batch(&c).unwrap();
+    assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
+    assert_eq!(archive.diagnostics(&c.source.key()).unwrap()[0].code, "conflicting_sequence");
+    assert!(!archive.needs_reading(&c.source.key()).unwrap());
+    assert_eq!(words(&archive), [1, 1, 1, 1, 0, 0]);
+    assert_eq!(found(&archive, "otherfour"), 0);
+    assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
+}

@@ -335,14 +335,19 @@ impl Archive {
                 verify_replay(tx, batch)?;
                 // Only fill gaps in sessions previously shared with this source. In particular
                 // a reread must not reapply live actions or replace unrelated sessions.
-                let mut restored = 0;
+                let mut tails = Vec::new();
                 if again {
                     for n in &batch.sessions {
-                        if let Some(OtherFile::Restore { common }) = against_other_file(tx, &key, n, true)? {
-                            restore_tail(tx, &key, n, common, true)?;
-                            restored += 1;
+                        match against_other_file(tx, &key, n, true)? {
+                            Some(OtherFile::Restore { common }) => tails.push((n, common)),
+                            Some(OtherFile::Conflict(seq)) => return conflicting_sequence(tx, p, &n.session.id, seq),
+                            _ => {}
                         }
                     }
+                }
+                let restored = tails.len() as u64;
+                for (n, common) in tails {
+                    restore_tail(tx, &key, n, common, true)?;
                 }
                 return Ok(ImportOutcome {
                     applied: restored > 0,
@@ -386,6 +391,9 @@ impl Archive {
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
                 match against_other_file(tx, &key, normalized, again)? {
+                    Some(OtherFile::Conflict(seq)) => {
+                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq);
+                    }
                     Some(OtherFile::Restore { common }) => {
                         restore.insert(normalized.session.id.clone(), common);
                     }
@@ -427,24 +435,7 @@ impl Archive {
                     {
                         continue;
                     }
-                    diagnostic(
-                        tx,
-                        &batch.source.adapter_id,
-                        &ImportDiagnostic {
-                            source_key: key,
-                            code: "conflicting_sequence".into(),
-                            message: format!(
-                                "session {} already has a different accepted message at seq {}; a rebased or conflicting event sequence was refused and accepted data preserved",
-                                normalized.session.id, message.seq
-                            ),
-                            retryable: false,
-                        },
-                    )?;
-                    return Ok(ImportOutcome {
-                        applied: false,
-                        sessions: 0,
-                        reason: Some("conflicting_sequence".into()),
-                    });
+                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq);
                 }
             }
         }
@@ -1607,6 +1598,25 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::ToolCall { name, input, files, .. }
         if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
+fn conflicting_sequence(tx: &Transaction<'_>, source: &SourceProvenance, id: &str, seq: u32) -> Result<ImportOutcome> {
+    diagnostic(
+        tx,
+        &source.adapter_id,
+        &ImportDiagnostic {
+            source_key: source.key(),
+            code: "conflicting_sequence".into(),
+            message: format!(
+                "session {id} already has a different accepted message at seq {seq}; a rebased or conflicting event sequence was refused and accepted data preserved"
+            ),
+            retryable: false,
+        },
+    )?;
+    Ok(ImportOutcome {
+        applied: false,
+        sessions: 0,
+        reason: Some("conflicting_sequence".into()),
+    })
+}
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
     /// With the messages whose picture data the new reading leaves out, as they are without it.
@@ -1614,6 +1624,7 @@ enum OtherFile {
     HasLess,
     /// A known backup can supply only the part beyond the owner's messages.
     Restore { common: usize },
+    Conflict(u32),
 }
 /// Compares a session with what the archive holds of it from another file. `None`: no other file has it, or
 /// the two went different ways, and then neither can stand for the other.
@@ -1653,6 +1664,19 @@ fn against_other_file(
         "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND source_key=?2",
     )?.exists(params![stored.id, key])?;
     if noted || supplied_tail {
+        // Another copy may already have filled a gap. Only skip an identical
+        // message, and check the whole batch before restoring any of it.
+        let mut rows = tx.prepare("SELECT payload FROM messages WHERE session_id=?1 AND restored=1")?;
+        let recovered: Vec<Message> = decode_rows(&mut rows, params![stored.id])?;
+        let positions: HashMap<_, _> = recovered.iter().map(|m| (m.seq, m)).collect();
+        let ids: HashMap<_, _> = recovered.iter().map(|m| (&m.id, m.seq)).collect();
+        for m in &normalized.messages {
+            if positions.get(&m.seq).is_some_and(|old| !same_message(old, m))
+                || ids.get(&m.id).is_some_and(|seq| *seq != m.seq)
+            {
+                return Ok(Some(OtherFile::Conflict(m.seq)));
+            }
+        }
         return Ok(Some(OtherFile::Restore { common: old.min(new) }));
     }
     Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
@@ -1684,7 +1708,7 @@ fn restore_tail(
     }
     let mut add = tx.prepare(
         "INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload,restored)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,1) ON CONFLICT DO NOTHING",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,1) ON CONFLICT(session_id,seq) DO NOTHING",
     )?;
     for m in &copy.messages[common..] {
         add.execute(params![m.id, id, key, generation, m.seq, m.at, serde_json::to_string(m)?])?;
