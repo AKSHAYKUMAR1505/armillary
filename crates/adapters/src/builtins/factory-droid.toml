@@ -16,6 +16,7 @@ name = "Factory Droid"
 vendor = "Factory AI"
 family = "other"
 kind = "cli"
+adapter_version = "0.2.0-unverified"
 homepage = "https://factory.com"
 docs_url = "https://docs.factory.com"
 

@@ -2340,6 +2340,117 @@ mod tests {
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
 
+    /// Armillary 0.1.4 stored the data of a picture in a tool result, which is left out now. The files have not
+    /// changed since, so only the reader's new version says that they have to be read again. Without it the
+    /// archive takes the new reading for a conflict, and refuses a replaced file for good.
+    #[test]
+    fn a_session_with_a_picture_in_a_tool_result_goes_on_after_an_update() {
+        use armillary_model::ContentBlock;
+        const DATA: &str = "PICTUREDATACANARY";
+        for (agent, folder, version_then) in [
+            ("claude-code", ".claude/projects", "1.3.0"),
+            ("factory-droid", ".factory/sessions", "0.1.0-unverified"),
+            ("iflow-cli", ".iflow/projects", "0.2.0-unverified"),
+            ("qoder-cli", ".qoder/projects", "0.2.0-unverified"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().canonicalize().unwrap();
+            let project = home.join(folder).join("app");
+            std::fs::create_dir_all(&project).unwrap();
+            let file = |session: &str| project.join(format!("{session}.jsonl"));
+            let line = |session: &str, n: u32, role: &str, content: serde_json::Value| {
+                let kind = if agent == "factory-droid" { "message" } else { role };
+                let id = format!("{session}-{n}");
+                serde_json::json!({"type": kind, "id": id, "uuid": id, "sessionId": session, "cwd": "/work",
+                    "timestamp": format!("2026-10-12T14:1{n}:00.000Z"), "message": {"role": role, "content": content}})
+                .to_string()
+            };
+            let later = |session: &str| line(session, 4, "user", serde_json::json!(format!("later {session}")));
+            let sessions = ["same", "grown", "replaced", "waited"];
+            for session in sessions {
+                let start = serde_json::json!({"type": "session_start", "id": session, "cwd": "/work"}).to_string();
+                let messages = [
+                    line(session, 1, "user", serde_json::json!("look at the page")),
+                    line(session, 2, "assistant", serde_json::json!([
+                        {"type": "tool_use", "id": "c1", "name": "Screenshot", "input": {}}])),
+                    line(session, 3, "user", serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": [
+                        {"type": "text", "text": "taken"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": DATA}}]}])),
+                ];
+                let start = (agent == "factory-droid").then_some(start);
+                let lines: Vec<String> = start.into_iter().chain(messages).collect();
+                std::fs::write(file(session), lines.join("\n") + "\n").unwrap();
+            }
+
+            let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+            let data = home.join(folder.split('/').next().unwrap());
+            let env = scoped_env(&home);
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            archive.register_agent(&catalogue_agent(&adapter)).unwrap();
+
+            // What 0.1.4 stored.
+            let context = orrery_adapters::engine::SourceContext {
+                store: store_identity(&adapter, &data),
+                approved_roots: vec![data.clone()],
+                installation_id: None,
+                generation: 1,
+                revision: 1,
+            };
+            let mut before = adapter.clone();
+            before.adapter_version = version_then.into();
+            for source in &before.history_sources {
+                for mut batch in AdapterEngine::source_batches(&before, source, &context, &env).unwrap() {
+                    for block in batch.sessions.iter_mut().flat_map(|s| &mut s.messages).flat_map(|m| &mut m.blocks) {
+                        if let ContentBlock::ToolResult { output, .. } = block {
+                            assert!(!output.to_string().contains(DATA), "{agent} stores the picture");
+                            output[1]["source"]["data"] = DATA.into();
+                        }
+                    }
+                    assert!(archive.import_batch(&batch).unwrap().applied);
+                }
+            }
+            let messages = || {
+                let mut all = std::collections::BTreeMap::new();
+                for s in archive.sessions_query(&SessionFilter::default()).unwrap().items {
+                    all.insert(s.native_id.clone().unwrap(), archive.session_messages(&s.id).unwrap());
+                }
+                all
+            };
+            let with_data = || {
+                let stored = messages().into_values().flatten();
+                let stored = stored.filter(|m| serde_json::to_string(m).unwrap().contains(DATA)).count();
+                (stored, archive.search(DATA, &SearchFilter::default()).unwrap().len())
+            };
+            assert_eq!(with_data(), (4, 4), "control: {agent}");
+
+            let targets = [ImportTarget { adapter, data_dirs: vec![data] }];
+            let import = |step: &str| {
+                let importer = Importer::new(archive.clone());
+                importer.run_with_env(&targets, None, &env, &|_| {}).unwrap();
+                let told = archive.recent_diagnostics(100).unwrap();
+                assert!(told.is_empty(), "{agent}, {step}: {told:?}");
+                assert_eq!(with_data(), (0, 0), "{agent}, {step}");
+            };
+            append_record(&file("waited"), &later("waited"));
+            import("the first import after the update");
+            append_record(&file("grown"), &later("grown"));
+            let copy = project.join("copy");
+            let replaced = std::fs::read_to_string(file("replaced")).unwrap();
+            std::fs::write(&copy, format!("{replaced}{}\n", later("replaced"))).unwrap();
+            std::fs::rename(&copy, file("replaced")).unwrap();
+            for step in ["new messages", "nothing new"] {
+                import(step);
+                let counts: Vec<_> = messages().into_iter().map(|(id, m)| (id, m.len())).collect();
+                let expected = [("grown", 4), ("replaced", 4), ("same", 3), ("waited", 4)];
+                assert_eq!(counts, expected.map(|(id, n)| (id.to_string(), n)), "{agent}, {step}");
+                for session in ["grown", "replaced", "waited"] {
+                    let hits = archive.search(&format!("\"later {session}\""), &SearchFilter::default()).unwrap();
+                    assert_eq!(hits.len(), 1, "{agent}, {step}: {session}");
+                }
+            }
+        }
+    }
+
     /// Armillary 0.1.2 left the tool results out of these tasks (reader 1.0.0). The files have not changed
     /// since, so only the reader's new version says that they have to be read again.
     #[test]
