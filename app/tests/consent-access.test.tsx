@@ -305,6 +305,30 @@ describe("Field Guide: oversized files (R2-RC-3)", () => {
     }
   });
 
+  it("combines a burst of file errors and still reads the last notice", async () => {
+    const answers: ((rows: unknown[]) => void)[] = [];
+    core({ consented: true, completed: true }, { import_diagnostics: () => new Promise((resolve) => answers.push(resolve)) });
+    const { FieldGuideView } = await import("../src/views/FieldGuide");
+    render(<FieldGuideView initialAgents={[]} />);
+    await waitFor(() => expect(shim!.listenerCount("import:progress")).toBeGreaterThan(0));
+    await waitFor(() => expect(answers).toHaveLength(1));
+    await act(async () => answers[0]([]));
+    await act(async () => {
+      for (let i = 1; i <= 50; i++) {
+        shim!.emit("import:progress", {
+          agentId: "claude-code", phase: "progress", sessionsImported: 0, sessionsKnown: 50,
+          error: `Skipped, too large: ${i}.jsonl`, projects: [],
+        });
+      }
+    });
+    expect(answers).toHaveLength(2);
+    await act(async () => answers[1]([]));
+    await waitFor(() => expect(answers).toHaveLength(3));
+    const message = "Skipped, too large: 50.jsonl";
+    await act(async () => answers[2]([{ code: "limit", message }]));
+    expect(screen.getByText(message)).toBeInTheDocument();
+  });
+
   it("opens normally when the core has no diagnostics to give", async () => {
     core({ consented: true, completed: true });
     const { FieldGuideView } = await import("../src/views/FieldGuide");

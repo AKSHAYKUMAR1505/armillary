@@ -278,7 +278,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   // Two answers can come in the wrong order, so only that of the newest request counts.
   const readNotices = useCallback(() => {
     const request = ++noticeRequest.current;
-    keptNotices().then(
+    return keptNotices().then(
       (kept) => {
         if (kept && request === noticeRequest.current) setFileNotices(kept);
       },
@@ -290,9 +290,32 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   useEffect(() => {
     let mounted = true;
     let unlisten: (() => void) | undefined;
+    // A run can report many bad files while the same list is still being read.
+    // Keep just one trailing read. A run-end snapshot supersedes both.
+    let reading = false;
+    let pending = false;
+    const readErrors = async () => {
+      if (reading) {
+        pending = true;
+        ++noticeRequest.current;
+        return;
+      }
+      reading = true;
+      do {
+        pending = false;
+        await readNotices();
+      } while (mounted && pending);
+      reading = false;
+    };
     onImportProgress((p) => {
+      if (!mounted) return;
       // The archive has a notice before the event comes, and drops those of files that are repaired or gone.
-      if (p.error || (p.agentId === "" && p.phase === "finished")) readNotices();
+      if (p.agentId === "" && p.phase === "finished") {
+        pending = false;
+        void readNotices();
+      } else if (p.error) {
+        void readErrors();
+      }
       if (p.agentId === "") {
         // Run-level events: the run starts and ends here.
         if (p.phase === "started") {
