@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, useId } from "react";
 import {
   AgentGlyph,
   AGENT_FAMILIES,
+  Button,
   CloseIcon,
   IconButton,
   Kbd,
@@ -108,6 +109,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
   const [agents, setAgents] = useState<Agent[]>([]);
   const [hits, setHits] = useState<SearchResult[]>([]);
   const [searchFailed, setSearchFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [settledQuery, setSettledQuery] = useState<string>("");
   const [resultSet, setResultSet] = useState<number>(0);
@@ -160,7 +162,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Run the search whenever the query or a filter changes.
+  // Retrying uses the same filters and cancels stale replies just like editing the query.
   useEffect(() => {
     let active = true;
 
@@ -201,7 +203,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     return () => {
       active = false;
     };
-  }, [query, selectedAgent, selectedProject, datePreset]);
+  }, [query, selectedAgent, selectedProject, datePreset, retryCount]);
 
   const projectOptions = useProjectRoots();
   const groups = useMemo(() => groupHits(hits), [hits]);
@@ -323,7 +325,14 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
 
       <div className="search-results" aria-busy={loading} ref={listRef}>
         <p className="search-status" role="status" aria-live="polite">
-          {searchFailed ? "Search failed. Please try again." : loading
+          {searchFailed ? (
+            <>
+              Search failed. Please try again.{" "}
+              <Button type="button" size="sm" onClick={() => setRetryCount((count) => count + 1)}>
+                Try again
+              </Button>
+            </>
+          ) : loading
             ? "Searching"
             : hasQuery && hits.length > 0
               ? `${plural(hits.length, "hit", "hits")} in ${plural(groups.length, "session", "sessions")}${
