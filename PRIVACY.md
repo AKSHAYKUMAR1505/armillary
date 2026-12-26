@@ -46,7 +46,7 @@ How it reads, from SPEC.md section 5 and the adapter tests:
 - A small consent file, `firstrun.json`, in the same folder (mode 0600, written atomically): whether you consented, when, whether the first run finished.
 - When the archive does not open and the reason is not clear, Armillary tests whether the disk is full: it writes a 4 MB file, `.space-check-<number>`, into the same folder and removes it right away (`archive_api.rs`, `disk_is_full`). The file holds one repeated byte and nothing of yours. If Armillary is killed in that moment, the file stays: the app does not remove it later, also not with Delete archive and reset. You can delete it by hand.
 - Two settings are kept in the app's web storage (local storage), outside that folder: the theme and the Launchpad's recent launches (agent and project folder names).
-- **The archive keeps its copy.** When an agent deletes or prunes one of its own transcripts, Armillary does not mirror that: the archive keeps its copy of the transcript until you delete the archive (SPEC.md section 4: missing files "never imply deletion"). 0.1.6 has no way to delete a single session from the app.
+- **The archive keeps its copy.** When an agent deletes one of its own transcript files, Armillary does not mirror that: the archive keeps its copy of the transcript until you delete the archive (SPEC.md section 4: missing files "never imply deletion"). A file that the agent writes again without some of its messages is different: those messages can leave the archive too (see the known limits in RELEASE-NOTES.md). 0.1.6 has no way to delete a single session from the app.
 
 ## Removing your data
 
