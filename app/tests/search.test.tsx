@@ -401,7 +401,11 @@ describe("Search View (SPEC 2.7)", () => {
       expect(fireEvent.keyDown(searchBox, { key: "ArrowDown", cancelable: true, [modifier]: true })).toBe(true);
       expect(searchBox).toHaveFocus();
     }
-    const composingDown = new KeyboardEvent("keydown", { key: "ArrowDown", cancelable: true });
+    const composingDown = new KeyboardEvent("keydown", {
+      bubbles: true,
+      key: "ArrowDown",
+      cancelable: true,
+    });
     Object.defineProperty(composingDown, "isComposing", { value: true });
     expect(fireEvent(searchBox, composingDown)).toBe(true);
     expect(searchBox).toHaveFocus();
