@@ -1372,3 +1372,41 @@ fn an_earlier_copy_restores_dropped_messages_in_the_same_import() {
     run();
     assert_eq!(archive.stats().unwrap(), before);
 }
+
+#[test]
+fn codex_keeps_writing_after_a_backup_restores_the_end_of_a_rollout() {
+    let header = r#"{"type":"session_meta","payload":{"id":"shared","cwd":"/work/app"}}"#;
+    let said = |text: &str| format!(r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"{text}"}}}}"#);
+    let lines = ["one", "two", "three", "four", "five"].map(said);
+    let padding = format!(r#"{{"type":"ignored","padding":"{}"}}"#, "x".repeat(500));
+    for (primary, backup) in [("a", "z"), ("z", "a")] {
+        let lab = Lab::empty("codex-cli");
+        let file = |name| format!(".codex/sessions/2026/12/24/rollout-{name}.jsonl");
+        let primary = file(primary);
+        let original = [header, &lines[0], &lines[1], &lines[2], &lines[3], &lines[4]];
+        lab.write(&primary, &original);
+        assert!(lab.import().is_empty());
+        lab.write(&file(backup), &original);
+        assert!(lab.import().is_empty());
+        let session = || lab.archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0);
+        let owner = session().provenance;
+        let mut short = vec![header, &lines[0], &lines[1], &padding, &padding, &padding];
+        lab.write(&primary, &short);
+        assert!(lab.import().is_empty());
+        assert_eq!(lab.sessions(), [("shared".into(), 5, None, None)]);
+        let more = ["freshone", "freshtwo"].map(said);
+        for (i, line) in more.iter().enumerate() {
+            short.push(line);
+            lab.write(&primary, &short);
+            assert_eq!(lab.import(), [""; 0]);
+            let current = session();
+            assert_eq!(current.provenance.key(), owner.key());
+            assert_eq!(current.provenance.generation, owner.generation);
+            let messages = lab.archive.session_messages(&current.id).unwrap();
+            assert!(messages.iter().all(|m| m.native_id.is_none()));
+            assert_eq!(messages.len(), 6 + i);
+            assert_eq!(lab.archive.search("freshone", &Default::default()).unwrap().len(), 1);
+            assert_eq!(lab.archive.search("five", &Default::default()).unwrap().len(), 1);
+        }
+    }
+}

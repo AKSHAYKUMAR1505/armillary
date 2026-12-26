@@ -232,3 +232,274 @@ fn deleting_a_noted_source_clears_its_reread_request() {
     assert_eq!(words(&archive), [1, 1, 0, 0, 0, 0]);
     assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("stale"));
 }
+
+fn continued(n: usize, ids: bool) -> ImportBatch {
+    let mut next = first(n, n + 4, n as u64, "a.jsonl", ids);
+    for i in 2..n {
+        say(&mut next, i, &format!("fresh{}", i + 1));
+        if ids {
+            let m = &mut next.sessions[0].messages[i];
+            let native = format!("new-{}", m.seq);
+            m.id = stable_message_id(&m.session_id, &native);
+            m.native_id = Some(native);
+        }
+    }
+    next
+}
+
+fn check_continuation(ids: bool) {
+    let archive = archive();
+    let b = first(5, 5, 1, "b.jsonl", ids);
+    archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+    archive.import_batch(&b).unwrap();
+    let short = first(2, 6, 2, "a.jsonl", ids);
+    archive.import_batch(&short).unwrap();
+    archive.import_batch(&b).unwrap();
+    assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+    for n in [3, 4] {
+        let next = continued(n, ids);
+        let result = archive.import_batch(&next).unwrap();
+        assert!(result.applied, "{result:?}");
+        let id = &next.sessions[0].session.id;
+        assert_eq!(archive.get_session(id).unwrap().unwrap().provenance, next.source);
+        assert_eq!(archive.source_totals(&next.source.key()).unwrap(), (1, n as u32));
+        assert_eq!(archive.source_totals(&b.source.key()).unwrap(), (1, 5 - n as u32));
+        let mut expected = next.sessions[0].messages.clone();
+        expected.extend_from_slice(&b.sessions[0].messages[n..]);
+        assert_eq!(archive.session_messages(id).unwrap(), expected);
+        assert_eq!(found(&archive, &format!("fresh{n}")), 1);
+        assert_eq!(found(&archive, &format!("canary{n}")), 0);
+        for replay in [&next, &b] {
+            assert_eq!(archive.import_batch(replay).unwrap().reason.as_deref(), Some("replay"));
+        }
+    }
+    // A new file contains the four messages the agent actually wrote, plus a fifth.
+    let mut replacement = continued(5, ids);
+    replacement.source.generation = 2;
+    replacement.source.file_identity = "synthetic:replacement".into();
+    revision(&mut replacement, 1);
+    if !ids {
+        replacement = nameless(replacement);
+    }
+    assert!(archive.import_batch(&replacement).unwrap().applied);
+    assert_eq!(found(&archive, "fresh5"), 1);
+    assert_eq!(found(&archive, "canary5"), 0);
+    assert_eq!(archive.session_messages(&replacement.sessions[0].session.id).unwrap(), replacement.sessions[0].messages);
+    assert_eq!(archive.import_batch(&replacement).unwrap().reason.as_deref(), Some("replay"));
+    assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+}
+
+#[test]
+fn the_short_file_keeps_writing_without_message_ids() {
+    check_continuation(false);
+}
+
+#[test]
+fn the_short_file_keeps_writing_with_message_ids() {
+    check_continuation(true);
+}
+
+#[test]
+fn both_copies_get_shorter_in_either_order() {
+    for ids in [true, false] {
+        for lengths in [(2, 3), (3, 2), (2, 2)] {
+            for backup_first in [true, false] {
+                let archive = archive();
+                let old = first(5, 5, 1, "b.jsonl", ids);
+                archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+                archive.import_batch(&old).unwrap();
+                let a = first(lengths.0, 6, 2, "a.jsonl", ids);
+                let b = first(lengths.1, 6, 2, "b.jsonl", ids);
+                if backup_first {
+                    archive.import_batch(&b).unwrap();
+                }
+                archive.import_batch(&a).unwrap();
+                assert!(archive.needs_reading(&b.source.key()).unwrap());
+                archive.import_batch(&b).unwrap();
+                assert!(!archive.needs_reading(&b.source.key()).unwrap());
+                assert!(!archive.needs_reading(&a.source.key()).unwrap());
+                let id = &a.sessions[0].session.id;
+                let mut expected = a.sessions[0].messages.clone();
+                expected.extend(b.sessions[0].messages.iter().skip(lengths.0).cloned());
+                assert_eq!(archive.session_messages(id).unwrap(), expected);
+                assert_eq!(archive.import_batch(&a).unwrap().reason.as_deref(), Some("replay"));
+                assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_backup_shortened_after_recovery_replaces_only_its_own_tail() {
+    for ids in [true, false] {
+        let archive = archive();
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+        archive.import_batch(&b).unwrap();
+        let a = first(2, 6, 2, "a.jsonl", ids);
+        archive.import_batch(&a).unwrap();
+        archive.import_batch(&b).unwrap();
+        for n in [3, 1] {
+            let backup = first(n, 9 - n, (6 - n) as u64, "b.jsonl", ids);
+            assert!(archive.import_batch(&backup).unwrap().applied);
+            let id = &a.sessions[0].session.id;
+            assert_eq!(archive.get_session(id).unwrap().unwrap().provenance, a.source);
+            assert_eq!(archive.session_messages(id).unwrap().len(), n.max(2));
+            assert_eq!(archive.import_batch(&a).unwrap().reason.as_deref(), Some("replay"));
+            assert_eq!(archive.import_batch(&backup).unwrap().reason.as_deref(), Some("replay"));
+        }
+        assert!(archive.import_batch(&continued(3, ids)).unwrap().applied);
+    }
+}
+
+#[test]
+fn upgrading_after_the_owner_went_on_does_not_retry_a_divergent_backup() {
+    for ids in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("archive.db");
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        let next = continued(3, ids);
+        {
+            let archive = Archive::open(&path).unwrap();
+            archive.register_agent(&agent("test")).unwrap();
+            archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+            archive.import_batch(&b).unwrap();
+            archive.import_batch(&first(2, 6, 2, "a.jsonl", ids)).unwrap();
+            archive.import_batch(&next).unwrap();
+        }
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "DROP TABLE read_again; DROP INDEX idx_restored; ALTER TABLE messages DROP COLUMN restored;"
+        ).unwrap();
+        let archive = Archive::open(&path).unwrap();
+        assert!(archive.needs_reading(&b.source.key()).unwrap());
+        archive.import_batch(&b).unwrap();
+        assert!(!archive.needs_reading(&b.source.key()).unwrap());
+        assert_eq!(archive.session_messages(&next.sessions[0].session.id).unwrap(), next.sessions[0].messages);
+        assert_eq!(archive.import_batch(&next).unwrap().reason.as_deref(), Some("replay"));
+        assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+        assert!(archive.import_batch(&continued(4, ids)).unwrap().applied);
+        assert_eq!(found(&archive, "fresh4"), 1);
+    }
+}
+
+#[test]
+fn dropping_a_middle_message_is_not_a_prefix_rewrite() {
+    for ids in [true, false] {
+        let archive = archive();
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+        archive.import_batch(&b).unwrap();
+        let mut changed = first(5, 6, 2, "a.jsonl", ids);
+        changed.sessions[0].messages.remove(2);
+        changed.sessions[0].session.turns = 2;
+        assert!(archive.import_batch(&changed).unwrap().applied);
+        assert!(!archive.needs_reading(&b.source.key()).unwrap());
+        assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+        assert_eq!(words(&archive), [1, 1, 0, 1, 1, 0]);
+    }
+}
+
+#[test]
+fn a_refused_or_failed_reread_consumes_the_request_only_once() {
+    for failed in [true, false] {
+        let archive = archive();
+        let mut b = first(5, 5, 1, "b.jsonl", false);
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
+        archive.import_batch(&b).unwrap();
+        archive.import_batch(&first(2, 6, 2, "a.jsonl", false)).unwrap();
+        assert!(archive.needs_reading(&b.source.key()).unwrap());
+        let accepted = b.source.clone();
+        if failed {
+            b.read_status = ReadStatus::Failed;
+            assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("incomplete"));
+        } else {
+            b.source.checkpoint.digest = stable_id("checkpoint", &["different"]);
+            revision(&mut b, 1);
+            assert!(matches!(archive.import_batch(&b), Err(ArchiveError::Invalid(_))));
+        }
+        assert!(!archive.needs_reading(&b.source.key()).unwrap());
+        assert_eq!(archive.source_checkpoint(&b.source.key()).unwrap(), Some(accepted));
+        assert_eq!(words(&archive), [1, 1, 0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn a_released_build_can_tombstone_a_noted_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("archive.db");
+    let b = first(5, 5, 1, "b.jsonl", false);
+    {
+        let archive = Archive::open(&path).unwrap();
+        archive.register_agent(&agent("test")).unwrap();
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", false)).unwrap();
+        archive.import_batch(&b).unwrap();
+        archive.import_batch(&first(2, 6, 2, "a.jsonl", false)).unwrap();
+        assert!(archive.needs_reading(&b.source.key()).unwrap());
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM source_sessions WHERE source_key=?1", [b.source.key()]).unwrap();
+    db.execute("UPDATE sources SET tombstoned=1 WHERE source_key=?1", [b.source.key()]).unwrap();
+    drop(db);
+    let archive = Archive::open(&path).unwrap();
+    assert!(!archive.needs_reading(&b.source.key()).unwrap());
+    assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("stale"));
+}
+
+#[test]
+fn restored_rows_do_not_set_the_append_checkpoint() {
+    for ids in [true, false] {
+        let archive = archive();
+        let b = first(5, 5, 1, "b.jsonl", ids);
+        archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
+        archive.import_batch(&b).unwrap();
+        let short = first(2, 6, 2, "a.jsonl", ids);
+        archive.import_batch(&short).unwrap();
+        archive.import_batch(&b).unwrap();
+        let mut append = continued(3, ids);
+        append.mode = ImportMode::Append { from: short.source.checkpoint };
+        append.sessions[0].messages.drain(..2);
+        assert!(archive.import_batch(&append).unwrap().applied);
+        assert_eq!(found(&archive, "fresh3"), 1);
+        assert_eq!(words(&archive), [1, 1, 0, 1, 1, 0]);
+        assert_eq!(archive.import_batch(&append).unwrap().reason.as_deref(), Some("replay"));
+        assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+    }
+}
+
+#[test]
+fn repeated_recovery_counts_each_usage_record_once() {
+    for ids in [true, false] {
+        let counted = |batch: ImportBatch, n: usize| {
+            let mut batch = count(batch, n);
+            if !ids {
+                let s = &mut batch.sessions[0].session;
+                for (i, o) in s.usage.observations.iter_mut().enumerate() {
+                    o.event_id = normalized_usage_id(&s.id, None, &batch.source.key(), 1, i as u32 + 1);
+                }
+            }
+            batch
+        };
+        let archive = archive();
+        let b = counted(first(5, 5, 1, "b.jsonl", ids), 5);
+        archive.import_batch(&counted(first(5, 5, 1, "a.jsonl", ids), 5)).unwrap();
+        archive.import_batch(&b).unwrap();
+        for n in [3, 2] {
+            let a = counted(first(n, 9 - n, (5 - n) as u64, "a.jsonl", ids), n);
+            assert!(archive.import_batch(&a).unwrap().applied);
+            assert!(archive.import_batch(&b).unwrap().applied);
+            assert_eq!(tokens(&archive), 50);
+            assert_eq!(archive.import_batch(&a).unwrap().reason.as_deref(), Some("replay"));
+            assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
+        }
+        let mut next = counted(continued(4, ids), 4);
+        let s = &mut next.sessions[0].session;
+        for o in &mut s.usage.observations[2..] {
+            o.event_id = stable_id("new-usage", &[&o.event_id]);
+            o.input_tokens = Some(7);
+        }
+        s.usage = Usage::from_observations(s.usage.observations.clone()).unwrap();
+        assert!(archive.import_batch(&next).unwrap().applied);
+        assert_eq!(tokens(&archive), 64);
+        assert_eq!(archive.import_batch(&next).unwrap().reason.as_deref(), Some("replay"));
+    }
+}
