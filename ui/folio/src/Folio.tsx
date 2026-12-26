@@ -143,7 +143,9 @@ export function Folio(props: FolioProps) {
     if (pageRef.current) layoutSidenotes(pageRef.current);
   }, []);
 
-  // Only a new anchor moves the view; live content updates must not yank the reader back.
+  // Remember where a plain page landed until the reader scrolls away. A much
+  // denser later page can switch to windowing and change the row offsets.
+  const plainHit = useRef<{ row: number; top: number } | null>(null);
   const { anchorSeq, anchorPart } = props;
   const partKind = anchorPart?.kind;
   const partIndex = anchorPart?.index;
@@ -151,6 +153,7 @@ export function Folio(props: FolioProps) {
   const latest = useRef({ plan, enabled, list });
   latest.current = { plan, enabled, list };
   useLayoutEffect(() => {
+    plainHit.current = null;
     if (anchorSeq == null) return;
     const { plan: current, enabled: windowed, list: virtualList } = latest.current;
     const note = partKind === "note" && partIndex !== undefined ? current.marginalia[partIndex] : undefined;
@@ -165,6 +168,14 @@ export function Folio(props: FolioProps) {
     if (windowed) virtualList.scrollToIndex(row);
     setJump({ row, passes: 0, top: null });
   }, [anchorSeq, partKind, partIndex]);
+
+  useLayoutEffect(() => {
+    if (!enabled || !plainHit.current) return;
+    const { row } = plainHit.current;
+    plainHit.current = null;
+    latest.current.list.scrollToIndex(row);
+    setJump({ row, passes: 0, top: null });
+  }, [enabled]);
 
   const jumpToMatch = (index: number) => {
     const total = find.matches.length;
@@ -236,9 +247,10 @@ export function Folio(props: FolioProps) {
         ? node.querySelector("[data-folio-body]")?.children[partIndex]
         : null;
     (target ?? node).scrollIntoView?.({ block: "start" });
-    const reached = enabled ? list.readScroll() : null;
+    const reached = list.readScroll();
+    if (!enabled) plainHit.current = { row, top: reached };
     // Browsers round the position, so a step of one pixel is no move.
-    const moved = reached !== null && (top === null || Math.abs(reached - top) > 1);
+    const moved = top === null || Math.abs(reached - top) > 1;
     setJump(again && moved ? { row, passes: passes + 1, top: reached } : null);
   }, [jump, enabled, list, renderedOffset, partKind, partIndex, plan.marginalia]);
 
@@ -334,6 +346,9 @@ export function Folio(props: FolioProps) {
       <div
         className="folio-scroll"
         ref={list.scrollRef}
+        onScroll={(event) => {
+          if (plainHit.current && event.currentTarget.scrollTop !== plainHit.current.top) plainHit.current = null;
+        }}
         data-folio-scroll="true"
         data-total-blocks={plan.blocks.length}
         style={height ? { height } : undefined}
