@@ -156,7 +156,14 @@ pub struct KnownAgentConfig {
     pub history_patterns: Vec<String>,
 }
 
+struct PreviousClaim {
+    started_at: i64,
+    session_id: String,
+    newest_write: i64,
+}
+
 pub struct LiveDetector {
+    previous_claims: HashMap<u32, PreviousClaim>,
     pub config: LiveDetectorConfig,
     pub scanner: Box<dyn ProcessScanner>,
     pub state_tracker: HashMap<String, (LiveState, i64)>,
@@ -173,6 +180,7 @@ impl LiveDetector {
             config,
             scanner,
             state_tracker: HashMap::new(),
+            previous_claims: HashMap::new(),
             known_agents: Vec::new(),
             rate_limiter: RateLimiter::new(min_interval),
             process_scan: true,
@@ -228,6 +236,7 @@ impl LiveDetector {
 
         let mut results = Vec::new();
         let mut next_tracker = HashMap::new();
+        let mut next_claims = HashMap::new();
         let mut seen_sessions = HashMap::new();
         // A process is evidence for at most one session across all agents.
         let mut claimed_pids: HashSet<u32> = HashSet::new();
@@ -242,6 +251,7 @@ impl LiveDetector {
 
             let mut sessions = Vec::new();
             let mut claims = Vec::new();
+            let mut newest_write = HashMap::new();
             for (index, (file_path, mtime_ms)) in files.into_iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     return None;
@@ -277,6 +287,11 @@ impl LiveDetector {
                 } else {
                     let depth = normalize_path_str(project_root.as_deref().unwrap_or_default())
                         .split(['/', '\\']).count();
+                    // Files arrive newest first. A change in the most recent matching
+                    // write is fresh evidence for assigning this process.
+                    for p in &candidates {
+                        newest_write.entry(p.pid).or_insert(mtime_ms);
+                    }
                     claims.push((std::cmp::Reverse(depth), session, candidates));
                 }
             }
@@ -292,19 +307,32 @@ impl LiveDetector {
                     if stop.load(Ordering::SeqCst) {
                         return None;
                     }
-                    let (_, _, mtime_ms, _, _) = session;
+                    let (_, _, mtime_ms, ref session_id, _) = session;
                     let process = candidates.iter().copied()
                         .filter(|p| !claimed_pids.contains(&p.pid))
                         // Process starts have whole seconds. A two-second filesystem clock
                         // can round a write down to the second before that start.
-                        .filter(|p| allow_resume || p.started_at.is_none_or(|start|
-                            start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1))
+                        .filter(|p| allow_resume || p.started_at.is_none_or(|start| {
+                            start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1
+                                // If the parent process exits, its unchanged transcript
+                                // must not take the process we saw resume in the child.
+                                || self.previous_claims.get(&p.pid).is_some_and(|old|
+                                    old.started_at == start && old.session_id == *session_id
+                                        && old.newest_write == newest_write[&p.pid])
+                        }))
                         .min_by_key(|p| (
                             p.cwd.as_ref().map(|cwd| cwd.components().count()),
                             std::cmp::Reverse(p.started_at),
                         ));
                     if let Some(p) = process {
                         claimed_pids.insert(p.pid);
+                        if let Some(started_at) = p.started_at {
+                            next_claims.insert(p.pid, PreviousClaim {
+                                started_at,
+                                session_id: session_id.clone(),
+                                newest_write: newest_write[&p.pid],
+                            });
+                        }
                         sessions.push((session, Some(p)));
                     } else if !allow_resume && candidates.iter().any(|p| !claimed_pids.contains(&p.pid)) {
                         deferred.push((depth, session, candidates));
@@ -425,6 +453,7 @@ impl LiveDetector {
         }
         // Only consecutive observations count toward the same wait.
         self.state_tracker = next_tracker;
+        self.previous_claims = next_claims;
         Some(results)
     }
 
@@ -2435,6 +2464,54 @@ mod tests {
         assert_eq!(list[0].process.as_ref().unwrap().pid, 12);
         assert_eq!(list[1].session_id, expected_session_id(&detector, &child, "inner"));
         assert_eq!(list[1].process.as_ref().unwrap().pid, 11);
+    }
+
+    #[test]
+    fn resumed_inner_session_keeps_its_lone_process_when_the_parent_exits() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                                         now - Duration::from_secs(2000));
+        let inner = started_process(11, "/proj/sub", now - Duration::from_secs(5));
+        let parent = started_process(12, "/proj", now - Duration::from_secs(60));
+        let mut detector = claim_detector(dir.path(), vec![inner.clone(), parent]);
+        let id = expected_session_id(&detector, &child, "inner");
+        let first = detector.scan(ms(now));
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1].session_id, id);
+        assert_eq!(first[1].process.as_ref().unwrap().pid, 11);
+
+        // Nothing else changed. The parent's last write still looks recent.
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![inner]));
+        for seconds in [2, 4] {
+            let list = detector.scan(ms(now) + seconds * 1000);
+            assert_eq!(list.len(), 1, "{list:?}");
+            assert_eq!(list[0].session_id, id, "{list:?}");
+            assert_eq!(list[0].state, LiveState::Waiting);
+            assert_eq!(list[0].since, first[1].since);
+        }
+
+        // A different process can reuse a PID. The stale child has no claim on it.
+        let replacement = started_process(11, "/proj/sub", now - Duration::from_secs(1));
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![replacement]));
+        let list = detector.scan(ms(now) + 6000);
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
+    }
+
+    #[test]
+    fn a_new_parent_write_supersedes_a_guessed_resume() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                             now - Duration::from_secs(2000));
+        let mut detector = claim_detector(dir.path(), vec![started_process(11, "/proj/sub", now)]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Waiting);
+        let next = now + Duration::from_secs(2);
+        let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, next);
+        let list = detector.scan(ms(next));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
     }
 
     #[test]
