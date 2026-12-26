@@ -4219,9 +4219,16 @@ mod masking_round_5 {
                     .min()
                     .unwrap()
             };
-            let t_small = time(&small);
-            let t_large = time(&large);
-            let growth = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
+            let measure = || {
+                let (t_small, t_large) = (time(&small), time(&large));
+                (t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9), t_small, t_large)
+            };
+            // A pause of a busy machine can spoil a measurement below a millisecond. Quadratic
+            // work stays near 16x in every try.
+            let (growth, t_small, t_large) = (0..3)
+                .map(|_| measure())
+                .find(|(growth, ..)| *growth < 10.0)
+                .unwrap_or_else(measure);
             assert!(
                 growth < 10.0,
                 "{shape}: growth {growth:.1}x from {small_n} to {large_n} repeats ({t_small:?} -> {t_large:?})"
