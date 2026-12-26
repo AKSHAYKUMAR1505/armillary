@@ -12,7 +12,7 @@ type Load =
   | { status: "empty" }
   | { status: "missing" }
   | { status: "error"; message: string }
-  | { status: "ready"; session: Session; messages: Message[]; total: number; complete: boolean };
+  | { status: "ready"; session: Session; messages: Message[]; total: number; finished: boolean };
 
 function useDocumentTheme(): "dark" | "light" {
   const read = () =>
@@ -58,11 +58,11 @@ export const FolioView: React.FC = () => {
       const opened = session;
       const result = await loadSessionMessages(opened.id, {
         onPage: (soFar, total) => {
-          if (active) setLoad({ status: "ready", session: opened, messages: soFar, total, complete: soFar.length >= total });
+          if (active) setLoad({ status: "ready", session: opened, messages: soFar, total, finished: soFar.length >= total });
         },
       });
       if (active) {
-        setLoad({ status: "ready", session: opened, messages: result.messages, total: result.total, complete: true });
+        setLoad({ status: "ready", session: opened, messages: result.messages, total: result.total, finished: true });
       }
     })().catch((err: unknown) => {
       if (active) setLoad({ status: "error", message: err instanceof Error ? err.message : String(err) });
@@ -92,10 +92,11 @@ export const FolioView: React.FC = () => {
   }, [load, folioTarget]);
 
   // With an anchor, wait until its message has arrived so the reader opens exactly there.
-  const showFolio =
-    load.status === "ready" &&
-    folio !== null &&
-    (anchorSeq === null || load.complete || load.messages.some((m) => m.seq >= anchorSeq));
+  const partial = load.status === "ready" && load.finished && load.messages.length < load.total;
+  const missingAnchor = partial && folioTarget?.anchor != null &&
+    (anchorSeq === null || !load.messages.some((m) => m.seq === anchorSeq));
+  const showFolio = load.status === "ready" &&
+    (anchorSeq === null || load.finished || load.messages.some((m) => m.seq >= anchorSeq));
 
   return (
     <section className="folio-view" aria-label="Folio" data-data-mode={mode} data-folio-state={load.status}>
@@ -125,11 +126,17 @@ export const FolioView: React.FC = () => {
           messages={folio.messages}
           toolCalls={folio.toolCalls}
           theme={theme}
-          anchorSeq={anchorSeq}
+          anchorSeq={missingAnchor ? null : anchorSeq}
           eyebrow="Folio"
         />
       )}
-      {load.status === "ready" && !load.complete && (
+      {load.status === "ready" && partial && (
+        <p role="status">
+          {`Showing only the first ${load.messages.length} of ${load.total} messages.`}
+          {missingAnchor && " The requested message is not shown."}
+        </p>
+      )}
+      {load.status === "ready" && !load.finished && (
         <p className="folio-view__progress" aria-live="polite">
           {`Loaded ${load.messages.length} of ${load.total} messages`}
         </p>
