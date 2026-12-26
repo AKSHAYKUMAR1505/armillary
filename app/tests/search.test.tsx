@@ -191,6 +191,7 @@ describe("Search View (SPEC 2.7)", () => {
     }));
     await userEvent.click(await retry());
     expect(screen.getByText("Searching")).toBeInTheDocument();
+    expect(box).toHaveFocus();
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
     expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
     await userEvent.clear(box);

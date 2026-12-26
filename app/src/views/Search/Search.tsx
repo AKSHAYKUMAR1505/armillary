@@ -162,7 +162,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Retrying uses the same filters and cancels stale replies just like editing the query.
+  // Runs when the query or a filter changes, and again on Try again. A late reply to an older run is ignored.
   useEffect(() => {
     let active = true;
 
@@ -204,6 +204,12 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
       active = false;
     };
   }, [query, selectedAgent, selectedProject, datePreset, retryCount]);
+
+  // The button goes away while the search runs, so the focus moves to the box and is not lost.
+  const retrySearch = () => {
+    searchInputRef.current?.focus();
+    setRetryCount((count) => count + 1);
+  };
 
   const projectOptions = useProjectRoots();
   const groups = useMemo(() => groupHits(hits), [hits]);
@@ -328,7 +334,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
           {searchFailed ? (
             <>
               Search failed. Please try again.{" "}
-              <Button type="button" size="sm" onClick={() => setRetryCount((count) => count + 1)}>
+              <Button type="button" size="sm" onClick={retrySearch}>
                 Try again
               </Button>
             </>
