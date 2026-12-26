@@ -531,3 +531,35 @@ fn a_backup_from_another_importer_cannot_erase_an_earlier_generations_counts() {
     assert!(archive.import_batch(&a(3, 7, 2, 3, 2)).unwrap().applied);
     assert_eq!(tokens(&archive), 50);
 }
+
+fn cumulative(mut b: ImportBatch) -> ImportBatch {
+    let s = &mut b.sessions[0];
+    let observations = s.messages.iter().map(|m| UsageObservation {
+        event_id: normalized_usage_id(&s.session.id, None, &b.source.key(), b.source.generation, m.seq),
+        semantics: UsageSemantics::Cumulative,
+        input_tokens: Some(10 * u64::from(m.seq)),
+        output_tokens: Some(u64::from(m.seq)),
+        at: m.at,
+    });
+    s.session.usage = Usage::from_observations(observations.collect()).unwrap();
+    b
+}
+
+#[test]
+fn two_copies_with_running_totals_allow_the_owner_to_replay() {
+    let archive = archive();
+    let a = cumulative(first(5, 5, 1, "a.jsonl", false));
+    let b = cumulative(first(5, 5, 1, "b.jsonl", false));
+    let c = cumulative(first(5, 5, 1, "c.jsonl", false));
+    let short = cumulative(first(2, 6, 2, "a.jsonl", false));
+    for reading in [&a, &b, &c, &short, &b, &c] {
+        assert!(archive.import_batch(reading).unwrap().applied);
+    }
+    for _ in 0..2 {
+        assert_eq!(archive.import_batch(&short).unwrap().reason.as_deref(), Some("replay"));
+        let session = archive.get_session(&a.sessions[0].session.id).unwrap().unwrap();
+        assert_eq!(session.usage.observations.len(), 5);
+        assert_eq!(session.usage.input_tokens, Some(50));
+        assert_eq!(session.usage.output_tokens, Some(5));
+    }
+}

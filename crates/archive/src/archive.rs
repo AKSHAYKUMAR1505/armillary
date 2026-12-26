@@ -1693,7 +1693,9 @@ fn restore_tail(
             return finish_session(tx, &mut owner);
         }
         if kept.adapter_version == earlier.adapter_version {
-            earlier.observations = merge_usage(&kept.observations, &earlier.observations);
+            // Keep the ids already in the owner's usage when another copy reports
+            // the same counts. A replay merges this row with the owner alone.
+            earlier.observations = merge_usage(&earlier.observations, &kept.observations);
         }
     }
     owner.usage = earlier.with(&owner)?;
