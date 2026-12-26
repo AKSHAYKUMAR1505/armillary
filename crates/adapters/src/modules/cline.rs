@@ -9,7 +9,7 @@
 use super::shared::{
     build_session, extract_files_from_value, extract_text_from_content, fold_digest, make_batch,
     make_provenance, open_sqlite_snapshot, parse_timestamp_val, read_json_file,
-    tool_result_from_block,
+    apply_task_ui_messages, task_api_messages, tool_result_from_block,
 };
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
@@ -363,65 +363,7 @@ fn parse_task_dir(
                 primary_file = Some(api_path);
             }
             if let Some(arr) = api_val.as_array() {
-                for item in arr {
-                    let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-                    let content = item.get("content").unwrap_or(&Value::Null);
-                    let text = extract_text_from_content(content);
-
-                    let mut blocks = Vec::new();
-                    if !text.is_empty() {
-                        blocks.push(ContentBlock::Text { text });
-                    }
-
-                    if let Some(arr) = content.as_array() {
-                        for b in arr {
-                            let kind = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if kind == "tool_use" || kind == "tool-call" {
-                                let name = b
-                                    .get("name")
-                                    .or_else(|| b.get("toolName"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("unknown")
-                                    .to_string();
-                                let input_val = b
-                                    .get("input")
-                                    .or_else(|| b.get("args"))
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                let files = extract_files_from_value(&input_val);
-                                let call_id = b
-                                    .get("id")
-                                    .or_else(|| b.get("tool_use_id"))
-                                    .or_else(|| b.get("call_id"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("call_1")
-                                    .to_string();
-
-                                blocks.push(ContentBlock::ToolCall {
-                                    call_id: call_id.clone(),
-                                    native_id: Some(call_id),
-                                    name,
-                                    input: input_val,
-                                    files,
-                                });
-                            } else if kind == "tool_result" {
-                                blocks.push(tool_result_from_block(b));
-                            }
-                        }
-                    }
-
-                    if !blocks.is_empty() {
-                        messages.push(Message {
-                            id: String::new(),
-                            session_id: String::new(),
-                            native_id: None,
-                            seq: 0,
-                            role: role.to_string(),
-                            at: started_at,
-                            blocks,
-                        });
-                    }
-                }
+                messages = task_api_messages(arr, started_at);
             }
         }
     }
@@ -434,65 +376,7 @@ fn parse_task_dir(
                 primary_file = Some(ui_path);
             }
             if let Some(arr) = ui_val.as_array() {
-                let mut ui_msgs = Vec::new();
-                for (idx, item) in arr.iter().enumerate() {
-                    let ts = item.get("ts").and_then(parse_timestamp_val);
-                    if started_at.is_none() && ts.is_some() {
-                        started_at = ts;
-                    }
-                    if ts.is_some() {
-                        ended_at = ts;
-                    }
-
-                    let msg_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let say = item.get("say").and_then(|v| v.as_str()).unwrap_or("");
-                    let _ask = item.get("ask").and_then(|v| v.as_str()).unwrap_or("");
-
-                    let text = item
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-
-                    if !text.is_empty()
-                        && (say == "text"
-                            || (msg_type == "say"
-                                && say != "tool"
-                                && !say.starts_with("api_req_")))
-                    {
-                        let role = if idx == 0 || msg_type == "ask" {
-                            "user"
-                        } else {
-                            "assistant"
-                        };
-                        ui_msgs.push(Message {
-                            id: String::new(),
-                            session_id: String::new(),
-                            native_id: None,
-                            seq: 0,
-                            role: role.to_string(),
-                            at: ts,
-                            blocks: vec![ContentBlock::Text { text }],
-                        });
-                    }
-                }
-
-                if messages.is_empty() {
-                    messages = ui_msgs;
-                } else {
-                    let ts_list: Vec<Option<i64>> = arr
-                        .iter()
-                        .filter_map(|m| m.get("ts").and_then(parse_timestamp_val).map(Some))
-                        .collect();
-                    for (i, msg) in messages.iter_mut().enumerate() {
-                        if msg.at.is_none() || msg.at == started_at {
-                            if let Some(&Some(ts)) = ts_list.get(i) {
-                                msg.at = Some(ts);
-                            }
-                        }
-                    }
-                }
+                apply_task_ui_messages(arr, &mut messages, &mut started_at, &mut ended_at);
             }
         }
     }
