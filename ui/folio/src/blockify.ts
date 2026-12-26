@@ -176,7 +176,7 @@ function noteKindFor(call: ToolCall): MarginalNote["kind"] {
   return "tool";
 }
 
-function toNote(call: ToolCall): MarginalNote {
+function toNote(call: ToolCall, index: number): MarginalNote {
   const error = call.error ?? (call.status === "error" ? call.result_summary : null);
   const plan =
     call.items && call.items.length > 0
@@ -191,7 +191,7 @@ function toNote(call: ToolCall): MarginalNote {
         : null;
 
   const note: MarginalNote = {
-    id: `note-${call.seq}`,
+    id: `note-${call.seq}-${index}`,
     seq: call.seq,
     kind: noteKindFor(call),
     tool: call.name,

@@ -541,7 +541,7 @@ fn read_bare_name(chars: &[char], cursor: &mut usize) -> String {
     name
 }
 
-fn push_unique(list: &mut Vec<String>, value: String) {
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, value: T) {
     if !list.contains(&value) {
         list.push(value);
     }
@@ -2575,7 +2575,7 @@ fn build_matrix(agents: &[AgentConfig]) -> Vec<ServerPresence> {
         .map(|name| {
             let mut present_in: Vec<String> = Vec::new();
             let mut missing_from: Vec<String> = Vec::new();
-            let mut signatures: Vec<String> = Vec::new();
+            let mut signatures = Vec::new();
             for agent in agents {
                 let entries: Vec<&McpServer> = agent
                     .servers
@@ -2588,12 +2588,11 @@ fn build_matrix(agents: &[AgentConfig]) -> Vec<ServerPresence> {
                 }
                 present_in.push(agent.agent.clone());
                 for server in entries {
-                    let signature = format!(
-                        "{:?}|{}|{}|{}",
+                    let signature = (
                         server.transport,
-                        server.command.clone().unwrap_or_default(),
-                        server.args.join(" "),
-                        server.url.clone().unwrap_or_default()
+                        server.command.as_deref().unwrap_or_default(),
+                        &server.args,
+                        server.url.as_deref().unwrap_or_default(),
                     );
                     push_unique(&mut signatures, signature);
                 }
@@ -3375,6 +3374,17 @@ mod tests {
     }
 
     // -- difference highlighting -------------------------------------------
+
+    #[test]
+    fn server_matrix_keeps_argument_boundaries() {
+        let mut a = scan_all().agents.into_iter().find(|a| !a.servers.is_empty()).unwrap();
+        a.servers.truncate(1);
+        a.servers[0].args = vec!["one two".into()];
+        let mut b = a.clone();
+        b.agent = "other".into();
+        b.servers[0].args = vec!["one".into(), "two".into()];
+        assert_eq!(build_matrix(&[a, b])[0].definitions, 2);
+    }
 
     #[test]
     fn server_matrix_marks_what_differs_between_agents() {
@@ -4187,7 +4197,7 @@ mod masking_round_5 {
     fn long_lines_are_masked_in_linear_time() {
         // A rules file is masked whole before its preview is cut, so one long line must not hang.
         // This test catches quadratic blowups (one input once took 346 s), not machine speed: for
-        // each shape it times n and 4n in the same run (best of two each) and requires clearly
+        // each shape it times n and 4n in the same run (the best of several each) and requires clearly
         // sub-quadratic growth, with a generous absolute limit only as a net. The 4n size is the
         // size this test always used.
         fn build(shape: &str, n: usize) -> String {
@@ -4208,16 +4218,18 @@ mod masking_round_5 {
         ] {
             let small = build(shape, small_n);
             let large = build(shape, large_n);
+            let once = |text: &str| {
+                let started = std::time::Instant::now();
+                assert!(!mask_preview(text).0.contains("canarypw"));
+                assert!(!mask_arg_value(text).0.contains("canarypw"));
+                started.elapsed()
+            };
+            // A busy machine only ever adds time, and a pause can be longer than a whole short run:
+            // short runs are repeated more often, and the best one counts.
             let time = |text: &str| {
-                (0..2)
-                    .map(|_| {
-                        let started = std::time::Instant::now();
-                        assert!(!mask_preview(text).0.contains("canarypw"));
-                        assert!(!mask_arg_value(text).0.contains("canarypw"));
-                        started.elapsed()
-                    })
-                    .min()
-                    .unwrap()
+                let first = once(text);
+                let more = if first < std::time::Duration::from_millis(20) { 30 } else { 1 };
+                (0..more).map(|_| once(text)).fold(first, std::time::Duration::min)
             };
             let t_small = time(&small);
             let t_large = time(&large);

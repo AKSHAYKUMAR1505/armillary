@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import {
   AgentGlyph,
   Button,
@@ -206,6 +206,17 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** The diagnostics about history files that this view shows; their messages are plain words. */
+const FILE_NOTICES = ["limit", "damaged_line", "left_out"];
+
+/** The file notices the archive has now, newest last, at most five; null when the core has no list. */
+async function keptNotices(): Promise<string[] | null> {
+  const items = await importDiagnostics(null);
+  if (!Array.isArray(items)) return null;
+  const texts = items.filter((d) => d && FILE_NOTICES.includes(d.code)).map((d) => d.message);
+  return [...new Set(texts)].slice(0, 5).reverse();
+}
+
 export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents }) => {
   const displayPath = useDisplayPath();
   const [agents, setAgents] = useState<AgentModel[]>(initialAgents || []);
@@ -221,8 +232,9 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  // Files the importer refused for size (R2-RC-3), newest last, at most five.
-  const [skippedTooLarge, setSkippedTooLarge] = useState<string[]>([]);
+  // Files the importer refused for size (R2-RC-3) or that have damage, newest last, at most five.
+  const [fileNotices, setFileNotices] = useState<string[]>([]);
+  const noticeRequest = useRef(0);
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -263,14 +275,46 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
     };
   }, [initialAgents]);
 
+  // Two answers can come in the wrong order, so only that of the newest request counts.
+  const readNotices = useCallback(() => {
+    const request = ++noticeRequest.current;
+    return keptNotices().then(
+      (kept) => {
+        if (kept && request === noticeRequest.current) setFileNotices(kept);
+      },
+      () => {},
+    );
+  }, []);
+
   // Listen to import:progress events from the background importer or watcher
   useEffect(() => {
     let mounted = true;
     let unlisten: (() => void) | undefined;
+    // A run can report many bad files while the same list is still being read.
+    // Keep just one trailing read. A run-end snapshot supersedes both.
+    let reading = false;
+    let pending = false;
+    const readErrors = async () => {
+      if (reading) {
+        pending = true;
+        ++noticeRequest.current;
+        return;
+      }
+      reading = true;
+      do {
+        pending = false;
+        await readNotices();
+      } while (mounted && pending);
+      reading = false;
+    };
     onImportProgress((p) => {
-      const skipped = p.error;
-      if (skipped && skipped.startsWith("Skipped, too large")) {
-        setSkippedTooLarge((prev) => (prev.includes(skipped) ? prev : [...prev, skipped].slice(-5)));
+      if (!mounted) return;
+      // The archive has a notice before the event comes, and drops those of files that are repaired or gone.
+      if (p.agentId === "" && p.phase === "finished") {
+        pending = false;
+        void readNotices();
+      } else if (p.error) {
+        void readErrors();
       }
       if (p.agentId === "") {
         // Run-level events: the run starts and ends here.
@@ -303,33 +347,13 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
       mounted = false;
       unlisten?.();
     };
-  }, []);
+  }, [readNotices]);
 
   // P2-2: the launch import and the first-run import run while this view is closed, so read the
-  // skips the archive kept (newest first) once when it opens.
+  // notices the archive kept once when it opens.
   useEffect(() => {
-    if (!isCoreAvailable()) return;
-    let mounted = true;
-    importDiagnostics(null).then(
-      (items) => {
-        if (!mounted || !Array.isArray(items)) return;
-        const kept: string[] = [];
-        for (const d of items) {
-          const text = d && d.code === "limit" ? d.message : null;
-          if (text && text.startsWith("Skipped, too large") && !kept.includes(text)) kept.push(text);
-        }
-        if (kept.length === 0) return;
-        setSkippedTooLarge((prev) => {
-          const merged = [...kept.slice(0, 5).reverse(), ...prev.filter((n) => !kept.includes(n))];
-          return merged.slice(-5);
-        });
-      },
-      () => {},
-    );
-    return () => {
-      mounted = false;
-    };
-  }, []);
+    if (isCoreAvailable()) readNotices();
+  }, [readNotices]);
 
   // Global keyboard shortcut '/' to focus the quick filter
   useEffect(() => {
@@ -554,7 +578,7 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
           </Mark>
         </p>
       )}
-      {skippedTooLarge.map((note) => (
+      {fileNotices.map((note) => (
         <p key={note} role="status" className="fg-notice">
           <Mark tone="gilt" shape="diamond">
             {note}

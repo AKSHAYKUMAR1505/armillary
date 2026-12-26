@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Fragment } from "react";
-import type { BlockPlan, FolioBlock, MarginalNote } from "./blockify";
+import type { BlockPlan, MarginalNote } from "./blockify";
 import { parseMarkdown, type Block, type Inline } from "./markdown";
 import { highlight } from "./highlight";
 
@@ -42,7 +42,7 @@ export const keys = {
   unitPrefix: (blockIndex: number) => `k-${blockIndex}`,
   title: (blockIndex: number) => `t-${blockIndex}`,
   note: (name: string, seq: number, part: string, extra = "") => `n-${name}-${seq}-${part}${extra}`,
-  diff: (seq: number, edit: number, line: number) => `d-${seq}-${edit}-${line}`,
+  diff: (seq: number | string, edit: number, line: number) => `d-${seq}-${edit}-${line}`,
 };
 
 function inlineUnits(nodes: Inline[], base: string, blockIndex: number, out: Unit[]): void {
@@ -52,7 +52,7 @@ function inlineUnits(nodes: Inline[], base: string, blockIndex: number, out: Uni
       case "text":
       case "code":
       case "link":
-        out.push({ key, text: node.type === "link" ? node.text : node.text, blockIndex });
+        out.push({ key, text: node.text, blockIndex });
         break;
       case "bold":
       case "italic":
@@ -108,7 +108,7 @@ function noteUnits(note: MarginalNote, blockIndex: number, out: Unit[]): void {
   });
   note.edits.forEach((edit, editIndex) => {
     edit.lines.forEach((line, lineIndex) => {
-      out.push({ key: keys.diff(note.seq, editIndex, lineIndex), text: line.text, blockIndex });
+      out.push({ key: keys.diff(note.id, editIndex, lineIndex), text: line.text, blockIndex });
     });
   });
 }
@@ -142,10 +142,34 @@ function occurrences(text: string, query: string): { start: number; end: number 
   if (!query) return [];
   const needle = query.toLowerCase();
   const haystack = text.toLowerCase();
+  // Lowercasing can expand a character (for example, İ becomes i + combining dot).
+  // Search the whole lowercased string so contextual casing still works, but
+  // translate its UTF-16 offsets back to the original text before slicing.
+  const starts: number[] = [];
+  const ends: number[] = [];
+  if (haystack.length !== text.length) {
+    let offset = 0;
+    for (const char of text) {
+      const length = char.toLowerCase().length;
+      for (let i = 0; i < length; i++) {
+        starts.push(offset + (length === char.length ? i : 0));
+        ends.push(offset + (length === char.length ? i + 1 : char.length));
+      }
+      offset += char.length;
+    }
+  }
+
   const found: { start: number; end: number }[] = [];
   let index = haystack.indexOf(needle);
+  let previousEnd = 0;
   while (index !== -1) {
-    found.push({ start: index, end: index + needle.length });
+    const start = starts[index] ?? index;
+    const end = ends[index + needle.length - 1] ?? index + needle.length;
+    // Two disjoint folded ranges can touch the same original character.
+    if (start >= previousEnd) {
+      found.push({ start, end });
+      previousEnd = end;
+    }
     index = haystack.indexOf(needle, index + needle.length);
   }
   return found;
@@ -197,12 +221,4 @@ export function decorate(key: string, text: string, find: FindState): ReactNode 
   });
   nodes.push(<Fragment key="tail">{text.slice(cursor)}</Fragment>);
   return nodes;
-}
-
-export function blocksWithMatches(find: FindState): Set<number> {
-  return new Set(find.matches.map((match) => match.blockIndex));
-}
-
-export function findTitleOf(block: FolioBlock): string {
-  return block.title ?? "";
 }

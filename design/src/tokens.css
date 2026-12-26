@@ -2,6 +2,9 @@
 
 :root,
 [data-theme="dark"] {
+  /* What the system draws, for example scroll bars that are always shown, follows the theme. */
+  color-scheme: dark;
+
   /* 3.1 Palette - Dark theme (default) */
   --color-ink-0: #0B1220;
   --color-ink-1: #111A2E;
@@ -42,6 +45,8 @@
 [data-theme="light"],
 [data-theme="day-almanac"],
 .theme-day-almanac {
+  color-scheme: light;
+
   /* 3.1 Palette - Light theme ("Day almanac") */
   --color-ink-0: #F3EBDA;
   --color-ink-1: #EADFC8;

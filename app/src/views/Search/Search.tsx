@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, useId } from "react";
 import {
   AgentGlyph,
   AGENT_FAMILIES,
+  Button,
   CloseIcon,
   IconButton,
   Kbd,
@@ -108,6 +109,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
   const [agents, setAgents] = useState<Agent[]>([]);
   const [hits, setHits] = useState<SearchResult[]>([]);
   const [searchFailed, setSearchFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [settledQuery, setSettledQuery] = useState<string>("");
   const [resultSet, setResultSet] = useState<number>(0);
@@ -160,7 +162,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Run the search whenever the query or a filter changes.
+  // Runs when the query or a filter changes, and again on Try again. A late reply to an older run is ignored.
   useEffect(() => {
     let active = true;
 
@@ -201,7 +203,13 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     return () => {
       active = false;
     };
-  }, [query, selectedAgent, selectedProject, datePreset]);
+  }, [query, selectedAgent, selectedProject, datePreset, retryCount]);
+
+  // The button goes away while the search runs, so the focus moves to the box and is not lost.
+  const retrySearch = () => {
+    searchInputRef.current?.focus();
+    setRetryCount((count) => count + 1);
+  };
 
   const projectOptions = useProjectRoots();
   const groups = useMemo(() => groupHits(hits), [hits]);
@@ -323,7 +331,14 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
 
       <div className="search-results" aria-busy={loading} ref={listRef}>
         <p className="search-status" role="status" aria-live="polite">
-          {searchFailed ? "Search failed. Please try again." : loading
+          {searchFailed ? (
+            <>
+              Search failed. Please try again.{" "}
+              <Button type="button" size="sm" onClick={retrySearch}>
+                Try again
+              </Button>
+            </>
+          ) : loading
             ? "Searching"
             : hasQuery && hits.length > 0
               ? `${plural(hits.length, "hit", "hits")} in ${plural(groups.length, "session", "sessions")}${
@@ -351,7 +366,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
           </div>
         )}
 
-        {hasQuery && hits.length > 0 &&
+        {hasQuery && !loading && hits.length > 0 &&
           groups.map((group) => {
             const project = group.projectRoot ? getProjectBasename(group.projectRoot) : null;
             const date = formatSessionDate(group.startedAt);

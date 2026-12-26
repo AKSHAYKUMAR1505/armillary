@@ -362,13 +362,14 @@ fn an_oversized_thread_is_reported_and_the_others_are_read() {
     let home = Home::new();
     let conn = home.open();
     add_thread(&conn, "huge", "acpRegistry", "acpRegistry_devin");
-    conn.execute_batch("BEGIN").unwrap();
-    let text = "x".repeat(5 * MIB);
-    for _ in 0..13 {
-        talk(&conn, "huge", &text);
-    }
-    conn.execute_batch("COMMIT").unwrap();
-    let batches = home.batches();
+    // Keep the database and WAL below the snapshot limit on filesystems without clones.
+    // Only the sum of the two messages should exceed the thread limit.
+    assert_eq!(Limits::default().thread_bytes, (64 * MIB) as u64);
+    let limits = Limits { thread_bytes: 64 * 1024, ..Default::default() };
+    let text = "x".repeat(40 * 1024);
+    talk(&conn, "huge", &text);
+    talk(&conn, "huge", &text);
+    let batches: Vec<_> = parts(&home, limits, &[]).into_iter().flatten().collect();
     let failed: Vec<_> = batches.iter().filter(|b| b.read_status == ReadStatus::Failed).collect();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].source.source_path, "statev2.sqlite#huge");
@@ -674,6 +675,6 @@ fn a_thread_with_too_many_messages_is_reported_alone() {
     let failed: Vec<_> = batches.iter().filter(|b| b.read_status == ReadStatus::Failed).collect();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].source.source_path, "statev2.sqlite#thread-1");
-    assert!(failed[0].diagnostics[0].message.contains("too many"));
+    assert_eq!(failed[0].diagnostics[0].message, "Skipped, too large (over 250,000 records): statev2.sqlite#thread-1");
     assert_eq!(batches.iter().filter(|b| !b.sessions.is_empty()).count(), 2);
 }

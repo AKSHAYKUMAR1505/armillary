@@ -9,13 +9,13 @@
 use super::shared::{
     build_session, extract_files_from_value, extract_text_from_content, fold_digest, make_batch,
     make_provenance, open_sqlite_snapshot, parse_timestamp_val, read_json_file,
-    tool_result_from_block,
+    apply_task_ui_messages, task_api_messages, tool_result_from_block,
 };
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
-use crate::model::{ContentBlock, ImportBatch, Message};
+use crate::model::{ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -120,10 +120,10 @@ pub fn parse_batches(
             if let Ok(db_batches) =
                 parse_sqlite_sessions(adapter, source, context, boundary, root, path)
             {
-                for b in db_batches {
-                    // A Failed batch (R2-RC-4) has no session to de-duplicate on.
-                    let fresh = b.sessions.first().map(|s| seen_ids.insert(s.session.id.clone())).unwrap_or(true);
-                    if fresh {
+                for mut b in db_batches {
+                    // Prefer transcripts over database summaries, even in the same batch.
+                    b.sessions.retain(|s| seen_ids.insert(s.session.id.clone()));
+                    if b.read_status != ReadStatus::Complete || !b.sessions.is_empty() || !b.diagnostics.is_empty() {
                         batches.push(b);
                     }
                 }
@@ -363,65 +363,7 @@ fn parse_task_dir(
                 primary_file = Some(api_path);
             }
             if let Some(arr) = api_val.as_array() {
-                for item in arr {
-                    let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-                    let content = item.get("content").unwrap_or(&Value::Null);
-                    let text = extract_text_from_content(content);
-
-                    let mut blocks = Vec::new();
-                    if !text.is_empty() {
-                        blocks.push(ContentBlock::Text { text });
-                    }
-
-                    if let Some(arr) = content.as_array() {
-                        for b in arr {
-                            let kind = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            if kind == "tool_use" || kind == "tool-call" {
-                                let name = b
-                                    .get("name")
-                                    .or_else(|| b.get("toolName"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("unknown")
-                                    .to_string();
-                                let input_val = b
-                                    .get("input")
-                                    .or_else(|| b.get("args"))
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                let files = extract_files_from_value(&input_val);
-                                let call_id = b
-                                    .get("id")
-                                    .or_else(|| b.get("tool_use_id"))
-                                    .or_else(|| b.get("call_id"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("call_1")
-                                    .to_string();
-
-                                blocks.push(ContentBlock::ToolCall {
-                                    call_id: call_id.clone(),
-                                    native_id: Some(call_id),
-                                    name,
-                                    input: input_val,
-                                    files,
-                                });
-                            } else if kind == "tool_result" {
-                                blocks.push(tool_result_from_block(b));
-                            }
-                        }
-                    }
-
-                    if !blocks.is_empty() {
-                        messages.push(Message {
-                            id: String::new(),
-                            session_id: String::new(),
-                            native_id: None,
-                            seq: 0,
-                            role: role.to_string(),
-                            at: started_at,
-                            blocks,
-                        });
-                    }
-                }
+                messages = task_api_messages(arr, started_at);
             }
         }
     }
@@ -434,65 +376,7 @@ fn parse_task_dir(
                 primary_file = Some(ui_path);
             }
             if let Some(arr) = ui_val.as_array() {
-                let mut ui_msgs = Vec::new();
-                for (idx, item) in arr.iter().enumerate() {
-                    let ts = item.get("ts").and_then(parse_timestamp_val);
-                    if started_at.is_none() && ts.is_some() {
-                        started_at = ts;
-                    }
-                    if ts.is_some() {
-                        ended_at = ts;
-                    }
-
-                    let msg_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let say = item.get("say").and_then(|v| v.as_str()).unwrap_or("");
-                    let _ask = item.get("ask").and_then(|v| v.as_str()).unwrap_or("");
-
-                    let text = item
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-
-                    if !text.is_empty()
-                        && (say == "text"
-                            || (msg_type == "say"
-                                && say != "tool"
-                                && !say.starts_with("api_req_")))
-                    {
-                        let role = if idx == 0 || msg_type == "ask" {
-                            "user"
-                        } else {
-                            "assistant"
-                        };
-                        ui_msgs.push(Message {
-                            id: String::new(),
-                            session_id: String::new(),
-                            native_id: None,
-                            seq: 0,
-                            role: role.to_string(),
-                            at: ts,
-                            blocks: vec![ContentBlock::Text { text }],
-                        });
-                    }
-                }
-
-                if messages.is_empty() {
-                    messages = ui_msgs;
-                } else {
-                    let ts_list: Vec<Option<i64>> = arr
-                        .iter()
-                        .filter_map(|m| m.get("ts").and_then(parse_timestamp_val).map(Some))
-                        .collect();
-                    for (i, msg) in messages.iter_mut().enumerate() {
-                        if msg.at.is_none() || msg.at == started_at {
-                            if let Some(&Some(ts)) = ts_list.get(i) {
-                                msg.at = Some(ts);
-                            }
-                        }
-                    }
-                }
+                apply_task_ui_messages(arr, &mut messages, &mut started_at, &mut ended_at);
             }
         }
     }
@@ -599,27 +483,25 @@ fn parse_sqlite_sessions(
         .to_string_lossy()
         .replace('\\', "/");
 
-    let mut batches = Vec::new();
-    for row in rows.flatten() {
-        let (raw_id, cwd, prompt, started_str, ended_str, model) = row;
+    // All rows share the database checkpoint. A second batch at that checkpoint
+    // would be a replay, which cannot add a session.
+    let provenance = make_provenance(context, adapter, source, &rel_path, safe_db.offset, 1, &safe_db.digest);
+    let mut sessions = Vec::new();
+    let mut unreadable = 0;
+    for row in rows {
+        // The archive refuses a whole batch for one session without an id.
+        let Some((raw_id, cwd, prompt, started_str, ended_str, model)) = row.ok().filter(|r| !r.0.is_empty()) else {
+            unreadable += 1;
+            continue;
+        };
         let started_at = started_str
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|d| d.timestamp_millis()));
         let ended_at = ended_str
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|d| d.timestamp_millis()));
 
-        let provenance = make_provenance(
-            context,
-            adapter,
-            source,
-            &rel_path,
-            safe_db.offset,
-            1,
-            &safe_db.digest,
-        );
-
         let session = build_session(
             &adapter.id,
-            provenance,
+            provenance.clone(),
             Some(raw_id),
             cwd,
             prompt,
@@ -632,8 +514,16 @@ fn parse_sqlite_sessions(
             Vec::new(),
         );
 
-        batches.push(make_batch(session));
+        sessions.push(session);
     }
 
-    Ok(batches)
+    let diagnostics = if unreadable > 0 { vec![super::shared::left_out_diagnostic(&provenance, unreadable)] } else { vec![] };
+    Ok(vec![ImportBatch {
+        source: provenance,
+        mode: ImportMode::Snapshot,
+        read_status: ReadStatus::Complete,
+        sessions,
+        diagnostics,
+        live_updates: vec![],
+    }])
 }

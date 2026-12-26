@@ -81,6 +81,39 @@ describe("Armillary app shell (DS)", () => {
     input.remove();
   });
 
+  it("cancels with Escape after clicking the archive confirmation text", async () => {
+    const remove = vi.fn();
+    render(<App onDeleteArchive={remove} />);
+    const reset = screen.getByRole("button", { name: "Delete archive and reset" });
+    await userEvent.click(reset);
+    await userEvent.click(screen.getByText("Delete the archive?"));
+    expect(document.body).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(reset).toHaveFocus();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps shortcuts and focus inside the archive confirmation until Escape", async () => {
+    const remove = vi.fn();
+    render(<App onDeleteArchive={remove} />);
+    fireEvent.keyDown(window, { key: "4" });
+    const reset = screen.getByRole("button", { name: "Delete archive and reset" });
+    await userEvent.click(reset);
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(cancel).toHaveFocus();
+    expect(reset.closest("aside")).toHaveAttribute("inert");
+    expect(document.querySelector("main")).toHaveAttribute("inert");
+    await userEvent.keyboard("/");
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(window, { key: "7" });
+    await userEvent.keyboard("7{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Field Guide" })).toHaveAttribute("aria-current", "page");
+    expect(reset).toHaveFocus();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
   it("theme is a labelled two-way control (Night, Day almanac) that sets data-theme on <html> only", async () => {
     render(<App />);
     expect(document.documentElement.getAttribute("data-theme")).toBe("dark");

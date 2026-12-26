@@ -8,11 +8,15 @@ pub use armillary_model::stable_session_id;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    cell::OnceCell,
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::Mutex,
+    sync::{atomic::AtomicUsize, Mutex},
     time::{Duration, Instant},
 };
+
+mod search_refresh;
+pub use search_refresh::ImportGuard;
 
 /// Private-use sentinels that wrap a hit inside an FTS snippet. Source text can legitimately
 /// contain any markup (including `<mark>`), so highlighting never uses markup.
@@ -89,6 +93,7 @@ pub struct ImportOutcome {
 }
 pub struct Archive {
     conn: Mutex<Connection>,
+    imports: AtomicUsize,
 }
 impl Archive {
     pub fn in_memory() -> Result<Self> {
@@ -162,8 +167,21 @@ impl Archive {
             schema::set_version(&tx, schema::LATEST_VERSION)?;
             tx.commit()?;
         }
+        // The adapter whose source a diagnostic is about, so that a run over some agents can drop the old notices of
+        // those agents only. A source key does not tell it. The column can be empty and the version stays, so
+        // released versions still open the archive and add their own diagnostics to it.
+        let adapter = "SELECT 1 FROM pragma_table_info('import_diagnostics') WHERE name='adapter_id'";
+        if !conn.prepare(adapter)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            // Another copy of the app may have added it while this one waited.
+            if !tx.prepare(adapter)?.exists([])? {
+                tx.execute_batch("ALTER TABLE import_diagnostics ADD COLUMN adapter_id TEXT")?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            imports: AtomicUsize::new(0),
         })
     }
     pub fn schema_version(&self) -> Result<u32> {
@@ -206,12 +224,13 @@ impl Archive {
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
         let result = self.apply_batch(batch);
         if let Err(e) = &result {
-            self.record_diagnostic(&ImportDiagnostic {
+            let rejected = ImportDiagnostic {
                 source_key: batch.source.key(),
                 code: "rejected".into(),
                 message: e.to_string(),
                 retryable: false,
-            })?;
+            };
+            diagnostic(&self.conn.lock().unwrap(), &batch.source.adapter_id, &rejected)?;
         }
         result
     }
@@ -223,11 +242,12 @@ impl Archive {
             if d.source_key != key {
                 return invalid("diagnostic source does not match batch");
             }
-            diagnostic(&tx, d)?;
+            diagnostic(&tx, &batch.source.adapter_id, d)?;
         }
         if batch.read_status != ReadStatus::Complete {
             diagnostic(
                 &tx,
+                &batch.source.adapter_id,
                 &ImportDiagnostic {
                     source_key: key,
                     code: "incomplete".into(),
@@ -262,7 +282,7 @@ impl Archive {
             let same_revision =
                 p.generation == old.generation && p.checkpoint.revision == old.checkpoint.revision;
             if stale || (*tombstoned && p.generation <= old.generation) {
-                diagnostic(&tx,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
+                diagnostic(&tx,&batch.source.adapter_id,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
                 tx.commit()?;
                 return Ok(ImportOutcome {
                     applied: false,
@@ -317,15 +337,19 @@ impl Archive {
         }
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
         // or copied. The file that has more of the session is the one it is kept from.
-        let mut held_elsewhere = BTreeSet::new();
+        let mut held_elsewhere = HashMap::new();
         let mut moved_here = BTreeSet::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
                 match against_other_file(&tx, &key, normalized)? {
-                    Some(OtherFile::HasAll) => held_elsewhere.insert(normalized.session.id.clone()),
-                    Some(OtherFile::HasLess) => moved_here.insert(normalized.session.id.clone()),
-                    None => false,
-                };
+                    Some(OtherFile::HasAll { cleaned }) => {
+                        held_elsewhere.insert(normalized.session.id.clone(), cleaned);
+                    }
+                    Some(OtherFile::HasLess) => {
+                        moved_here.insert(normalized.session.id.clone());
+                    }
+                    None => {}
+                }
             }
         }
         // Refuse rebased or conflicting event sequences before any write. A
@@ -335,7 +359,7 @@ impl Archive {
         if !matches!(batch.mode, ImportMode::Append { .. }) {
             let replaces_own = matches!(batch.mode, ImportMode::Snapshot) && !new_generation;
             let checked = batch.sessions.iter().filter(|n| {
-                !held_elsewhere.contains(&n.session.id) && !moved_here.contains(&n.session.id)
+                !held_elsewhere.contains_key(&n.session.id) && !moved_here.contains(&n.session.id)
             });
             for normalized in checked {
                 for message in &normalized.messages {
@@ -357,6 +381,7 @@ impl Archive {
                     }
                     diagnostic(
                         &tx,
+                        &batch.source.adapter_id,
                         &ImportDiagnostic {
                             source_key: key,
                             code: "conflicting_sequence".into(),
@@ -383,7 +408,8 @@ impl Archive {
         }
         tx.execute("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
         for normalized in &batch.sessions {
-            if held_elsewhere.contains(&normalized.session.id) {
+            if let Some(cleaned) = held_elsewhere.get(&normalized.session.id) {
+                replace_with_cleaned(&tx, &normalized.session.id, cleaned)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                     params![key, normalized.session.id],
@@ -499,9 +525,14 @@ impl Archive {
                     .optional()?;
                 if let Some(prior) = prior {
                     let old: Message = serde_json::from_str(&prior)?;
-                    if old != *message {
+                    if old == *message {
+                        continue;
+                    }
+                    if !Accepted::new(&old).is(|old| old == message) {
                         return invalid("append or rotation changes an accepted native event; request a complete snapshot");
                     }
+                    // The search text follows below, with the whole session.
+                    store_payload(&tx, message)?;
                     continue;
                 }
                 if matches!(batch.mode, ImportMode::Append { .. }) {
@@ -665,6 +696,7 @@ impl Archive {
         tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
         diagnostic(
             &tx,
+            &deletion.source.adapter_id,
             &ImportDiagnostic {
                 source_key: key,
                 code: "deleted".into(),
@@ -673,13 +705,6 @@ impl Archive {
             },
         )?;
         tx.commit()?;
-        Ok(())
-    }
-    fn record_diagnostic(&self, d: &ImportDiagnostic) -> Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)",
-            params![d.source_key, serde_json::to_string(d)?],
-        )?;
         Ok(())
     }
     pub fn diagnostics(&self, key: &str) -> Result<Vec<ImportDiagnostic>> {
@@ -704,34 +729,33 @@ impl Archive {
             .execute("DELETE FROM import_diagnostics WHERE source_key=?1", params![key])?;
         Ok(())
     }
-    /// Drop the diagnostics with `code` whose source is not in `keep` (a full import run's sources:
-    /// a skip notice for a file that is gone). Returns how many rows went.
-    pub fn retain_diagnostics_with_code(
+    /// Drop the diagnostics with one of `codes` whose source is not in `keep` and whose adapter `was_read`
+    /// (after a run, the sources and the adapters it read: a notice for a file that is gone). The adapter is
+    /// None for a diagnostic of an earlier build. Returns how many rows went.
+    pub fn retain_diagnostics(
         &self,
-        code: &str,
+        codes: &[&str],
         keep: &std::collections::HashSet<String>,
+        was_read: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let rows: Vec<(i64, String, String)> = {
-            let mut s = conn.prepare("SELECT id,source_key,payload FROM import_diagnostics")?;
-            let v = s
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            v
-        };
+        let rows: Vec<(i64, String, Option<String>, String)> = conn
+            .prepare("SELECT id,source_key,adapter_id,payload FROM import_diagnostics")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         let mut dropped = 0usize;
-        for (id, key, payload) in rows {
+        for (id, key, adapter, payload) in rows {
             let d: ImportDiagnostic = serde_json::from_str(&payload)?;
-            if d.code == code && !keep.contains(&key) {
+            if codes.contains(&d.code.as_str()) && !keep.contains(&key) && was_read(adapter.as_deref()) {
                 conn.execute("DELETE FROM import_diagnostics WHERE id=?1", params![id])?;
                 dropped += 1;
             }
         }
         Ok(dropped)
     }
-    /// Like `recent_diagnostics`, plus every older row with `code`, newest first: the Field Guide's
-    /// skip notices never fall out of its list behind newer diagnostics.
-    pub fn recent_diagnostics_keeping(&self, limit: u32, code: &str) -> Result<Vec<ImportDiagnostic>> {
+    /// Like `recent_diagnostics`, plus every older row with one of `codes`, newest first: the Field
+    /// Guide's notices never fall out of its list behind newer diagnostics.
+    pub fn recent_diagnostics_keeping(&self, limit: u32, codes: &[&str]) -> Result<Vec<ImportDiagnostic>> {
         let limit = limit.clamp(1, 500) as usize;
         let conn = self.conn.lock().unwrap();
         let mut s = conn.prepare("SELECT payload FROM import_diagnostics ORDER BY id DESC")?;
@@ -739,7 +763,7 @@ impl Archive {
         Ok(all
             .into_iter()
             .enumerate()
-            .filter(|(i, d)| *i < limit || d.code == code)
+            .filter(|(i, d)| *i < limit || codes.contains(&d.code.as_str()))
             .map(|(_, d)| d)
             .collect())
     }
@@ -997,12 +1021,36 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
     tx.execute("INSERT INTO sessions(id,agent_id,native_id,store_id,project_root,title,started_at,ended_at,status,model,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id,project_root=excluded.project_root,title=excluded.title,started_at=excluded.started_at,ended_at=excluded.ended_at,status=excluded.status,model=excluded.model,payload=excluded.payload",params![s.id,s.agent_id,s.native_id,s.provenance.store.id,s.project_root,s.title,s.started_at,s.ended_at,s.status,s.model,serde_json::to_string(s)?])?;
     Ok(())
 }
+// Older builds name all three columns on insert. Leave the archive schema version alone:
+// their writes get NULL. Version 1 still escaped string-encoded function arguments.
+// Version 2 could include NULs, which truncate parts of FTS5 snippets.
+const SEARCH_TEXT_VERSION: i64 = 3;
+const HAS_SEARCH_VERSION: &str =
+    "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
+
 fn clear_index(tx: &Transaction<'_>, id: &str) -> Result<()> {
     tx.execute("DELETE FROM search_index WHERE rowid IN (SELECT rowid FROM search_rows WHERE session_id=?1)",params![id])?;
     tx.execute("DELETE FROM search_rows WHERE session_id=?1", params![id])?;
     Ok(())
 }
+// A NUL separates tokens, but snippet() can drop everything from it to the
+// next highlight or the end. Change only the indexed copy.
+fn index_text(block: &ContentBlock) -> String {
+    let text = block.search_text();
+    if text.contains('\0') {
+        text.replace('\0', " ")
+    } else {
+        text
+    }
+}
+
 fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Result<()> {
+    // An import can run before background maintenance, or after its DDL failed.
+    let insert = if tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
+        format!("INSERT INTO search_rows(rowid,session_id,message_id,text_version) VALUES(?1,?2,?3,{SEARCH_TEXT_VERSION})")
+    } else {
+        "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)".to_owned()
+    };
     clear_index(tx, &s.id)?;
     for m in messages {
         for (index, b) in m.blocks.iter().enumerate() {
@@ -1014,19 +1062,19 @@ fn index_session(tx: &Transaction<'_>, s: &Session, messages: &[Message]) -> Res
             } else {
                 "message"
             };
-            tx.execute("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![b.search_text(),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
+            tx.execute("INSERT INTO search_index(text,session_id,message_id,seq,block_index,kind,at,agent_id,project_root) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![index_text(b),s.id,m.id,m.seq,index as u32,kind,m.at,s.agent_id,s.project_root])?;
             tx.execute(
-                "INSERT INTO search_rows(rowid,session_id,message_id) VALUES(?1,?2,?3)",
+                &insert,
                 params![tx.last_insert_rowid(), s.id, m.id],
             )?;
         }
     }
     Ok(())
 }
-fn diagnostic(tx: &Transaction<'_>, d: &ImportDiagnostic) -> Result<()> {
-    tx.execute(
-        "INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)",
-        params![d.source_key, serde_json::to_string(d)?],
+fn diagnostic(conn: &Connection, adapter_id: &str, d: &ImportDiagnostic) -> Result<()> {
+    conn.execute(
+        "INSERT INTO import_diagnostics(source_key,adapter_id,payload) VALUES(?1,?2,?3)",
+        params![d.source_key, adapter_id, serde_json::to_string(d)?],
     )?;
     Ok(())
 }
@@ -1313,7 +1361,7 @@ fn renumbered_only(
         };
         renumbered |= old.id != now.id;
         old.id.clone_from(&now.id);
-        if old != **now {
+        if !Accepted::new(&old).is(|old| old == *now) {
             return Ok(false);
         }
     }
@@ -1370,6 +1418,55 @@ fn drop_misread_sessions(
     }
     Ok(taken_over)
 }
+/// A message the archive holds, to compare with a new reading of it. Up to 0.1.4 the data of a picture or a document
+/// in a tool result was stored. It is left out now, so a message that differs from the new reading only by this data
+/// is the same one, and the reading can take its place. Nothing else may differ.
+struct Accepted<'a> {
+    stored: &'a Message,
+    cleaned: OnceCell<Option<Message>>,
+}
+impl<'a> Accepted<'a> {
+    fn new(stored: &'a Message) -> Self {
+        Self { stored, cleaned: OnceCell::new() }
+    }
+    fn is(&self, same: impl Fn(&Message) -> bool) -> bool {
+        same(self.stored) || self.cleaned().is_some_and(same)
+    }
+    /// The message without the data, or none when it has no such data. Made only when it is needed, and once.
+    fn cleaned(&self) -> Option<&Message> {
+        self.cleaned.get_or_init(|| without_inline_data(self.stored)).as_ref()
+    }
+}
+fn without_inline_data(stored: &Message) -> Option<Message> {
+    if !stored.blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. })) {
+        return None;
+    }
+    let mut cleaned = stored.clone();
+    let mut dropped = false;
+    for block in &mut cleaned.blocks {
+        if let ContentBlock::ToolResult { output, .. } = block {
+            dropped |= drop_inline_data(output);
+        }
+    }
+    dropped.then_some(cleaned)
+}
+fn store_payload(tx: &Transaction<'_>, message: &Message) -> Result<()> {
+    tx.execute("UPDATE messages SET payload=?2 WHERE id=?1", params![message.id, serde_json::to_string(message)?])?;
+    Ok(())
+}
+/// Takes the data of pictures out of messages that stay with another file, also from the search.
+fn replace_with_cleaned(tx: &Transaction<'_>, session_id: &str, cleaned: &[Message]) -> Result<()> {
+    if cleaned.is_empty() {
+        return Ok(());
+    }
+    for message in cleaned {
+        store_payload(tx, message)?;
+    }
+    if let Some(session) = stored_session(tx, session_id)? {
+        index_session(tx, &session, &load_messages(tx, session_id)?)?;
+    }
+    Ok(())
+}
 /// Whether every one of `old` is in `new`, in the same order. The two importers may have given a message
 /// another id or another time, so what counts is who wrote it and what it says.
 fn holds_all(new: &[Message], old: &[Message]) -> bool {
@@ -1384,14 +1481,17 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
     let mut new = new.iter();
     old.iter().all(|o| {
         let wanted = content(o);
+        let wanted = Accepted::new(&wanted);
         new.any(|n| {
-            let mut found = content(n);
-            for (now, before) in found.blocks.iter_mut().zip(&wanted.blocks) {
-                if matches!(now, ContentBlock::ToolCall { .. }) && is_empty_copilot_call(before) {
-                    now.clone_from(before);
+            wanted.is(|wanted| {
+                let mut found = content(n);
+                for (now, before) in found.blocks.iter_mut().zip(&wanted.blocks) {
+                    if matches!(now, ContentBlock::ToolCall { .. }) && is_empty_copilot_call(before) {
+                        now.clone_from(before);
+                    }
                 }
-            }
-            found == wanted
+                found == *wanted
+            })
         })
     })
 }
@@ -1433,7 +1533,10 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             return false;
         };
         let mut new = new.messages.iter();
-        old.iter().all(|o| new.any(|n| n.role == o.role && (n.at.is_some() || o.at.is_none()) && has_blocks(n, o)))
+        old.iter().all(|o| {
+            let old = Accepted::new(o);
+            new.any(|n| n.role == o.role && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
+        })
     }))
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
@@ -1444,7 +1547,8 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
 }
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
-    HasAll,
+    /// With the messages whose picture data the new reading leaves out, as they are without it.
+    HasAll { cleaned: Vec<Message> },
     HasLess,
 }
 /// Compares a session with what the archive holds of it from another file. `None`: no other file has it, or
@@ -1459,12 +1563,20 @@ fn against_other_file(
     };
     let accepted = load_messages(tx, &stored.id)?;
     let (old, new) = (accepted.len(), normalized.messages.len());
-    if !accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)) {
-        return Ok(None);
+    let mut cleaned = Vec::new();
+    for (stored, now) in accepted.iter().zip(&normalized.messages) {
+        if same_message(stored, now) {
+            continue;
+        }
+        let stored = Accepted::new(stored);
+        if !stored.is(|stored| same_message(stored, now)) {
+            return Ok(None);
+        }
+        cleaned.extend(stored.cleaned().cloned());
     }
     let tokens = |u: &Usage| u.input_tokens.unwrap_or(0).saturating_add(u.output_tokens.unwrap_or(0));
     let more = new > old || (new == old && tokens(&normalized.session.usage) > tokens(&stored.usage));
-    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll }))
+    Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
 }
 /// Whether two files hold the same message. The ids of a message, and of a tool call, that the agent gave
 /// no id name the file they were read from.
@@ -1481,7 +1593,7 @@ fn without_ids(m: &Message) -> Message {
     }
     m
 }
-fn stored_session(tx: &Transaction<'_>, id: &str) -> Result<Option<Session>> {
+fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
     let payload: Option<String> = tx
         .query_row("SELECT payload FROM sessions WHERE id=?1", params![id], |r| r.get(0))
         .optional()?;
@@ -1777,7 +1889,9 @@ fn migrate_legacy(tx: &Transaction<'_>) -> Result<()> {
             tx.execute("INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload) VALUES(?1,?2,?3,1,?4,?5,?6)",params![m.id,id,key,m.seq,m.at,serde_json::to_string(m)?])?;
         }
         index_session(tx, &session, &messages)?;
-        diagnostic(tx,&ImportDiagnostic{source_key:key,code:"legacy_identity_unresolved".into(),message:format!("v1 session {old_id} migrated without guessing a profile; prior lifecycle={status}, prior ended_at={ended:?}, prior parent link requires source reimport"),retryable:false})?;
+        // The column for the adapter comes after the migrations.
+        let d = ImportDiagnostic{source_key:key,code:"legacy_identity_unresolved".into(),message:format!("v1 session {old_id} migrated without guessing a profile; prior lifecycle={status}, prior ended_at={ended:?}, prior parent link requires source reimport"),retryable:false};
+        tx.execute("INSERT INTO import_diagnostics(source_key,payload) VALUES(?1,?2)", params![d.source_key, serde_json::to_string(&d)?])?;
     }
     let live_rows = {
         let mut s = tx.prepare("SELECT session_id,since FROM legacy_live")?;

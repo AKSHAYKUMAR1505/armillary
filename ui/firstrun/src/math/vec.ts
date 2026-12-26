@@ -14,9 +14,6 @@ export const normalize = (a: V3): V3 => {
   const l = length(a) || 1;
   return [a[0] / l, a[1] / l, a[2] / l];
 };
-export const lerp3 = (a: V3, b: V3, t: number): V3 => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-
-export const IDENTITY: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 
 export const mulMV = (m: M3, v: V3): V3 => [
   m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
@@ -40,11 +37,6 @@ export const rotY = (a: number): M3 => {
   const c = Math.cos(a);
   const s = Math.sin(a);
   return [c, 0, s, 0, 1, 0, -s, 0, c];
-};
-export const rotZ = (a: number): M3 => {
-  const c = Math.cos(a);
-  const s = Math.sin(a);
-  return [c, -s, 0, s, c, 0, 0, 0, 1];
 };
 
 /** Rodrigues rotation of v about unit axis k by angle a. */

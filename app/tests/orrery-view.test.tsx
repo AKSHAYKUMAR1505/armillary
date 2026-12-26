@@ -1,7 +1,8 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, fireEvent, waitFor, render, screen, within } from "@testing-library/react";
 import { OrreryView } from "../src/views/Orrery";
-import { fetchLiveList, getMockLiveList } from "../src/api/live";
+import { installIpcShim } from "../src/presentation/ipcShim";
+import { getMockLive, resetLiveCaches, fetchLiveList, getMockLiveList } from "../src/api/live";
 
 type W = Window & {
   __armillaryTour?: { registerLocator?: (kind: string, fn: (id: string) => DOMRect | null) => () => void };
@@ -12,6 +13,56 @@ describe("Orrery Live View & Client Integration", () => {
   afterEach(() => {
     delete (window as W).__armillaryTour;
     delete (window as W).__armillaryLocators;
+  });
+
+  it.each(["initial list", "event"])("ignores a slow %s after a removal", async (source) => {
+    resetLiveCaches();
+    const [waiting] = getMockLive();
+    let finish!: () => void;
+    const pending = new Promise<null>((resolve) => { finish = () => resolve(null); });
+    const shim = installIpcShim((command) => {
+      if (command === "live_list") return source === "initial list" ? [waiting] : [];
+      if (command === "session_get") return pending;
+      return [];
+    });
+    const view = render(<OrreryView />);
+    try {
+      await waitFor(() => expect(shim.listenerCount("live:update")).toBe(1));
+      if (source === "event") shim.emit("live:update", [waiting]);
+      await waitFor(() => expect(shim.calls.some((c) => c.command === "session_get")).toBe(true));
+      await act(async () => { shim.emit("live:update", []); });
+      await act(async () => { finish(); });
+      expect(screen.getByText("No agent is running right now.")).toBeInTheDocument();
+    } finally {
+      view.unmount();
+      shim.uninstall();
+      resetLiveCaches();
+    }
+  });
+
+  it("updates a selected session and clears the panel when the session leaves", async () => {
+    resetLiveCaches();
+    const [waiting] = getMockLive();
+    const shim = installIpcShim((command) => {
+      if (command === "live_list") return [waiting];
+      if (command === "session_get") return { id: waiting.session_id, title: "Pending task", turns: 3 };
+      return [];
+    });
+    const view = render(<OrreryView />);
+    try {
+      const canvas = await screen.findByLabelText(/Orrery celestial/);
+      fireEvent.keyDown(canvas, { key: "ArrowRight" });
+      fireEvent.keyDown(canvas, { key: "Enter" });
+      expect(screen.getByText("Needs you")).toBeInTheDocument();
+      await act(async () => { shim.emit("live:update", [{ ...waiting, state: "working" }]); });
+      expect.soft(screen.queryByText("Working")).toBeInTheDocument();
+      await act(async () => { shim.emit("live:update", []); });
+      expect(screen.queryByText("Selected session")).toBeNull();
+    } finally {
+      view.unmount();
+      shim.uninstall();
+      resetLiveCaches();
+    }
   });
 
   it("provides typed mock live data via live client", async () => {

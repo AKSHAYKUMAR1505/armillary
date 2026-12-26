@@ -244,17 +244,27 @@ pub fn delete_data_in(data_dir: &Path, temp_dir: &Path, archive: &Archive) -> Re
     })
 }
 
+fn cleanup_entries(dir: &Path) -> Result<Option<std::fs::ReadDir>, ApiError> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ApiError::archive_failed(format!("could not list {}: {e}", dir.display()))),
+    }
+}
+
 /// Everything Delete archive and reset removes after the archive itself.
 fn delete_the_rest(data_dir: &Path, temp_dir: &Path) -> Result<(), ApiError> {
     remove_if_present(&data_dir.join(consent::CONSENT_FILE))?;
     remove_if_present(&data_dir.join("firstrun.json.tmp"))?;
     // PRIV-2: copies kept by "Move it aside" (<archive>.bak-<time>, with -wal and -shm) are full
     // archives too.
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
+    if let Some(entries) = cleanup_entries(data_dir)? {
         let aside = format!("{ARCHIVE_FILE}.bak-");
-        for entry in entries.flatten() {
-            let is_file = entry.file_type().map(|t| !t.is_dir()).unwrap_or(false);
-            if is_file && entry.file_name().to_string_lossy().starts_with(&aside) {
+        for entry in entries {
+            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
+            if entry.file_name().to_string_lossy().starts_with(&aside)
+                && !entry.file_type().map_err(|e| ApiError::archive_failed(e.to_string()))?.is_dir()
+            {
                 remove_if_present(&entry.path())?;
             }
         }
@@ -269,8 +279,9 @@ pub fn remove_stale_snapshots(temp_dir: &Path) {
 }
 
 fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(), ApiError> {
-    if let Ok(entries) = std::fs::read_dir(temp_dir) {
-        for entry in entries.flatten() {
+    if let Some(entries) = cleanup_entries(temp_dir)? {
+        for entry in entries {
+            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list snapshots: {e}")))?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !SNAPSHOT_PREFIXES.iter().any(|p| name.starts_with(p)) {
                 continue;
@@ -317,6 +328,8 @@ fn open_problem_text(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("newer than this build") {
         "The archive was made by a newer version of Armillary, so this version cannot open it.".into()
+    } else if lower.contains("database or disk is full") || lower.contains("no space left on device") {
+        "There is not enough space to open the archive. Free up space on your Mac, then reopen Armillary.".into()
     } else if lower.contains("not a database") || lower.contains("malformed") || lower.contains("schema") {
         "The archive file is damaged or is not an Armillary archive, so it could not be opened.".into()
     } else {
@@ -367,22 +380,6 @@ pub struct ArchiveStatus {
 pub fn archive_status(health: tauri::State<'_, ArchiveHealth>) -> ArchiveStatus {
     let problem = health.problem.lock().unwrap_or_else(|e| e.into_inner()).clone();
     ArchiveStatus { ok: problem.is_none(), message: problem }
-}
-
-/// "Move it aside and start fresh": keeps the old file as a .bak copy, opens an empty archive.
-#[tauri::command]
-pub fn archive_move_aside(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, CoreState>,
-    health: tauri::State<'_, ArchiveHealth>,
-) -> Result<ArchiveStatus, ApiError> {
-    let data_dir = app_data_dir_of(&app)?;
-    let result = move_aside_core(&data_dir, &state.archive, &health);
-    match &result {
-        Ok(_) => trace("cmd archive_move_aside ok"),
-        Err(e) => trace(&format!("cmd archive_move_aside err {}", e.code)),
-    }
-    result
 }
 
 /// The testable part of `archive_move_aside`.
@@ -656,8 +653,8 @@ pub fn import_diagnostics_core(
             }
             archive.diagnostics(key)
         }
-        // Skip notices ("limit") are kept whatever came after them (R-3).
-        None => archive.recent_diagnostics_keeping(100, "limit"),
+        // The notices of the Field Guide are kept whatever came after them (R-3).
+        None => archive.recent_diagnostics_keeping(100, &crate::importer::NOTICES),
     };
     result.map_err(|e| ApiError::archive_failed(e.to_string()))
 }
@@ -1275,6 +1272,34 @@ mod tests {
         assert!(data.path().join("armillary-archive-notes.txt").exists(), "other files stay");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn delete_reports_an_unreadable_snapshot_directory() {
+        use crate::archive_api::testkit::tmp;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tmp();
+        let temp = tmp();
+        let archive = open_archive_in(data.path()).unwrap();
+        let snapshot = temp.path().join("armillary-sqlite-test");
+        fs::create_dir(&snapshot).unwrap();
+        fs::write(snapshot.join("snapshot.db"), "synthetic").unwrap();
+        let original = fs::metadata(temp.path()).unwrap().permissions();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let can_list = fs::read_dir(temp.path()).is_ok();
+        let result = delete_data_in(data.path(), temp.path(), &archive);
+        fs::set_permissions(temp.path(), original).unwrap();
+        if can_list {
+            // A privileged test runner can still list and remove the snapshot.
+            result.unwrap();
+            assert!(!snapshot.exists());
+        } else {
+            assert!(snapshot.join("snapshot.db").exists());
+            assert_eq!(result.unwrap_err().code, "partly_deleted");
+        }
+    }
+
     /// V-REG-10 (b): when the archive is emptied but a later file cannot be removed, the error says
     /// the archive was partly deleted (code partly_deleted), not that nothing was deleted.
     #[test]
@@ -1307,6 +1332,23 @@ mod tests {
         let problem = problem.expect("the open failure is reported");
         assert!(!problem.contains("damaged"), "{problem}");
         assert!(problem.starts_with("The archive file could not be opened"), "{problem}");
+    }
+
+    #[test]
+    fn a_full_disk_suggests_freeing_space_before_reopening() {
+        // Ask SQLite to hit a page limit without filling the machine's disk.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA max_page_count=1").unwrap();
+        let err = db.execute_batch("CREATE TABLE example(id INTEGER)").unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        for error in [
+            format!("failed to open archive: {}", orrery_archive::ArchiveError::Sqlite(err)),
+            format!("failed to create data dir: {}", std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        ] {
+            let message = open_problem_text(&error);
+            assert!(message.contains("Free up space"), "{message}");
+            assert!(!message.contains("in use") && !message.contains("damaged"), "{message}");
+        }
     }
 
     /// V-REG-10 (a): Move it aside is refused while the archive opened normally.

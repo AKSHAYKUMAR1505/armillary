@@ -82,16 +82,30 @@ const NEEDS_ACCESS: Partial<Record<ViewKey, string>> = {
 function DeleteArchiveDialog({
   onCancel,
   onConfirm,
+  trigger,
 }: {
   onCancel: () => void;
   onConfirm: () => Promise<void>;
+  trigger: React.RefObject<HTMLButtonElement | null>;
 }): React.ReactElement {
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    const previous = trigger.current;
     cancelRef.current?.focus();
-  }, []);
+    return () => previous?.focus();
+  }, [trigger]);
+  useEffect(() => {
+    // A click on the scrim or plain text can leave focus on the document.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      if (!busy) onCancel();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [busy, onCancel]);
   const confirm = () => {
     setBusy(true);
     setError(null);
@@ -111,9 +125,7 @@ function DeleteArchiveDialog({
         aria-modal="true"
         aria-labelledby="delete-confirm-title"
         aria-describedby="delete-confirm-body"
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && !busy) onCancel();
-        }}
+        onKeyDown={(e) => e.stopPropagation()}
       >
         <h2 id="delete-confirm-title" className="delete-confirm__title">
           Delete the archive?
@@ -176,6 +188,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGranted = true, onDeleteArchive }) => {
   const [active, setActive] = useState<ViewKey>("orrery");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const deleteTrigger = useRef<HTMLButtonElement>(null);
   const [leaving, setLeaving] = useState<ViewKey | null>(null);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const showSample = Boolean(sampleData) || queryParam("presentation") === "1";
@@ -212,6 +225,7 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
   // Rail shortcuts 1 to 7.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (confirmDelete || navRef.current?.closest("[inert]")) return;
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
       const item = RAIL_ITEMS.find((r) => r.shortcut === e.key);
@@ -219,7 +233,7 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [go]);
+  }, [go, confirmDelete]);
 
   // The gilt marker: one element, positioned from the active item's measured box, so it slides.
   useLayoutEffect(() => {
@@ -325,7 +339,7 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
 
   return (
     <div className="app-shell">
-      <aside className="rail">
+      <aside className="rail" inert={confirmDelete}>
         <div className="rail__brand">
           <ArmillaryMark size={34} className="rail__mark" />
           <div className="rail__brand-text">
@@ -382,7 +396,7 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
             ]}
           />
           {onDeleteArchive ? (
-            <button type="button" className="rail__replay rail__delete" onClick={() => setConfirmDelete(true)}>
+            <button ref={deleteTrigger} type="button" className="rail__replay rail__delete" onClick={() => setConfirmDelete(true)}>
               <span>Delete archive and reset</span>
             </button>
           ) : null}
@@ -395,17 +409,17 @@ export const App: React.FC<AppProps> = ({ onReplayFirstRun, sampleData, accessGr
             ) : (
               <span />
             )}
-            <span className="rail__version">v0.1.4</span>
+            <span className="rail__version">v0.1.5</span>
           </div>
         </div>
       </aside>
 
       {confirmDelete && onDeleteArchive ? (
-        <DeleteArchiveDialog onCancel={() => setConfirmDelete(false)} onConfirm={onDeleteArchive} />
+        <DeleteArchiveDialog trigger={deleteTrigger} onCancel={() => setConfirmDelete(false)} onConfirm={onDeleteArchive} />
       ) : null}
       <AccessProvider value={{ granted: accessGranted, review: onReplayFirstRun }}>
       <NavigationProvider value={nav}>
-      <main className="stage">
+      <main className="stage" inert={confirmDelete}>
         <div ref={groundRef} className="stage__ground" aria-hidden="true" />
         {showGallery ? (
           <div className="view-layer" data-gallery-stage="">

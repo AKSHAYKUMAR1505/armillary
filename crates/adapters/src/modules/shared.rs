@@ -323,6 +323,43 @@ pub fn reader_error_code(e: &crate::readers::jsonl::ReaderError) -> &'static str
         ReaderError::Limit(_) => "limit",
         ReaderError::Changed(_) => "changed",
         ReaderError::Parse(_) => "parse",
+        ReaderError::DamagedLine(_) => "damaged_line",
+    }
+}
+
+/// What is said about a file of `source` that could not be read or understood. A file over a limit and
+/// one with a damaged line get plain words with their name, which the Field Guide shows.
+pub fn failure_diagnostic(
+    source: &SourceProvenance,
+    file: &str,
+    error: &crate::readers::jsonl::ReaderError,
+) -> armillary_model::ImportDiagnostic {
+    use crate::readers::jsonl::ReaderError;
+    let message = match error {
+        ReaderError::Limit(why) if why.starts_with("too many") => {
+            let cap = crate::boundary::MAX_SOURCE_RECORDS;
+            format!("Skipped, too large (over {},{:03} records): {file}", cap / 1000, cap % 1000)
+        }
+        ReaderError::Limit(_) => format!("Skipped, too large (over 64 MiB): {file}"),
+        ReaderError::DamagedLine(_) => format!("Not updated, damaged line in {file}"),
+        other => other.to_string(),
+    };
+    armillary_model::ImportDiagnostic {
+        source_key: source.key(),
+        code: reader_error_code(error).into(),
+        message,
+        retryable: matches!(error, ReaderError::Io(_) | ReaderError::Changed(_)),
+    }
+}
+
+/// What is said about a database that was read without `count` of its sessions.
+pub fn left_out_diagnostic(source: &SourceProvenance, count: usize) -> armillary_model::ImportDiagnostic {
+    let what = if count == 1 { "1 session, cannot read its row" } else { &format!("{count} sessions, cannot read their rows") };
+    armillary_model::ImportDiagnostic {
+        source_key: source.key(),
+        code: "left_out".into(),
+        message: format!("Left out {what} in {}", source.source_path),
+        retryable: false,
     }
 }
 
@@ -336,14 +373,20 @@ pub fn failed_file_batch(
     relative_path: &str,
     error: &crate::readers::jsonl::ReaderError,
 ) -> ImportBatch {
-    use crate::readers::jsonl::ReaderError;
+    failed_part_batch(adapter, source, context, relative_path, relative_path, error)
+}
+
+/// `failed_file_batch` for a source of more than one file, of which `part` is the one that failed.
+pub fn failed_part_batch(
+    adapter: &AdapterDef,
+    source: &HistorySourceDef,
+    context: &SourceContext,
+    relative_path: &str,
+    part: &str,
+    error: &crate::readers::jsonl::ReaderError,
+) -> ImportBatch {
     let provenance = make_provenance(context, adapter, source, relative_path, 0, 0, &"0".repeat(64));
-    let diagnostic = armillary_model::ImportDiagnostic {
-        source_key: provenance.key(),
-        code: reader_error_code(error).into(),
-        message: error.to_string(),
-        retryable: matches!(error, ReaderError::Io(_) | ReaderError::Changed(_)),
-    };
+    let diagnostic = failure_diagnostic(&provenance, part, error);
     ImportBatch {
         source: provenance,
         mode: ImportMode::Snapshot,
@@ -363,5 +406,137 @@ pub fn make_batch(session: NormalizedSession) -> ImportBatch {
         sessions: vec![session],
         diagnostics: vec![],
         live_updates: vec![],
+    }
+}
+
+/// Cline, Roo Code and Kilo Code use the same extension task conversation format.
+pub(super) fn task_api_messages(arr: &[Value], started_at: Option<i64>) -> Vec<Message> {
+    let mut messages = Vec::new();
+    for item in arr {
+        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let content = item.get("content").unwrap_or(&Value::Null);
+        let text = extract_text_from_content(content);
+
+        let mut blocks = Vec::new();
+        if !text.is_empty() {
+            blocks.push(ContentBlock::Text { text });
+        }
+
+        if let Some(arr) = content.as_array() {
+            for b in arr {
+                let kind = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if kind == "tool_use" || kind == "tool-call" {
+                    let name = b
+                        .get("name")
+                        .or_else(|| b.get("toolName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let input_val = b
+                        .get("input")
+                        .or_else(|| b.get("args"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let files = extract_files_from_value(&input_val);
+                    let call_id = b
+                        .get("id")
+                        .or_else(|| b.get("tool_use_id"))
+                        .or_else(|| b.get("call_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("call_1")
+                        .to_string();
+
+                    blocks.push(ContentBlock::ToolCall {
+                        call_id: call_id.clone(),
+                        native_id: Some(call_id),
+                        name,
+                        input: input_val,
+                        files,
+                    });
+                } else if kind == "tool_result" {
+                    blocks.push(tool_result_from_block(b));
+                }
+            }
+        }
+
+        if !blocks.is_empty() {
+            messages.push(Message {
+                id: String::new(),
+                session_id: String::new(),
+                native_id: None,
+                seq: 0,
+                role: role.to_string(),
+                at: started_at,
+                blocks,
+            });
+        }
+    }
+    messages
+}
+
+/// Prefer API messages, using the UI history for timestamps or as a fallback.
+pub(super) fn apply_task_ui_messages(
+    arr: &[Value],
+    messages: &mut Vec<Message>,
+    started_at: &mut Option<i64>,
+    ended_at: &mut Option<i64>,
+) {
+    let mut ui_msgs = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let ts = item.get("ts").and_then(parse_timestamp_val);
+        if started_at.is_none() && ts.is_some() {
+            *started_at = ts;
+        }
+        if ts.is_some() {
+            *ended_at = ts;
+        }
+
+        let msg_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let say = item.get("say").and_then(|v| v.as_str()).unwrap_or("");
+
+        let text = item
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        if !text.is_empty()
+            && (say == "text"
+                || (msg_type == "say"
+                    && say != "tool"
+                    && !say.starts_with("api_req_")))
+        {
+            let role = if idx == 0 || msg_type == "ask" {
+                "user"
+            } else {
+                "assistant"
+            };
+            ui_msgs.push(Message {
+                id: String::new(),
+                session_id: String::new(),
+                native_id: None,
+                seq: 0,
+                role: role.to_string(),
+                at: ts,
+                blocks: vec![ContentBlock::Text { text }],
+            });
+        }
+    }
+
+    if messages.is_empty() {
+        *messages = ui_msgs;
+    } else {
+        let ts_list: Vec<Option<i64>> = arr
+            .iter()
+            .filter_map(|m| m.get("ts").and_then(parse_timestamp_val).map(Some))
+            .collect();
+        for (i, msg) in messages.iter_mut().enumerate() {
+            if msg.at.is_none() || msg.at == *started_at {
+                if let Some(&Some(ts)) = ts_list.get(i) {
+                    msg.at = Some(ts);
+                }
+            }
+        }
     }
 }

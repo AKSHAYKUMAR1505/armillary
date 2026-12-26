@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { buildBlocks, type MarginalNote, type TocEntry } from "./blockify";
 import { ContentsRail } from "./ContentsRail";
+import { Marginalia } from "./components/Marginalia";
 import { Row } from "./components/Row";
 import { FindBar } from "./components/FindBar";
 import { layoutSidenotes, NARROW_QUERY, SidenoteLayoutContext } from "./components/sidenotes";
@@ -87,7 +88,7 @@ export function Folio(props: FolioProps) {
   const [redactExport, setRedactExport] = useState(true);
   const find = useMemo(() => buildFind(plan, query, active), [plan, query, active]);
 
-  const enabled = virtualize === true || (virtualize === "auto" && plan.blocks.length > autoThreshold);
+  const enabled = plan.blocks.length > 0 && (virtualize === true || (virtualize === "auto" && plan.blocks.length > autoThreshold));
   const list = useVirtualList({
     count: plan.blocks.length,
     estimate: itemEstimateHeight,
@@ -292,6 +293,16 @@ export function Folio(props: FolioProps) {
             data-virtualized={enabled ? "true" : "false"}
             data-rendered-blocks={visible.length}
           >
+            {marginalia && !plan.blocks.length && plan.marginalia.length > 0 && (
+              <div className="folio-row" id="row-0">
+                <div className="folio-body" />
+                <div className="folio-margin">
+                  {plan.marginalia.map((note) => (
+                    <Marginalia key={note.id} note={note} find={find} />
+                  ))}
+                </div>
+              </div>
+            )}
             {visible.map((block) => (
               <Row
                 key={block.id}

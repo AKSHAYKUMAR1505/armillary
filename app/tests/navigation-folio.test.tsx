@@ -179,6 +179,24 @@ describe("FolioView on the contract", () => {
     });
   });
 
+  it("warns when a search hit is beyond the reader limit and keeps the partial session readable", async () => {
+    const messages = Array.from({ length: 20001 }, (_, i): Message => ({
+      id: `${SID}-${i + 1}`, session_id: SID, seq: i + 1, role: "assistant",
+      blocks: [{ type: "text", text: `Reply ${i + 1}` }],
+    }));
+    fakeCore({ [SID]: messages }, [session(SID, "Long session")]);
+    render(
+      <StandaloneNavigation initialView="search">
+        <Opener id={SID} seq={20001} />
+        <FolioView />
+      </StandaloneNavigation>,
+    );
+    act(() => screen.getByRole("button", { name: /open a/ }).click());
+    await screen.findByRole("heading", { name: "Long session" });
+    expect(document.body.textContent).toContain("Showing only the first 20000 of 20001 messages");
+    expect(document.body.textContent).toContain("The requested message is not shown");
+  });
+
   it("with no target opens the most recent session", async () => {
     const fake = fakeCore({ [OTHER]: conversation(OTHER, 3) }, [session(OTHER, "Newest session")]);
     render(

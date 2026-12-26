@@ -756,7 +756,7 @@ fn test_cursor_cli_malformed_transcript_line_fails_the_file() {
     // Never a Complete snapshot that quietly lacks the broken record.
     assert_eq!(batches[0].read_status, orrery_adapters::model::ReadStatus::Failed);
     assert!(batches[0].sessions.is_empty());
-    assert_eq!(batches[0].diagnostics[0].code, "parse");
+    assert_eq!(batches[0].diagnostics[0].code, "damaged_line");
 }
 
 #[test]

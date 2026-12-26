@@ -295,7 +295,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .search-hit__glint {
-    display: none;
+    visibility: hidden;
     animation: none;
   }
 

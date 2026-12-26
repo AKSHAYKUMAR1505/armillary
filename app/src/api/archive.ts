@@ -792,17 +792,30 @@ export async function sessionsQuery(filter?: SessionFilter): Promise<Page<Sessio
 
 /** Every session matching the filter, fetched page by page (MAX_PAGE each), up to `max`. */
 export async function sessionsQueryAll(filter: SessionFilter = {}, max = 5000): Promise<Page<SessionRow>> {
-  const items: SessionRow[] = [];
-  let offset = filter.offset ?? 0;
-  let total = 0;
-  for (;;) {
-    const page = await getArchiveClient().sessions_query({ ...filter, limit: MAX_PAGE, offset });
-    total = page.total;
-    items.push(...page.items);
-    offset += page.items.length;
-    if (page.items.length === 0 || offset >= total || items.length >= max) break;
+  const start = filter.offset ?? 0;
+  const client = getArchiveClient();
+  // An import can shift offset boundaries between calls. Restart from the original
+  // offset on a changed count or repeated row, but never loop through a busy import:
+  // the last attempt keeps the rows it read, each of them once.
+  for (let attempt = 1; ; attempt++) {
+    const last = attempt === 3;
+    const items = new Map<string, SessionRow>();
+    let read = 0;
+    let total: number | undefined;
+    for (;;) {
+      const page = await client.sessions_query({ ...filter, limit: MAX_PAGE, offset: start + read });
+      if (!last && total !== undefined && total !== page.total) break;
+      total = page.total;
+      read += page.items.length;
+      for (const row of page.items) items.set(row.id, row);
+      if (!last && items.size !== read) break;
+      const done = start + read >= total || read >= max;
+      if (!done && page.items.length) continue;
+      if (!done && !last) break;
+      const rows = [...items.values()].slice(0, max);
+      return { items: rows, total, limit: rows.length, offset: start };
+    }
   }
-  return { items: items.slice(0, max), total, limit: items.length, offset: filter.offset ?? 0 };
 }
 
 export async function sessionGet(id: string): Promise<SessionRow | null> {
