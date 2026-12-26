@@ -792,8 +792,7 @@ impl Importer {
         }
     }
 
-    /// What the watcher runs after a change: T3 Code alone, or all the others. Its targets are those of the
-    /// app's start, so an agent that was set up later is not read here, and its notices stay.
+    /// Only clear notices for the agents the watcher currently knows about.
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = orrery_adapters::env::SystemEnvironment;
         let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
@@ -1204,7 +1203,6 @@ fn keep_cleared_steps(accepted: Vec<Message>, now: &mut NormalizedSession) {
 /// Keeps notify watchers alive for the imported data folders and re-imports
 /// an adapter when something under its folders changes. Stops on drop.
 pub struct ImportWatcher {
-    _watcher: notify::RecommendedWatcher,
     _stop_tx: crossbeam_channel::Sender<()>,
 }
 
@@ -1308,6 +1306,17 @@ pub fn spawn_watcher_with_ignores(
     progress_tx: Sender<ImportPayload>,
     extra_ignores: Vec<PathBuf>,
 ) -> Result<ImportWatcher, String> {
+    watch_targets(archive, targets, progress_tx, extra_ignores, crossbeam_channel::never(), Vec::new)
+}
+
+pub(crate) fn watch_targets(
+    archive: Arc<Archive>,
+    targets: Vec<ImportTarget>,
+    progress_tx: Sender<ImportPayload>,
+    extra_ignores: Vec<PathBuf>,
+    refresh: crossbeam_channel::Receiver<std::time::Instant>,
+    discover: impl Fn() -> Vec<ImportTarget> + Send + 'static,
+) -> Result<ImportWatcher, String> {
     use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 
     let mut ignore_list = default_watcher_ignore_list();
@@ -1324,33 +1333,34 @@ pub fn spawn_watcher_with_ignores(
     )
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
-    for target in &targets {
-        for dir in &target.data_dirs {
-            if dir.exists() {
-                let watch_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-                if is_watcher_ignored(&watch_dir, &ignore_list) {
-                    continue;
-                }
-                let _ = watcher.watch(&watch_dir, RecursiveMode::Recursive);
+    let thread_ignore_list = ignore_list.clone();
+    let mut watched = std::collections::HashSet::<PathBuf>::new();
+    let mut update = move |targets: &[ImportTarget]| {
+        let dirs: std::collections::HashSet<_> = targets.iter()
+            .flat_map(|t| &t.data_dirs)
+            .filter_map(|dir| dir.canonicalize().ok())
+            .filter(|dir| !is_watcher_ignored(dir, &ignore_list))
+            .collect();
+        for dir in watched.difference(&dirs) {
+            let _ = watcher.unwatch(dir);
+        }
+        watched.retain(|dir| dirs.contains(dir));
+        for dir in dirs {
+            if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::Recursive).is_ok() {
+                watched.insert(dir);
             }
         }
-    }
+        targets.iter().filter(|t| t.adapter.id == T3_CODE)
+            .flat_map(|t| &t.data_dirs).map(|d| canonical_or_same(d.clone())).collect::<Vec<_>>()
+    };
+    let mut t3_dirs = update(&targets);
 
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
     let watcher_archive = archive.clone();
-    let watcher_targets = targets;
+    let mut watcher_targets = targets;
     let watcher_progress_tx = progress_tx;
-    let thread_ignore_list = ignore_list;
-
-    let t3_dirs: Vec<PathBuf> = watcher_targets
-        .iter()
-        .filter(|t| t.adapter.id == T3_CODE)
-        .flat_map(|t| &t.data_dirs)
-        .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone()))
-        .collect();
 
     std::thread::spawn(move || {
-        let change = |e: &notify::Event| change_of(&e.paths, &thread_ignore_list, &t3_dirs);
         // An import that is due, with the epoch of the first change it is for (PRIV-1): a stop after
         // that change cancels it. The other agents wait for silence among their own changes, whatever
         // T3 Code writes in the meantime.
@@ -1361,24 +1371,47 @@ pub fn spawn_watcher_with_ignores(
         loop {
             let due = [agents.map(|_| agents_after), t3.map(|_| t3_after)].into_iter().flatten().min();
             let timer = due.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
-            crossbeam_channel::select! {
-                recv(stop_rx) -> _ => {
-                    break;
-                }
-                recv(timer) -> _ => {}
+            let (change, epoch) = crossbeam_channel::select! {
+                recv(stop_rx) -> _ => break,
+                recv(timer) -> _ => (Change::default(), current_epoch()),
+                recv(refresh) -> _ => {
+                    let epoch = current_epoch();
+                    let importer = Importer::with_epoch(watcher_archive.clone(), epoch);
+                    if stop_rx.try_recv().is_err_and(|e| e.is_disconnected()) { break; }
+                    if importer.cancelled() { continue; }
+                    let next = importer.reading(&discover);
+                    if stop_rx.try_recv().is_err_and(|e| e.is_disconnected()) { break; }
+                    if importer.cancelled() { continue; }
+                    let mut change = Change::default();
+                    for target in &next {
+                        let known = watcher_targets.iter().any(|old| {
+                            old.adapter.id == target.adapter.id && old.data_dirs == target.data_dirs
+                        });
+                        if !known {
+                            change.t3 |= target.adapter.id == T3_CODE;
+                            change.agents |= target.adapter.id != T3_CODE;
+                        }
+                    }
+                    // Subscribe before importing, so edits during the first read are not lost.
+                    t3_dirs = update(&next);
+                    watcher_targets = next;
+                    (change, epoch)
+                },
                 recv(notify_rx) -> event => {
                     let Ok(event) = event else { break };
-                    let change = change(&event);
-                    let now = std::time::Instant::now();
-                    let epoch = IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
-                    if change.agents {
-                        agents.get_or_insert(epoch);
-                        agents_after = now + DEBOUNCE;
-                    }
-                    if change.t3 && t3.is_none() {
-                        t3 = Some(epoch);
-                        t3_after = t3_after.max(now + DEBOUNCE);
-                    }
+                    let epoch = current_epoch();
+                    (change_of(&event.paths, &thread_ignore_list, &t3_dirs), epoch)
+                }
+            };
+            if change != Change::default() {
+                let now = std::time::Instant::now();
+                if change.agents {
+                    agents.get_or_insert(epoch);
+                    agents_after = now + DEBOUNCE;
+                }
+                if change.t3 && t3.is_none() {
+                    t3 = Some(epoch);
+                    t3_after = t3_after.max(now + DEBOUNCE);
                 }
             }
             // Stopped while waiting (consent withdrawn, archive deleted): the watcher was dropped, so
@@ -1408,10 +1441,7 @@ pub fn spawn_watcher_with_ignores(
         }
     });
 
-    Ok(ImportWatcher {
-        _watcher: watcher,
-        _stop_tx: stop_tx,
-    })
+    Ok(ImportWatcher { _stop_tx: stop_tx })
 }
 
 #[cfg(test)]
@@ -3155,6 +3185,34 @@ mod t3_watching {
     use super::testutil::*;
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn watcher_picks_up_a_late_install_and_its_next_change() {
+        let home = crate::archive_api::testkit::tmp();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let refresh = crossbeam_channel::tick(Duration::from_millis(100));
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let discovered = targets.clone();
+        let _watcher = watch_targets(archive.clone(), vec![], tx, vec![], refresh, move || {
+            discovered.lock().unwrap().clone()
+        }).unwrap();
+        let target = staged_targets(home.path()).remove(0);
+        let file = target.data_dirs[0].join("projects/my-web-app/session-001.jsonl");
+        targets.lock().unwrap().push(target);
+        let wait = || loop {
+            let event = rx.recv_timeout(Duration::from_secs(8)).expect("no import for the new agent");
+            if event.agent_id.is_empty() && event.phase == "finished" {
+                break;
+            }
+        };
+        wait();
+        let before = archive.stats().unwrap().messages;
+        assert!(before > 0);
+        append_record(&file, &appended_user_record("late change"));
+        wait();
+        assert_eq!(archive.stats().unwrap().messages, before + 1);
+    }
 
     #[test]
     fn only_the_database_and_the_settings_ask_for_an_import() {

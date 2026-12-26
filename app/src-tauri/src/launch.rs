@@ -124,7 +124,17 @@ pub fn start_background_services<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
     // Debounced file watcher, forwarding import:progress events.
     let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
-    let watcher = crate::importer::spawn_watcher(archive.clone(), targets.clone(), progress_tx).ok();
+    let watcher = crate::importer::watch_targets(
+        archive.clone(),
+        targets.clone(),
+        progress_tx,
+        Vec::new(),
+        crossbeam_channel::tick(std::time::Duration::from_secs(60)),
+        || {
+            let (env, fs) = crate::archive_api::scope::detection_env();
+            crate::importer::discover_targets(env.as_ref(), fs.as_ref())
+        },
+    ).ok();
     let forwarding = watcher.is_some();
     let stop = SERVICES.install(watcher);
     if forwarding {
