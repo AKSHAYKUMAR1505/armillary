@@ -256,7 +256,7 @@ impl AdapterEngine {
                 match source.format.as_str() {
                     "jsonl" => Raw::Rows(parse_jsonl(&bytes.bytes[..])?),
                     "json" => Raw::Document(
-                        serde_json::from_slice(&bytes.bytes)
+                        crate::readers::json::parse_json(&bytes.bytes)
                             .map_err(|e| ReaderError::Parse(e.to_string()))?,
                     ),
                     "markdown" => Raw::Document(parse_markdown(&bytes.bytes)?),

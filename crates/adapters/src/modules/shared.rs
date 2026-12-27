@@ -120,7 +120,7 @@ pub fn read_json_file(boundary: &ReadBoundary, path: &Path) -> Option<(Value, u6
     let source_bytes = boundary.read(path).ok()?;
     let offset = source_bytes.bytes.len() as u64;
     let checksum = digest(&source_bytes.bytes);
-    let val: Value = serde_json::from_slice(&source_bytes.bytes).ok()?;
+    let val: Value = crate::readers::json::parse_json(&source_bytes.bytes).ok()?;
     Some((val, offset, checksum))
 }
 

@@ -86,7 +86,7 @@ pub fn parse_batches(
                 continue;
             }
         };
-        let content = match std::str::from_utf8(&bytes.bytes) {
+        let content = match std::str::from_utf8(crate::readers::without_utf8_bom(&bytes.bytes)) {
             Ok(c) => c,
             Err(e) => {
                 let e = ReaderError::Parse(format!("history is not valid UTF-8: {e}"));
