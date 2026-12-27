@@ -490,6 +490,19 @@ impl Session {
     }
 }
 
+/// Whether a Cline session goes on where a task ended, as far as the shorter of the two goes. Cline gives the
+/// messages new IDs and times then, so only the words count. Only the final assistant text of the task may
+/// have grown: a second tool call, a changed prompt or a different reply is another conversation.
+pub fn session_continues_task(task: &[Message], session: &[Message]) -> bool {
+    task.iter().zip(session).enumerate().all(|(i, (a, b))| {
+        let finished = i + 1 == task.len()
+            && a.role == "assistant"
+            && matches!((&a.blocks[..], &b.blocks[..]),
+                ([ContentBlock::Text { text: start }], [ContentBlock::Text { text }]) if text.starts_with(start));
+        a.seq == b.seq && a.role == b.role && (a.blocks == b.blocks || finished)
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedSession {

@@ -413,19 +413,11 @@ impl Archive {
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
         }
-        // Sessions whose replaced file still holds every message accepted from the file before it.
-        let mut carried_on = BTreeSet::new();
-        if !replay && matches!(batch.mode, ImportMode::Snapshot) {
-            for normalized in &batch.sessions {
-                if renumbered_only(tx, &key, batch.source.generation, normalized)? {
-                    carried_on.insert(normalized.session.id.clone());
-                }
-            }
-        }
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
         // or copied. The file that has more of the session is the one it is kept from.
         let mut held_elsewhere = HashMap::new();
         let mut moved_here = BTreeSet::new();
+        let mut went_another_way = false;
         let mut save_previous = BTreeSet::new();
         let mut restore = HashMap::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
@@ -447,7 +439,28 @@ impl Archive {
                     Some(OtherFile::HasLess) => {
                         moved_here.insert(normalized.session.id.clone());
                     }
+                    Some(OtherFile::Branch) => went_another_way = true,
                     None => {}
+                }
+            }
+        }
+        // The session stays with the other file, and this one has a document of its own from here on. The rules
+        // for a file that is read again are the same there. An unchanged file is only here because words it
+        // shared with the session may be gone from it, so it is written like a new reading.
+        let shared = batch;
+        let own;
+        let (batch, replay) = if went_another_way {
+            own = as_saved_copy(batch);
+            (&own, false)
+        } else {
+            (batch, replay)
+        };
+        // Sessions whose replaced file still holds every message accepted from the file before it.
+        let mut carried_on = BTreeSet::new();
+        if !replay && matches!(batch.mode, ImportMode::Snapshot) {
+            for normalized in &batch.sessions {
+                if renumbered_only(tx, &key, batch.source.generation, normalized)? {
+                    carried_on.insert(normalized.session.id.clone());
                 }
             }
         }
@@ -494,6 +507,11 @@ impl Archive {
                 tx.execute("DELETE FROM unchecked_sources WHERE source_key=?1", params![key])?;
             }
         }
+        if went_another_way {
+            for n in &shared.sessions {
+                leave_session(tx, &key, &n.session.id)?;
+            }
+        }
         for normalized in &batch.sessions {
             // A requested replay only fills gaps, or takes over from a deleted owner.
             // It must not replace unrelated sessions or reapply live actions.
@@ -538,6 +556,8 @@ impl Archive {
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
                 if save_previous.contains(&session.id) {
+                    // Another copy that agreed with this branch does not agree with the session any more.
+                    read_others_again(tx, &key, &session.id)?;
                     save_fork(tx, previous)?;
                 } else if moved_here.contains(&session.id) {
                     // This file has every message. The rows come back below under its ids. Tokens that only the
@@ -604,6 +624,10 @@ impl Archive {
             )?;
             if let Some(earlier) = replaced {
                 earlier.save(tx, &key, &session.id)?;
+            }
+            if keeps_branches(&batch.source) && loses_words(tx, &session.id, normalized)? {
+                // A copy that agreed until now can have them, and gets a document of its own if it must.
+                read_others_again(tx, &key, &session.id)?;
             }
             if matches!(batch.mode, ImportMode::Snapshot) && !new_generation {
                 if only_got_shorter(tx, &key, batch.source.generation, normalized)? {
@@ -1751,6 +1775,8 @@ enum OtherFile {
     HasLess,
     /// A better placed transcript disagrees with an archived branch.
     Fork,
+    /// This file disagrees with the session, which stays where it is. It gets a document of its own.
+    Branch,
     /// A known backup can supply only the part beyond the owner's messages.
     Restore { common: usize },
     Conflict(u32),
@@ -1782,16 +1808,22 @@ fn against_other_file(
     let mut accepted = if recovering { decode_rows(&mut real, params![stored.id])? } else { load_messages(tx, &stored.id)? };
     // Cline gives the old task's messages IDs and times when it continues
     // them as a session. Compare the words before treating that as a fork.
-    if !replay {
-        if let Some(comparison) = cline_continuation(&stored, &accepted, normalized) {
-            return Ok(Some(comparison));
-        }
+    if let Some(comparison) = cline_continuation(&stored, &accepted, normalized) {
+        return Ok(Some(comparison));
     }
+    let branches = keeps_branches(&normalized.session.provenance);
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
+        // A backup made while the last reply was being written has nothing of its own.
+        if branches && holds_words(&accepted, &normalized.messages) {
+            return Ok(Some(OtherFile::HasAll { cleaned: vec![] }));
+        }
+        if branches && holds_words(&normalized.messages, &accepted) {
+            return Ok(Some(OtherFile::HasLess));
+        }
         // Only a complete new reading in the agent's normal location can
         // displace an archived fork. Do not repurpose a combined history.
-        if !replay && normalized.session.transcript_priority() > stored.transcript_priority()
+        if normalized.session.transcript_priority() > stored.transcript_priority()
             && tx.prepare_cached(
                 "SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key=?2
                  AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1
@@ -1803,13 +1835,17 @@ fn against_other_file(
         }
         // Recovered rows only fill gaps. A copy that goes on in another way there is
         // compared with what the owner itself has, as if nothing had been recovered.
+        let another_way = || Ok(branches.then_some(OtherFile::Branch));
         if recovering || !tx.prepare_cached(
             "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND seq=?2",
         )?.exists(params![stored.id, accepted[at].seq])? {
-            return Ok(None);
+            return another_way();
         }
         accepted = decode_rows(&mut real, params![stored.id])?;
         cleaned = same_start(&accepted, &normalized.messages);
+        if cleaned.is_err() {
+            return another_way();
+        }
     }
     let Ok(cleaned) = cleaned else {
         return Ok(None);
@@ -1828,15 +1864,59 @@ fn against_other_file(
             if positions.get(&m.seq).is_some_and(|old| !same_message(old, m))
                 || ids.get(&m.id).is_some_and(|seq| *seq != m.seq)
             {
-                return Ok(Some(OtherFile::Conflict(m.seq)));
+                return Ok(Some(if branches { OtherFile::Branch } else { OtherFile::Conflict(m.seq) }));
             }
         }
         return Ok(Some(OtherFile::Restore { common: old }));
     }
     Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
 }
+/// The agents with one file per conversation, whose whole folder is read, so also a backup next to it. A copy
+/// that went another way is kept as a document of its own there. For the others it is refused and named.
+fn keeps_branches(source: &SourceProvenance) -> bool {
+    matches!(source.adapter_id.as_str(), "cline" | "roo-code" | "kilo-code" | "continue")
+}
 fn copy_id(session: &Session) -> String {
     normalized_session_id(&session.provenance.store.id, None, &session.provenance.source_path)
+}
+
+fn name_saved_copy(copy: &mut Session) {
+    copy.id = copy_id(copy);
+    copy.native_id = None;
+    copy.title = Some(format!("Saved copy of {}", copy.title.as_deref().unwrap_or(&copy.provenance.source_path)));
+}
+/// The same reading as a document that is named after its file instead of the agent's session.
+fn as_saved_copy(batch: &ImportBatch) -> ImportBatch {
+    let mut batch = batch.clone();
+    let (key, generation) = (batch.source.key(), batch.source.generation);
+    for n in &mut batch.sessions {
+        name_saved_copy(&mut n.session);
+        for m in &mut n.messages {
+            m.session_id.clone_from(&n.session.id);
+            m.id = normalized_message_id(&n.session.id, m.native_id.as_deref(), &key, generation, m.seq);
+        }
+    }
+    batch
+}
+/// Takes a file out of a session that another file has. Messages that it had put into a gap there go with it.
+fn leave_session(tx: &Transaction<'_>, key: &str, id: &str) -> Result<()> {
+    if tx.execute("DELETE FROM messages WHERE session_id=?1 AND source_key=?2 AND restored=1", params![id, key])? > 0 {
+        // A third file can still have them.
+        read_others_again(tx, key, id)?;
+        if let Some(mut owner) = stored_session(tx, id)? {
+            finish_session(tx, &mut owner)?;
+        }
+    }
+    tx.execute("DELETE FROM source_sessions WHERE source_key=?1 AND session_id=?2", params![key, id])?;
+    Ok(())
+}
+/// Whether a new reading of a session leaves out words the archive has of it now. A last reply that grew has them.
+fn loses_words(tx: &Transaction<'_>, id: &str, new: &NormalizedSession) -> Result<bool> {
+    Ok(!holds_words(&new.messages, &load_messages(tx, id)?))
+}
+/// Whether `all` starts with every message of `part`, whose last reply can still have been growing.
+fn holds_words(all: &[Message], part: &[Message]) -> bool {
+    part.len() <= all.len() && session_continues_task(part, all)
 }
 
 /// Keep the old branch as a document identified by its original file. Its
@@ -1845,9 +1925,7 @@ fn copy_id(session: &Session) -> String {
 fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
     let key = copy.provenance.key();
     let original = copy.id.clone();
-    copy.id = copy_id(&copy);
-    copy.native_id = None;
-    copy.title = Some(format!("Saved copy of {}", copy.title.as_deref().unwrap_or(&copy.provenance.source_path)));
+    name_saved_copy(&mut copy);
     write_session(tx, &copy)?;
     tx.execute("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
         params![copy.id, key, original])?;
@@ -1863,8 +1941,7 @@ fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
     index_session(tx, &copy, &messages)
 }
 
-/// Only the final assistant text may grow. A second tool call, a changed
-/// prompt or a different reply must still go through the conflict check.
+/// Compares a task with the Cline session that continues it. Anything else goes through the usual check.
 fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession) -> Option<OtherFile> {
     if new.session.provenance.adapter_id != "cline" {
         return None;
@@ -1877,17 +1954,8 @@ fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession
     if !matches!(task_path.rsplit('/').next(), Some("task_metadata.json" | "api_conversation_history.json" | "ui_messages.json")) {
         return None;
     }
-    for (i, (a, b)) in task.iter().zip(session).enumerate() {
-        if a.seq != b.seq || a.role != b.role {
-            return None;
-        }
-        let finished = i + 1 == task.len() && a.role == "assistant"
-            && matches!((&a.blocks[..], &b.blocks[..]),
-                ([ContentBlock::Text { text: start }], [ContentBlock::Text { text }])
-                    if text.starts_with(start));
-        if a.blocks != b.blocks && !finished {
-            return None;
-        }
+    if !session_continues_task(task, session) {
+        return None;
     }
     let longer = new.messages.len() > old.len();
     let continued = new.messages.len() == old.len() && new.session.transcript_priority() == 2;
@@ -1978,6 +2046,9 @@ fn stored_session(tx: &Connection, id: &str) -> Result<Option<Session>> {
 fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     for n in &b.sessions {
         let Some(current) = stored_session(tx, &n.session.id)? else {
+            if keeps_branches(&b.source) && stored_session(tx, &copy_id(&n.session))?.is_some() {
+                continue;
+            }
             return invalid("checkpoint replay contains an unknown session");
         };
         // Another file owns the session metadata and may have replaced some of

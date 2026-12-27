@@ -18,8 +18,28 @@ fn read(root: &Path, id: &str) -> Vec<ImportBatch> {
 
 fn scan(a: &Archive, root: &Path, id: &str) {
     a.register_agent(&agent(id)).unwrap();
-    for b in read(root, id) {
-        a.clear_diagnostics(&b.source.key()).unwrap();
+    for mut b in read(root, id) {
+        let key = b.source.key();
+        // As the app does: a changed file is the next revision, a shorter one the next generation.
+        if let Some(old) = a.source_checkpoint(&key).unwrap() {
+            let (now, before) = (&mut b.source.checkpoint, &old.checkpoint);
+            b.source.generation = old.generation;
+            now.revision = before.revision;
+            if *now != *before {
+                now.revision += 1;
+            }
+            if now.offset < before.offset || now.records < before.records {
+                b.source.generation += 1;
+                now.revision = 1;
+            }
+            for n in &mut b.sessions {
+                n.session.provenance = b.source.clone();
+                for m in &mut n.messages {
+                    m.id = normalized_message_id(&n.session.id, m.native_id.as_deref(), &key, b.source.generation, m.seq);
+                }
+            }
+        }
+        a.clear_diagnostics(&key).unwrap();
         a.import_batch(&b).unwrap();
     }
 }
@@ -54,10 +74,15 @@ fn live_task_precedes_a_divergent_backup() {
         let a = Archive::in_memory().unwrap();
         for _ in 0..2 {
             scan(&a, root, id);
-            assert_eq!((hits(&a, "current"), hits(&a, "discarded")), (1, 0), "{id}");
-            assert_eq!(a.stats().unwrap().sessions, 1);
-            assert!(a.recent_diagnostics(10).unwrap().iter().any(|d|
-                d.code == "conflict" && d.message.contains("-backup/")));
+            assert_eq!((hits(&a, "current"), hits(&a, "discarded")), (1, 1), "{id}");
+            assert_eq!(a.stats().unwrap().sessions, 2);
+            for (word, native) in [("current", Some("s")), ("discarded", None)] {
+                let hit = a.search(word, &Default::default()).unwrap().remove(0);
+                let found = a.get_session(&hit.session_id).unwrap().unwrap();
+                assert_eq!(found.native_id.as_deref(), native, "{id}");
+                assert_eq!(found.title.unwrap_or_default().contains("Saved copy"), native.is_none(), "{id}");
+            }
+            assert!(a.recent_diagnostics(10).unwrap().iter().all(|d| d.code != "conflict"));
         }
     }
 }
@@ -169,5 +194,35 @@ fn a_partial_session_does_not_hide_a_longer_task() {
         scan(&a, root, "cline");
         assert_eq!(hits(&a, "part"), 1);
         assert_eq!(a.stats().unwrap().messages, 2);
+    }
+}
+
+#[test]
+fn a_saved_copy_takes_its_own_tokens_along_and_no_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let a = Archive::in_memory().unwrap();
+    let tokens = |word: &str| {
+        let hit = a.search(word, &Default::default()).unwrap().remove(0);
+        a.get_session(&hit.session_id).unwrap().unwrap().usage.input_tokens
+    };
+    let save = |folder: &str, tokens: u64, words: &str| {
+        write(root, &format!("{folder}/s/task_metadata.json"), &format!(r#"{{"taskId":"s","tokensIn":{tokens}}}"#));
+        let messages: Vec<_> = words.split(' ').map(|w| format!(r#"{{"role":"user","content":"{w}"}}"#)).collect();
+        write(root, &format!("{folder}/s/api_conversation_history.json"), &format!("[{}]", messages.join(",")));
+    };
+    // The longer backup takes the session over from the shorter one, with its tokens.
+    save("tasks-old", 100, "alpha beta");
+    scan(&a, root, "cline");
+    save("tasks-backup", 150, "alpha beta third");
+    scan(&a, root, "cline");
+    assert_eq!(tokens("third"), Some(150));
+    // Then the usual folder has another branch, which grows.
+    for (count, words) in [(120, "alpha other"), (130, "alpha other more")] {
+        save("tasks", count, words);
+        for _ in 0..2 {
+            scan(&a, root, "cline");
+            assert_eq!((tokens("other"), tokens("third"), tokens("beta")), (Some(count), Some(150), Some(100)));
+        }
     }
 }

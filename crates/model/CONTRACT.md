@@ -174,11 +174,12 @@ An import may replace a session only when it preserves the earlier content.
   another importer version read them, only those at a time the new file has no count for.
 - Cline can give a task new message IDs and times when it continues it in a session. Compare
   roles and blocks at each position. The final assistant reply may gain text at its end.
-- When an agent's usual transcript conflicts with a previously archived backup or old task,
-  follow the folder order in SPEC.md. Keep the earlier branch as a separate saved copy under
-  its source path ID with no native session ID. Its messages take IDs under that session
-  and its usage stays with it. This requires a single source and generation of messages,
-  no restored rows and a free path ID. Otherwise keep the archive as it is and report the conflict.
+- When two transcripts of Cline, Roo Code, Kilo Code or Continue disagree, both stay. The folder
+  order in SPEC.md says which one is the session. The other one is a saved copy under its source
+  path ID with no native session ID. Its messages take IDs under that session and its usage stays
+  with it. An archived session makes room only with a single source and generation of messages, no
+  restored rows and a free path ID. Otherwise it stays and the better placed file is the saved copy.
+- When a reading of such a session leaves words out, the other sources of the session are read again.
 
 When neither file has all of the other and no two messages want the same place, the session
 has the messages and the usage events of both, by the same rule.

@@ -15,7 +15,7 @@ use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
-use crate::model::{ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
+use crate::model::{session_continues_task, ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -30,7 +30,6 @@ pub fn parse_batches(
     root: &Path,
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     let mut batches = Vec::new();
-    let mut continued = HashMap::new();
 
     // 1. Scan for session directories: sessions/<session-id>/
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
@@ -65,17 +64,14 @@ pub fn parse_batches(
                         path,
                         &messages_path,
                     ) {
-                        let n = &batch.sessions[0];
-                        if n.session.transcript_priority() == 2 {
-                            let len = continued.entry(n.session.id.clone()).or_insert(0);
-                            *len = (*len).max(n.messages.len());
-                        }
                         batches.push(batch);
                     }
                 }
             }
         }
     }
+
+    let sessions = batches.len();
 
     // 2. Scan for VS Code extension tasks: tasks/<taskId>/
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
@@ -100,15 +96,26 @@ pub fn parse_batches(
                 &api_path,
                 &meta_path,
             ) {
-                // A session that Cline has only started writing can still
-                // be missing part or all of the task it continued.
-                let n = &batch.sessions[0];
-                if continued.get(&n.session.id).copied().unwrap_or(0) < n.messages.len() {
-                    batches.push(batch);
-                }
+                batches.push(batch);
             }
         }
     }
+
+    // Leave out a task only when a session has all of its words. One that Cline has only started writing can
+    // miss some, and one that went another way after an edit says something else.
+    let (sessions, tasks) = batches.split_at(sessions);
+    let mut continued: HashMap<&str, Vec<&[Message]>> = HashMap::new();
+    for n in sessions.iter().map(|b| &b.sessions[0]).filter(|n| n.session.transcript_priority() == 2) {
+        continued.entry(&n.session.id).or_default().push(&n.messages);
+    }
+    let mut keep: Vec<bool> = vec![true; sessions.len()];
+    keep.extend(tasks.iter().map(|b| &b.sessions[0]).map(|task| {
+        !continued.get(task.session.id.as_str()).into_iter().flatten().any(|session| {
+            task.messages.len() <= session.len() && session_continues_task(&task.messages, session)
+        })
+    }));
+    let mut keep = keep.into_iter();
+    batches.retain(|_| keep.next().unwrap_or(true));
 
     // Keep an empty manifest as a summary only when there is no transcript.
     let mut seen_ids: HashSet<_> = batches.iter().map(|b| &b.sessions[0])
