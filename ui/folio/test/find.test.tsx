@@ -10,6 +10,22 @@ function total() {
   return Number(status().textContent?.split(" of ")[1]);
 }
 
+const toolOnly = {
+  ...mockSessions.refactor,
+  messages: [],
+  toolCalls: [
+    {
+      session_id: mockSessions.refactor.session.id,
+      seq: 1,
+      name: "search_code",
+      input_summary: "tool-only-needle",
+      result_summary: "finished",
+      files: [],
+      status: "ok" as const,
+    },
+  ],
+};
+
 describe("find in session", () => {
   it("keeps hits separate for two tools and diffs in the same message", async () => {
     const source = mockSessions.refactor;
@@ -146,6 +162,14 @@ describe("find in session", () => {
     const marks = [...page().querySelectorAll("[data-find-match]")];
     expect(marks.length).toBeGreaterThan(1);
     expect(marks.some((mark) => mark.closest("[data-marginalia]"))).toBe(true);
+  });
+
+  it("searches tool notes when the session has no body blocks", async () => {
+    const { page } = renderFolio(toolOnly);
+    expect(page().textContent).toContain("tool-only-needle");
+    await user.type(findInput(), "tool-only-needle");
+    expect(total()).toBe(1);
+    expect(page().querySelector("[data-find-match]")?.textContent).toBe("tool-only-needle");
   });
 
   it("jumps the virtualised page to the match block", async () => {

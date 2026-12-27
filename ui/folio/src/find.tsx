@@ -118,7 +118,10 @@ export function collectUnits(plan: BlockPlan): Unit[] {
   const out: Unit[] = [];
   const notesByAnchor = new Map<number, MarginalNote[]>();
   for (const note of plan.marginalia) {
-    if (note.anchorIndex === null) continue;
+    if (note.anchorIndex === null) {
+      noteUnits(note, 0, out);
+      continue;
+    }
     const bucket = notesByAnchor.get(note.anchorIndex) ?? [];
     bucket.push(note);
     notesByAnchor.set(note.anchorIndex, bucket);
