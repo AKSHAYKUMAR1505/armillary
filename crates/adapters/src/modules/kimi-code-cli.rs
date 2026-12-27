@@ -105,25 +105,36 @@ pub fn process(
                 },
             };
 
-            if let Ok(state_doc) = crate::readers::json::parse_json(&source_bytes.bytes) {
-                let wire_content = match wire.map(|b| parse_jsonl(&b.bytes[..])).transpose() {
-                    Ok(records) => records,
-                    Err(e) => {
-                        batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
-                        continue;
-                    }
-                };
-
-                if let Some(sess) = parse_kimi_session(adapter, &provenance, &state_doc, wire_content.as_deref()) {
-                    batches.push(ImportBatch {
-                        source: provenance,
-                        mode: ImportMode::Snapshot,
-                        read_status: ReadStatus::Complete,
-                        sessions: vec![sess],
-                        diagnostics: vec![],
-                        live_updates: vec![],
-                    });
+            let state_doc = match crate::readers::json::parse_json(&source_bytes.bytes) {
+                Ok(state_doc) => state_doc,
+                Err(e) => {
+                    batches.push(super::shared::failed_file_batch(
+                        adapter,
+                        source,
+                        context,
+                        &relative,
+                        &ReaderError::DamagedLine(e.to_string()),
+                    ));
+                    continue;
                 }
+            };
+            let wire_content = match wire.map(|b| parse_jsonl(&b.bytes[..])).transpose() {
+                Ok(records) => records,
+                Err(e) => {
+                    batches.push(super::shared::failed_part_batch(adapter, source, context, &relative, &wire_name, &e));
+                    continue;
+                }
+            };
+
+            if let Some(sess) = parse_kimi_session(adapter, &provenance, &state_doc, wire_content.as_deref()) {
+                batches.push(ImportBatch {
+                    source: provenance,
+                    mode: ImportMode::Snapshot,
+                    read_status: ReadStatus::Complete,
+                    sessions: vec![sess],
+                    diagnostics: vec![],
+                    live_updates: vec![],
+                });
             }
         }
     }

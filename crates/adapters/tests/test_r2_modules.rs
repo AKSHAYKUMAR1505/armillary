@@ -1,7 +1,7 @@
 use orrery_adapters::builtins::get_builtin_adapter;
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::model::{
-    normalized_session_id, ContentBlock, Message, NormalizedSession,
+    normalized_session_id, ContentBlock, Message, NormalizedSession, ReadStatus,
 };
 use rusqlite::Connection;
 use std::fs::{self, File};
@@ -542,4 +542,25 @@ fn test_r2_kimi_schema_drift_unknown_records() {
     assert_eq!(sessions[0].messages.len(), 2);
     assert_eq!(message_text(&sessions[0].messages[0]), "Run health check");
     assert_eq!(message_text(&sessions[0].messages[1]), "All systems healthy");
+}
+
+#[test]
+fn test_r2_kimi_damaged_state_file_is_named() {
+    let adapter = get_builtin_adapter("kimi-code-cli").unwrap();
+    let dir = tempdir().unwrap();
+    let session = dir.path().join("sessions/wd_broken/ses_broken");
+    fs::create_dir_all(session.join("agents/main")).unwrap();
+    fs::write(
+        session.join("agents/main/wire.jsonl"),
+        b"{\"type\":\"context.append_message\",\"message\":{\"role\":\"user\",\"content\":\"keep this prompt\"}}\n",
+    )
+    .unwrap();
+    for damaged in ["{\"id\":", ""] {
+        fs::write(session.join("state.json"), damaged).unwrap();
+        let batches = AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].read_status, ReadStatus::Failed, "{damaged:?} was not reported");
+        let told: Vec<_> = batches[0].diagnostics.iter().map(|d| (d.code.as_str(), d.message.as_str())).collect();
+        assert_eq!(told, [("damaged_line", "Not updated, damaged line in sessions/wd_broken/ses_broken/state.json")]);
+    }
 }

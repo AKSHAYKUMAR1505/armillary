@@ -3373,6 +3373,41 @@ mod skip_notices {
         assert_eq!(archive.stats().unwrap().sessions, 1);
     }
 
+    /// The session stays as it was, and the Field Guide names the file until it is whole again.
+    #[test]
+    fn a_damaged_kimi_state_file_is_named_until_it_is_whole() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let state = dir.join("sessions/w/s1/state.json");
+        std::fs::create_dir_all(dir.join("sessions/w/s1/agents/main")).unwrap();
+        let line = r#"{"type":"context.append_message","message":{"role":"user","content":"quillfern"}}"#;
+        std::fs::write(dir.join("sessions/w/s1/agents/main/wire.jsonl"), format!("{line}\n")).unwrap();
+        let whole = r#"{"id":"s1","title":"One","updatedAt":"2026-10-12T12:00:00Z"}"#;
+        std::fs::write(&state, whole).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let kept = || {
+            let page = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap();
+            let titles: Vec<_> = page.items.into_iter().map(|s| s.title.unwrap()).collect();
+            (titles, archive.search("quillfern", &orrery_archive::SearchFilter::default()).unwrap().len())
+        };
+
+        run(&archive, &targets);
+        assert_eq!((notices(&archive), kept()), (vec![], (vec!["One".to_string()], 1)));
+        std::fs::write(&state, &whole[..20]).unwrap();
+        for _ in 0..2 {
+            let (errors, _) = run(&archive, &targets);
+            let told = "Not updated, damaged line in sessions/w/s1/state.json";
+            assert!(!errors.is_empty() && errors.iter().all(|e| e == told), "{errors:?}");
+            assert_eq!(notices(&archive), [told]);
+            assert_eq!(kept(), (vec!["One".to_string()], 1));
+        }
+        std::fs::write(&state, whole).unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+        assert_eq!(kept(), (vec!["One".to_string()], 1));
+    }
+
     #[test]
     fn a_folder_name_changes_nothing_in_a_notice() {
         let home = crate::archive_api::testkit::tmp();
