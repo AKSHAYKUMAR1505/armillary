@@ -17,9 +17,18 @@ fn read(root: &Path, id: &str) -> Vec<ImportBatch> {
 }
 
 fn scan(a: &Archive, root: &Path, id: &str) {
+    scan_as(a, root, id, None);
+}
+
+/// `records`: the count for every file, as from a reader that does not count messages.
+fn scan_as(a: &Archive, root: &Path, id: &str, records: Option<u64>) {
     a.register_agent(&agent(id)).unwrap();
     for mut b in read(root, id) {
         let key = b.source.key();
+        if let Some(records) = records {
+            b.source.checkpoint.records = records;
+            b.sessions.iter_mut().for_each(|n| n.session.provenance = b.source.clone());
+        }
         // As the app does: a changed file is the next revision, a shorter one the next generation.
         if let Some(old) = a.source_checkpoint(&key).unwrap() {
             let (now, before) = (&mut b.source.checkpoint, &old.checkpoint);
@@ -229,7 +238,8 @@ fn a_saved_copy_takes_its_own_tokens_along_and_no_others() {
 
 #[test]
 fn the_usual_folder_is_known_by_any_letter_case() {
-    for (live, backup) in [("Tasks", "tasks-backup"), ("TASKS", "Tasks-old")] {
+    // By path alone, which breaks a tie, each of these backups would come before its live folder.
+    for (live, backup) in [("Tasks", "Old"), ("TASKS", "Backup")] {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), &TASK.replace("tasks", backup), &OLD.replace("part", "discarded"));
         write(dir.path(), &TASK.replace("tasks", live), &OLD.replace("part", "current"));
@@ -237,5 +247,65 @@ fn the_usual_folder_is_known_by_any_letter_case() {
         scan(&a, dir.path(), "roo-code");
         let hit = a.search("current", &Default::default()).unwrap().remove(0);
         assert_eq!(a.get_session(&hit.session_id).unwrap().unwrap().native_id.as_deref(), Some("s"), "{live}");
+    }
+}
+
+#[test]
+fn a_copy_that_went_another_way_does_not_keep_the_session_when_its_file_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let a = Archive::in_memory().unwrap();
+    let backup = TASK.replace("tasks", "tasks-backup");
+    write(root, TASK, OLD);
+    write(root, &backup, OLD);
+    scan(&a, root, "cline");
+    write(root, &backup, &OLD.replace("part", "other"));
+    scan(&a, root, "cline");
+    assert_eq!((hits(&a, "part"), hits(&a, "other")), (1, 1));
+    let sources = read(root, "cline").into_iter().map(|b| a.source_checkpoint(&b.source.key()).unwrap().unwrap());
+    let (live, copy): (Vec<_>, Vec<_>) = sources.partition(|s| s.source_path == TASK);
+    assert_eq!(a.source_totals(&copy[0].key()).unwrap(), (1, 2), "it has its own document and no other");
+    a.confirm_source_deleted(&ConfirmedSourceDeletion {
+        source: live[0].clone(),
+        evidence: common::evidence("confirmed_source_deletion"),
+    }).unwrap();
+    assert_eq!((hits(&a, "part"), hits(&a, "other")), (0, 1));
+    assert_eq!(a.stats().unwrap().sessions, 1);
+}
+
+#[test]
+fn a_copy_that_goes_another_way_takes_its_recovered_messages_along() {
+    for third in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a = Archive::in_memory().unwrap();
+        let save = |folder: &str, words: &str| {
+            let messages: Vec<_> = words.split(' ').map(|w| format!(r#"{{"role":"user","content":"{w}"}}"#)).collect();
+            write(root, &TASK.replace("tasks", folder), &format!("[{}]", messages.join(",")));
+        };
+        // A gap is only filled when the numbers of the file do not show that it got shorter.
+        let scan = || for _ in 0..2 {
+            scan_as(&a, root, "cline", Some(1));
+        };
+        let found = || {
+            let hit = a.search("beta", &Default::default()).unwrap().remove(0);
+            (a.session_messages(&hit.session_id).unwrap().len(), hits(&a, "gamma"))
+        };
+        let full = "alpha beta gamma delta";
+        save("tasks", full);
+        save("tasks-backup", full);
+        scan();
+        save("tasks", "alpha beta");
+        scan();
+        assert_eq!(found(), (4, 1));
+        if third {
+            save("tasks-old", full);
+            scan();
+        }
+        save("tasks-backup", "alpha other");
+        scan();
+        // Now only the third file can still have them.
+        assert_eq!(found(), if third { (4, 1) } else { (2, 0) }, "third file: {third}");
+        assert_eq!(hits(&a, "other"), 1);
     }
 }
