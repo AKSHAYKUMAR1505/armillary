@@ -180,6 +180,7 @@ An import may replace a session only when it preserves the earlier content.
   with it. An archived session makes room only with a single source and generation of messages, no
   restored rows and a free path ID. Otherwise it stays and the better placed file is the saved copy.
 - When a reading of such a session leaves words out, the other sources of the session are read again.
+  If such a reading is refused, the source is read again at every import until it can come in.
 
 When neither file has all of the other and no two messages want the same place, the session
 has the messages and the usage events of both, by the same rule.

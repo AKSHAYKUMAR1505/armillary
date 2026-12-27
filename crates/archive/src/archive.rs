@@ -279,6 +279,8 @@ impl Archive {
         }
         // Only a complete snapshot spends the request, even if refused. A failed read
         // can be tried on the next scan, and a database failure rolls back the request.
+        // A refused copy that would have had a document of its own keeps the request, so
+        // that its words are not forgotten and the file is named until it can come in.
         let again = batch.read_status == ReadStatus::Complete
             && matches!(batch.mode, ImportMode::Snapshot)
             && is_read_again(&tx, &key)?;
@@ -289,6 +291,11 @@ impl Archive {
         // A conflict discovered during insertion must survive rollback.
         let mut notice = None;
         let result = Self::apply_batch(&tx, batch, again, &mut notice);
+        let refused = match &result {
+            Ok(outcome) => outcome.reason.as_deref() == Some("conflicting_sequence"),
+            Err(_) => notice.is_some(),
+        };
+        let ask_again = again && refused && keeps_branches(&batch.source);
         if let Err(e) = &result {
             let rejected = notice.unwrap_or_else(|| ImportDiagnostic {
                 source_key: key,
@@ -298,6 +305,9 @@ impl Archive {
             });
             if again && matches!(e, ArchiveError::Invalid(_)) {
                 tx.execute_batch("ROLLBACK TO reread")?;
+                if ask_again {
+                    request_reading(&tx, &batch.source.key())?;
+                }
                 diagnostic(&tx, &batch.source.adapter_id, &rejected)?;
                 tx.commit()?;
             } else {
@@ -305,6 +315,9 @@ impl Archive {
                 diagnostic(&conn, &batch.source.adapter_id, &rejected)?;
             }
         } else {
+            if ask_again {
+                request_reading(&tx, &batch.source.key())?;
+            }
             tx.commit()?;
         }
         result
@@ -1164,6 +1177,10 @@ fn queue_copies_of_older_writes(tx: &Transaction<'_>) -> Result<()> {
 }
 fn is_read_again(conn: &Connection, key: &str) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM read_again JOIN sources USING(source_key) WHERE source_key=?1 AND tombstoned=0)", params![key], |r| r.get(0))?)
+}
+fn request_reading(tx: &Transaction<'_>, key: &str) -> Result<()> {
+    tx.execute("INSERT OR IGNORE INTO read_again(source_key) SELECT source_key FROM sources WHERE source_key=?1", params![key])?;
+    Ok(())
 }
 /// Asks for one more read of the other live files that have a session.
 fn read_others_again(tx: &Transaction<'_>, key: &str, session: &str) -> Result<()> {

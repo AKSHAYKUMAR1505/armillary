@@ -3692,6 +3692,33 @@ mod skip_notices {
     }
 
     #[test]
+    fn a_refused_copy_is_named_until_it_agrees_again() {
+        // The extension's tasks have no message IDs and the sessions have them, which are refused in two places.
+        for live in ["tasks", "sessions"] {
+            let home = crate::archive_api::testkit::tmp();
+            let (root, targets) = cline_store(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let backup = format!("{live}-backup");
+            for (folder, text) in [(live, "aa xx yy"), (&backup, "aa bb cc"), (&backup, "aa xx"), (live, "aa ww zz")] {
+                conversation(&root, folder, &words(text));
+                run(&archive, &targets);
+            }
+            for scan in 1..=3 {
+                assert_eq!(missing(&archive, &words("aa ww zz")), [""; 0], "{live}, scan {scan}");
+                assert_eq!(missing(&archive, &words("aa xx")), ["xx"], "{live}, scan {scan}");
+                let told = notices(&archive);
+                assert!(told.len() == 1 && told[0].contains(&format!("in {backup}/s/")), "{live}, scan {scan}: {told:?}");
+                run(&archive, &targets);
+            }
+            conversation(&root, &backup, &words("aa ww zz"));
+            for _ in 0..2 {
+                run(&archive, &targets);
+                assert_eq!(notices(&archive), [""; 0], "{live}");
+            }
+        }
+    }
+
+    #[test]
     fn a_replaced_file_is_named_until_it_agrees_again() {
         let home = crate::archive_api::testkit::tmp();
         let root = home.path().join(".claude");
