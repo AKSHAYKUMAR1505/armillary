@@ -616,6 +616,7 @@ fn normalize_one(
             });
         }
     }
+    let source_key = provenance.key();
     let r = mapping.records.as_ref();
     for (index, record) in records.iter().enumerate() {
         if index >= MAX_SOURCE_RECORDS {
@@ -662,7 +663,7 @@ fn normalize_one(
                 id: normalized_message_id(
                     &session_id,
                     shape.native_event.as_deref(),
-                    &provenance.key(),
+                    &source_key,
                     provenance.generation,
                     (index + 1) as u32,
                 ),
@@ -712,7 +713,7 @@ fn normalize_one(
                     event_id: normalized_usage_id(
                         &session_id,
                         event_key.as_deref(),
-                        &provenance.key(),
+                        &source_key,
                         provenance.generation,
                         (index + 1) as u32,
                     ),

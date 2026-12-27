@@ -975,3 +975,17 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
          UPDATE search_rows SET text_version=1;");
     check(); // A build that indexed JSON string arguments before decoding them.
 }
+
+#[test]
+fn projects_of_an_agent_are_listed_once() {
+    let a = archive();
+    for (profile, root) in [("p", Some("/x/one")), ("q", Some("/x/one")), ("r", Some("/x/two")), ("s", None)] {
+        let mut b = batch(1, 1, profile);
+        b.sessions[0].session.project_root = root.map(Into::into);
+        a.import_batch(&b).unwrap();
+    }
+    let mut projects = a.projects_of_agent("test").unwrap();
+    projects.sort();
+    assert_eq!(projects, ["/x/one", "/x/two"]);
+    assert!(a.projects_of_agent("nobody").unwrap().is_empty());
+}
