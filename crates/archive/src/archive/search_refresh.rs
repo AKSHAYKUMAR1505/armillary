@@ -9,6 +9,24 @@ use std::time::Duration;
 const PAGE: u32 = 128;
 const MAX_WRITES: usize = 8;
 const MAX_BYTES: usize = 64 * 1024;
+/// What the log's file may keep, about the 1,000 pages after which SQLite copies them into the archive.
+const LOG_BYTES: u64 = 4 << 20;
+/// The app ends without closing the archive, so the log's file stays. An import cuts it to nothing at its end. If a
+/// reader is in the way, this has SQLite cut it to 4 MB, or to the end of the new log, when a commit starts the log
+/// again. Both happen only when all of the old log is copied and nobody reads it. While an import runs there is no
+/// such limit: the file would only have to grow again.
+pub(super) const LOG_FILE: &str = "PRAGMA journal_size_limit=4194304";
+/// How long rusqlite has a connection wait for another one's lock.
+const BUSY: Duration = Duration::from_secs(5);
+/// While an import runs: a page cache of 32 MB instead of 2, because message ids are spread over their whole index,
+/// and a log of 64 MB, because an import writes the same pages many times. Usually the copying is also what syncs
+/// the log, so with a longer one every commit has to be synced. SQLite does that inside the commit, no matter what
+/// another copy of the app writes. If a step fails the later ones are left out, and what is set then is safe too.
+const IMPORTING: &str = "PRAGMA cache_size=-32768; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=16000;
+    PRAGMA journal_size_limit=-1";
+const USUAL: &str = "PRAGMA wal_autocheckpoint=1000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2000";
+/// With less free space than this the log must not take what the archive needs to grow.
+const FREE_SPACE: u64 = 1 << 30;
 
 /// Includes time waiting for the archive connection, not just time inside SQLite.
 #[must_use]
@@ -17,13 +35,31 @@ pub struct ImportGuard(Arc<Archive>);
 impl Drop for ImportGuard {
     fn drop(&mut self) {
         self.0.imports.fetch_sub(1, Ordering::SeqCst);
+        self.0.set_room();
     }
 }
 
 impl Archive {
     pub fn prioritize_import(self: &Arc<Self>) -> ImportGuard {
         self.imports.fetch_add(1, Ordering::SeqCst);
+        self.set_room();
         ImportGuard(self.clone())
+    }
+
+    /// Sets what fits the number of imports. Without it an import is only slower.
+    fn set_room(&self) {
+        let Ok(conn) = self.conn.lock() else { return };
+        // Counted under the lock, so that the last guard to come or go decides.
+        if self.imports.load(Ordering::SeqCst) != 0 && has_space(free_space(&conn)) {
+            let _ = conn.execute_batch(IMPORTING);
+        } else if conn.execute_batch(USUAL).and_then(|()| conn.execute_batch(LOG_FILE)).is_ok()
+            && log_bytes(&conn) > LOG_BYTES
+        {
+            // Copy first, so that another copy of the app can write meanwhile. Then cut, without waiting for readers.
+            let _ = conn.busy_timeout(Duration::ZERO);
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA wal_checkpoint(TRUNCATE)");
+            let _ = conn.busy_timeout(BUSY);
+        }
     }
 
     /// Stop and join this worker before replacing the file. Unpark it on stop
@@ -90,6 +126,7 @@ impl Archive {
             )?;
             db.busy_timeout(Duration::ZERO)?;
             db.pragma_update(None, "synchronous", "NORMAL")?;
+            db.execute_batch(LOG_FILE)?;
             if !db.prepare(HAS_SEARCH_VERSION)?.exists([])? {
                 let tx = writing(&mut db)?;
                 if !tx.prepare(HAS_SEARCH_VERSION)?.exists([])? {
@@ -121,6 +158,30 @@ enum Step {
 struct Page {
     last: i64,
     rows: Vec<(i64, Option<String>)>,
+}
+
+/// What the disk of the archive has left, if the system says so.
+fn free_space(db: &Connection) -> Option<u64> {
+    #[cfg(unix)]
+    if let Some(path) = db.path().filter(|p| !p.is_empty()) {
+        let path = std::ffi::CString::new(path).ok()?;
+        let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: the path ends with a zero byte, and `disk` is only read after statvfs filled it.
+        if unsafe { libc::statvfs(path.as_ptr(), disk.as_mut_ptr()) } == 0 {
+            let disk = unsafe { disk.assume_init() };
+            return Some(disk.f_bavail as u64 * disk.f_frsize as u64);
+        }
+    }
+    None
+}
+
+fn has_space(free: Option<u64>) -> bool {
+    free.is_some_and(|free| free > FREE_SPACE)
+}
+
+/// The size of the log's file. It can be a long one with few pages in it, when the log has just started again.
+fn log_bytes(db: &Connection) -> u64 {
+    db.path().and_then(|path| std::fs::metadata(format!("{path}-wal")).ok()).map_or(0, |file| file.len())
 }
 
 fn data_version(db: &Connection) -> rusqlite::Result<i64> {
@@ -301,6 +362,126 @@ fn prepare_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages in the log, and how many of them are in the archive.
+    fn log_pages(db: &Connection) -> (i64, i64) {
+        db.query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| Ok((r.get(1)?, r.get(2)?))).unwrap()
+    }
+
+    #[test]
+    fn a_longer_log_comes_only_with_a_sync_of_every_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let a = Arc::new(Archive::open(&path).unwrap());
+        let settings = || {
+            let conn = a.conn.lock().unwrap();
+            ["wal_autocheckpoint", "synchronous", "cache_size", "busy_timeout", "journal_size_limit"]
+                .map(|name| conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)).unwrap())
+        };
+        // 2 is FULL and 1 is NORMAL, which leaves the sync to the copying of the log.
+        let (usual, importing) = ([1000, 1, -2000, 5000, LOG_BYTES as i64], [16000, 2, -32768, 5000, -1]);
+        assert_eq!(settings(), usual);
+        assert!(has_space(free_space(&a.conn.lock().unwrap())), "this test needs 1 GB of free disk space");
+
+        let (first, second) = (a.prioritize_import(), a.prioritize_import());
+        let mut batch = crate::ImportBatch {
+            source: crate::SourceProvenance {
+                store: crate::StoreIdentity::new("test", "fixture://test", "p"),
+                source_id: "s".into(),
+                adapter_id: "test".into(),
+                adapter_version: "1".into(),
+                source_path: "a".into(),
+                file_identity: "f".into(),
+                generation: 1,
+                checkpoint: crate::Checkpoint { revision: 1, offset: 0, records: 0, digest: "0".repeat(64) },
+            },
+            mode: crate::ImportMode::Snapshot,
+            read_status: crate::ReadStatus::Complete,
+            sessions: vec![],
+            diagnostics: vec![],
+            live_updates: vec![],
+        };
+        a.import_batch(&batch).unwrap();
+        assert_eq!(settings(), importing);
+        batch.source.generation = 0;
+        a.import_batch(&batch).unwrap_err();
+        assert_eq!(settings(), importing, "after an error");
+        drop(first);
+        assert_eq!(settings(), importing, "another import still runs");
+
+        let log = || log_pages(&a.conn.lock().unwrap());
+        a.conn.lock().unwrap().execute_batch("CREATE TABLE filler AS SELECT zeroblob(6000000) AS x").unwrap();
+        assert!(log().0 > 1000 && log().1 == 0, "{:?}", log());
+        drop(second);
+        assert_eq!(settings(), usual);
+        assert_eq!(std::fs::metadata(dir.path().join("archive.db-wal")).unwrap().len(), 0, "the import leaves no log");
+        assert_eq!(a.conn.lock().unwrap().query_row("SELECT length(x) FROM filler", [], |r| r.get(0)), Ok(6_000_000));
+
+        // Deleting the archive opens another connection.
+        let import = a.prioritize_import();
+        a.reset_to_empty(&path).unwrap();
+        assert_eq!(settings(), usual);
+        drop(import);
+        assert_eq!(settings(), usual);
+    }
+
+    #[test]
+    fn a_nearly_full_disk_keeps_the_short_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open(&dir.path().join("archive.db")).unwrap();
+        assert!(free_space(&a.conn.lock().unwrap()).is_some());
+        assert_eq!(free_space(&Connection::open_in_memory().unwrap()), None);
+        assert_eq!([None, Some(45 << 20), Some(FREE_SPACE), Some(2 << 30)].map(has_space), [false, false, false, true]);
+    }
+
+    #[test]
+    fn the_file_of_a_long_log_gets_small_again_but_only_when_all_of_it_is_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let a = Arc::new(Archive::open(&path).unwrap());
+        let write = |bytes: i64| {
+            let conn = a.conn.lock().unwrap();
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS filler(x)").unwrap();
+            conn.execute("INSERT INTO filler VALUES(zeroblob(?1))", [bytes]).unwrap();
+        };
+        let file = |name: &str| dir.path().join(name);
+        let size = || std::fs::metadata(file("archive.db-wal")).unwrap().len();
+        let count = |db: &Connection| db.query_row("SELECT count(*) FROM filler", [], |r| r.get::<_, i64>(0)).unwrap();
+
+        let import = a.prioritize_import();
+        write(6_000_000);
+        // Another copy of the app reads an old state, so what comes after it cannot be copied.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(count(&reader), 1);
+        write(6_000_000);
+        drop(import); // Copies what it can and does not wait for the reader.
+        write(1);
+        write(1);
+        let (log, copied) = log_pages(&a.conn.lock().unwrap());
+        assert!(copied < log && size() > 12_000_000, "{copied} of {log} copied, {} bytes", size());
+        // What a killed app leaves now has everything.
+        std::fs::copy(&path, file("left.db")).unwrap();
+        std::fs::copy(file("archive.db-wal"), file("left.db-wal")).unwrap();
+        assert_eq!(count(&Connection::open(file("left.db")).unwrap()), 4);
+
+        reader.execute_batch("COMMIT").unwrap();
+        write(1); // Copies the rest.
+        assert!(size() > 12_000_000);
+        write(1); // Starts the log again.
+        assert!(size() <= LOG_BYTES, "{} bytes", size());
+        assert_eq!(count(&reader), 6);
+
+        // An import that ends just after the log started again: few pages in a long file.
+        let import = a.prioritize_import();
+        write(6_000_000);
+        a.conn.lock().unwrap().execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        write(1);
+        assert!(log_pages(&a.conn.lock().unwrap()).0 < 10 && size() > 6_000_000);
+        drop(import);
+        assert_eq!(size(), 0);
+        assert_eq!(count(&reader), 8);
+    }
 
     #[test]
     fn consecutive_hits_read_one_payload_until_another_writer_commits() {

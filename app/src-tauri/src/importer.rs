@@ -769,29 +769,8 @@ impl Importer {
             let roots = self.archive.projects_of_adapter(agent_id).map_err(|e| e.to_string())?;
             projects.extend(roots.iter().map(|r| project_basename(r)));
         }
-        let mut offset = 0u32;
-        loop {
-            let page = self
-                .archive
-                .sessions_query(&orrery_archive::SessionFilter {
-                    agent: Some(agent_id.to_string()),
-                    limit: Some(200),
-                    offset: Some(offset),
-                    ..Default::default()
-                })
-                .map_err(|e| e.to_string())?;
-            let got = page.items.len() as u32;
-            projects.extend(
-                page.items
-                    .iter()
-                    .filter_map(|s| s.project_root.as_deref())
-                    .map(project_basename),
-            );
-            offset += got;
-            if got == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
+        let roots = self.archive.projects_of_agent(agent_id).map_err(|e| e.to_string())?;
+        projects.extend(roots.iter().map(|r| project_basename(r)));
         projects.sort();
         projects.dedup();
         Ok(projects)
@@ -1039,7 +1018,7 @@ impl Importer {
                                         m.id = armillary_model::normalized_message_id(
                                             &s.session.id,
                                             m.native_id.as_deref(),
-                                            &batch.source.key(),
+                                            &key,
                                             batch.source.generation,
                                             m.seq,
                                         );

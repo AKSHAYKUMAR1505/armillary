@@ -239,6 +239,7 @@ pub fn build_session(
         &provenance.source_path,
     );
 
+    let source_key = provenance.key();
     let fixed_messages: Vec<Message> = messages
         .into_iter()
         .enumerate()
@@ -249,7 +250,7 @@ pub fn build_session(
             m.id = normalized_message_id(
                 &session_id,
                 m.native_id.as_deref(),
-                &provenance.key(),
+                &source_key,
                 provenance.generation,
                 seq,
             );
