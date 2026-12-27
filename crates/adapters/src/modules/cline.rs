@@ -136,10 +136,7 @@ pub fn parse_batches(
         }
     }
 
-    batches.sort_by(|a, b| {
-        let key = |x: &ImportBatch| x.sessions.first().map(|s| s.session.id.clone()).unwrap_or_else(|| x.source.key());
-        key(a).cmp(&key(b)).then_with(|| a.source.source_path.cmp(&b.source.source_path))
-    });
+    super::shared::sort_transcripts(&mut batches);
     Ok(batches)
 }
 

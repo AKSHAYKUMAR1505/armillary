@@ -467,6 +467,29 @@ pub struct Session {
     pub parent_id: Option<String>,
     pub native_parent_id: Option<String>,
 }
+
+impl Session {
+    /// For agents that scan an entire directory, prefer the usual transcript
+    /// location over a backup. Cline can continue an extension task in sessions.
+    pub fn transcript_priority(&self) -> u8 {
+        let Some(id) = self.native_id.as_deref() else { return 0 };
+        let path = &self.provenance.source_path;
+        let mut parts = path.split('/');
+        let (first, second, third) = (parts.next(), parts.next(), parts.next());
+        if parts.next().is_some() {
+            return 0;
+        }
+        match (self.provenance.adapter_id.as_str(), first, second, third) {
+            ("cline", Some("sessions"), Some(folder), Some(_)) if folder == id => 2,
+            ("cline" | "roo-code" | "kilo-code", Some("tasks"), Some(folder), Some(_))
+                if folder == id => 1,
+            ("continue", Some("sessions"), Some(file), None) | ("continue", Some(file), None, None)
+                if file.strip_suffix(".json") == Some(id) => 1,
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedSession {
