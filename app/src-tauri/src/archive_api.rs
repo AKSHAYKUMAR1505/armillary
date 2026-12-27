@@ -880,7 +880,7 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
         }
         let session = sessions.get(&row.session_id).and_then(|s| s.as_ref());
         let (text, highlights) = match tool_hit_text(archive, &mut messages, &row)? {
-            Some(rendered) => window_hit(&rendered, trimmed),
+            Some(rendered) => window_hit(&rendered, trimmed, &row.snippet),
             None => split_snippet(&row.snippet),
         };
         items.push(SearchHit {
@@ -1006,15 +1006,23 @@ fn fold_char(c: char) -> char {
     }
 }
 
-/// `[start, end)` char ranges of every case-insensitive occurrence of each term (non-overlapping
-/// per term), overlaps across terms merged, sorted.
-fn find_ranges(folded: &[char], terms: &[Vec<char>]) -> Vec<(usize, usize)> {
-    let mut found: Vec<(usize, usize)> = Vec::new();
-    for term in terms.iter().filter(|t| !t.is_empty()) {
-        let mut i = 0;
-        while i + term.len() <= folded.len() {
-            if folded[i..i + term.len()] == term[..] {
-                found.push((i, i + term.len()));
+/// Keep a short term from locating a different, longer word before the real hit.
+/// Test the neighbours in the full text, even at a cut edge of the displayed window.
+fn tool_match_at(text: &[char], term: &[char], i: usize) -> bool {
+    let end = i + term.len();
+    text[i..].starts_with(term)
+        && !(i > 0 && text[i - 1].is_alphanumeric() && term[0].is_alphanumeric())
+        && !(end < text.len() && text[end].is_alphanumeric() && term[term.len() - 1].is_alphanumeric())
+}
+
+/// Return the matching character ranges in the visible window, relative to its start.
+fn find_ranges(folded: &[char], terms: &[Vec<char>], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for term in terms {
+        let mut i = start;
+        while i + term.len() <= end {
+            if tool_match_at(folded, term, i) {
+                found.push((i - start, i + term.len() - start));
                 i += term.len();
             } else {
                 i += 1;
@@ -1035,14 +1043,28 @@ fn find_ranges(folded: &[char], terms: &[Vec<char>]) -> Vec<(usize, usize)> {
 /// Cut `text` to a window of about `HIT_WINDOW` characters around the first match of any query term
 /// (plain " ... " at a cut edge) and return it with `[start, end)` UTF-16 highlight ranges of every
 /// case-insensitive occurrence of each term in the windowed text.
-fn window_hit(text: &str, query: &str) -> (String, Vec<[u32; 2]>) {
+fn window_hit(text: &str, query: &str, snippet: &str) -> (String, Vec<[u32; 2]>) {
     let chars: Vec<char> = text.chars().collect();
     let folded: Vec<char> = chars.iter().map(|c| fold_char(*c)).collect();
-    let terms: Vec<Vec<char>> = query.split_whitespace().map(|t| t.chars().map(fold_char).collect()).collect();
+    // SQLite supplies the actual spelling, including accents and without query
+    // quotes. Keep the typed terms too, since its short snippet can omit some.
+    let matched = snippet.split(HIT_START).skip(1)
+        .filter_map(|part| part.split_once(HIT_END).map(|(word, _)| word))
+        .take(12);
+    let mut terms: Vec<Vec<char>> = query.split_whitespace().chain(matched)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().map(fold_char).collect())
+        .collect();
+    terms.sort();
+    terms.dedup();
     let n = chars.len();
     let (mut start, mut end) = (0, n);
     if n > HIT_WINDOW {
-        let (m, ml) = find_ranges(&folded, &terms).first().map(|(s, e)| (*s, e - s)).unwrap_or((0, 0));
+        // A short query can match thousands of times. Only the first sets the window.
+        let (m, ml) = (0..n).find_map(|i| {
+            terms.iter().filter(|term| tool_match_at(&folded, term, i))
+                .map(|term| (i, term.len())).max()
+        }).unwrap_or((0, 0));
         let before = (HIT_WINDOW - ml.min(HIT_WINDOW)) / 2;
         start = m.saturating_sub(before);
         end = start + HIT_WINDOW;
@@ -1087,7 +1109,7 @@ fn window_hit(text: &str, query: &str) -> (String, Vec<[u32; 2]>) {
         at += c.len_utf16() as u32;
     }
     pos.push(at);
-    let highlights = find_ranges(&folded[start..end], &terms)
+    let highlights = find_ranges(&folded, &terms, start, end)
         .into_iter()
         .map(|(s, e)| [pos[s], pos[e]])
         .collect();
@@ -2506,6 +2528,21 @@ mod tests {
         );
         let marked: Vec<String> = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
         assert_eq!(marked, vec!["Needle", "NEEDLE", "needle", "other"]);
+    }
+
+    #[test]
+    fn tool_hit_shows_the_word_that_matched_instead_of_an_unrelated_prefix() {
+        let mut wrong = Vec::new();
+        for (query, word) in [("\"quoted\"", "quoted"), ("cafe", "café"), ("x", "x"), ("東京", "東京")] {
+            let filler = "prefix 東京駅 ".repeat(40);
+            let output = format!("{filler}found 😀 {word} here");
+            let hit = one_hit(tool_result(serde_json::json!(output)), query);
+            let marked: Vec<_> = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
+            if !hit.text.contains("found 😀") || marked != [word] {
+                wrong.push((query, hit.text, marked));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
