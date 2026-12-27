@@ -1076,12 +1076,16 @@ impl Importer {
                             // loses its skip notice, and a still-too-large one keeps a single notice.
                             seen.push(key.clone());
                             self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
+                            let conflict = || -> Result<Option<String>, String> {
+                                Ok(self.archive.diagnostics(&key).map_err(|e| e.to_string())?
+                                    .into_iter().find(|d| d.code == "conflict").map(|d| d.message))
+                            };
                             let outcome = match self.archive.import_batch(&batch) {
                                 Ok(outcome) => outcome,
                                 // The archive kept what it had and stored the reason. The other sessions of the
                                 // agent still come in; only a fault of the archive itself ends the run.
                                 Err(ArchiveError::Invalid(reason)) => {
-                                    observe(progress_for(agent_known, agent_imported, Some(reason)));
+                                    observe(progress_for(agent_known, agent_imported, conflict()?.or(Some(reason))));
                                     continue;
                                 }
                                 Err(e) => return Err(e.to_string()),
@@ -1110,8 +1114,7 @@ impl Importer {
                             let read_error = if batch.read_status == ReadStatus::Failed {
                                 batch.diagnostics.first().map(|d| d.message.clone())
                             } else if outcome.reason.as_deref() == Some("conflicting_sequence") {
-                                self.archive.diagnostics(&key).map_err(|e| e.to_string())?
-                                    .into_iter().find(|d| d.code == "conflict").map(|d| d.message)
+                                conflict()?
                             } else {
                                 None
                             };
@@ -3501,6 +3504,55 @@ mod skip_notices {
     fn notices(archive: &Archive) -> Vec<String> {
         let listed = crate::archive_api::import_diagnostics_core(archive, None).unwrap();
         listed.into_iter().filter(|d| NOTICES.contains(&d.code.as_str())).map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn a_replaced_file_is_named_until_it_agrees_again() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let file = project.join("session.jsonl");
+        let original = appended_user_record_with_uuid("original", "one");
+        std::fs::write(&file, &original).unwrap();
+        run(&archive, &targets);
+        for uuid in ["two", "one"] {
+            let replacement = project.join("temp");
+            std::fs::write(&replacement, appended_user_record_with_uuid("other", uuid)).unwrap();
+            std::fs::rename(replacement, &file).unwrap();
+            let (errors, _) = run(&archive, &targets);
+            let told = "Not updated, conflicting messages in projects/app/session.jsonl";
+            assert_eq!(notices(&archive), [told], "{errors:?}");
+            assert!(errors.iter().any(|e| e == told));
+            assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
+        }
+        std::fs::write(file, original).unwrap();
+        run(&archive, &targets);
+        assert!(notices(&archive).is_empty());
+    }
+
+    #[test]
+    fn a_cline_copy_with_a_changed_native_message_is_named() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".cline/data");
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root.clone()] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        for (folder, text) in [("sessions", "part finished"), ("sessions-old", "part")] {
+            let dir = root.join(folder).join("s");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("s.json"), r#"{"session_id":"s"}"#).unwrap();
+            std::fs::write(dir.join("s.messages.json"), format!(
+                r#"{{"messages":[{{"id":"reply","role":"assistant","content":"{text}"}}]}}"#
+            )).unwrap();
+            run(&archive, &targets);
+        }
+        let (errors, _) = run(&archive, &targets);
+        let told = "Not updated, conflicting messages in sessions-old/s/s.json";
+        assert_eq!(notices(&archive), [told], "{errors:?}");
+        assert!(errors.iter().any(|e| e == told));
+        assert_eq!(archive.search("finished", &Default::default()).unwrap().len(), 1);
     }
 
     #[test]

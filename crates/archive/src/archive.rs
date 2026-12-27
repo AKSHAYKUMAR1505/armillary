@@ -286,14 +286,16 @@ impl Archive {
             tx.execute("DELETE FROM read_again WHERE source_key=?1", params![key])?;
             tx.execute_batch("SAVEPOINT reread")?;
         }
-        let result = Self::apply_batch(&tx, batch, again);
+        // A conflict discovered during insertion must survive rollback.
+        let mut notice = None;
+        let result = Self::apply_batch(&tx, batch, again, &mut notice);
         if let Err(e) = &result {
-            let rejected = ImportDiagnostic {
+            let rejected = notice.unwrap_or_else(|| ImportDiagnostic {
                 source_key: key,
                 code: "rejected".into(),
                 message: e.to_string(),
                 retryable: false,
-            };
+            });
             if again && matches!(e, ArchiveError::Invalid(_)) {
                 tx.execute_batch("ROLLBACK TO reread")?;
                 diagnostic(&tx, &batch.source.adapter_id, &rejected)?;
@@ -307,7 +309,12 @@ impl Archive {
         }
         result
     }
-    fn apply_batch(tx: &Transaction<'_>, batch: &ImportBatch, again: bool) -> Result<ImportOutcome> {
+    fn apply_batch(
+        tx: &Transaction<'_>,
+        batch: &ImportBatch,
+        again: bool,
+        notice: &mut Option<ImportDiagnostic>,
+    ) -> Result<ImportOutcome> {
         let key = batch.source.key();
         for d in &batch.diagnostics {
             if d.source_key != key {
@@ -378,7 +385,7 @@ impl Archive {
                         for n in &batch.sessions {
                             if restored.exists(params![n.session.id, key])? {
                                 if let Some(OtherFile::Conflict(seq)) = against_other_file(tx, &key, n, true)? {
-                                    return conflicting_sequence(tx, &batch.source, &n.session.id, seq, true);
+                                    return conflicting_sequence(tx, &batch.source, &n.session.id, seq);
                                 }
                             }
                         }
@@ -425,7 +432,7 @@ impl Archive {
             for normalized in &batch.sessions {
                 match against_other_file(tx, &key, normalized, replay)? {
                     Some(OtherFile::Conflict(seq)) => {
-                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq, true);
+                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq);
                     }
                     Some(OtherFile::Restore { common }) => {
                         restore.insert(normalized.session.id.clone(), common);
@@ -471,7 +478,7 @@ impl Archive {
                     {
                         continue;
                     }
-                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq, owner != key);
+                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq);
                 }
             }
         }
@@ -643,6 +650,7 @@ impl Archive {
                         continue;
                     }
                     if !Accepted::new(&old).is(|old| old == message) {
+                        *notice = Some(conflict_notice(&batch.source));
                         return invalid("append or rotation changes an accepted native event; request a complete snapshot");
                     }
                     // The search text follows below, with the whole session.
@@ -1701,12 +1709,19 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::ToolCall { name, input, files, .. }
         if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
+fn conflict_notice(source: &SourceProvenance) -> ImportDiagnostic {
+    ImportDiagnostic {
+        source_key: source.key(),
+        code: "conflict".into(),
+        message: format!("Not updated, conflicting messages in {}", source.source_path),
+        retryable: false,
+    }
+}
 fn conflicting_sequence(
     tx: &Transaction<'_>,
     source: &SourceProvenance,
     id: &str,
     seq: u32,
-    other_file: bool,
 ) -> Result<ImportOutcome> {
     diagnostic(
         tx,
@@ -1722,18 +1737,7 @@ fn conflicting_sequence(
     )?;
     // Keep the technical diagnostic above. The Field Guide needs the rejected
     // file's relative name, even when it has no accepted checkpoint.
-    if other_file {
-        diagnostic(
-            tx,
-            &source.adapter_id,
-            &ImportDiagnostic {
-                source_key: source.key(),
-                code: "conflict".into(),
-                message: format!("Not updated, conflicting messages in {}", source.source_path),
-                retryable: false,
-            },
-        )?;
-    }
+    diagnostic(tx, &source.adapter_id, &conflict_notice(source))?;
     Ok(ImportOutcome {
         applied: false,
         sessions: 0,
@@ -1790,7 +1794,7 @@ fn against_other_file(
                 "SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key=?2
                  AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1
                      AND (source_key<>?2 OR source_generation<>?3 OR restored=1))",
-            )?.exists(params![stored.id, stored.provenance.key(), stored.provenance.generation])?
+            )?.exists(params![stored.id, stored.provenance.key(), stored.provenance.generation as i64])?
             && stored_session(tx, &copy_id(&stored))?.is_none()
         {
             return Ok(Some(OtherFile::Fork));

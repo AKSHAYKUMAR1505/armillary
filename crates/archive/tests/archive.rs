@@ -445,7 +445,9 @@ fn new_generation_with_conflicting_fallback_ids_is_refused_cleanly() {
     assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
 
     let diagnostics = a.diagnostics(&key).unwrap();
-    assert_eq!(diagnostics.len(), 1, "exactly one diagnostic: {diagnostics:?}");
+    assert_eq!(diagnostics.len(), 2, "technical detail and file notice: {diagnostics:?}");
+    assert_eq!(diagnostics[1].code, "conflict");
+    assert!(diagnostics[1].message.ends_with(&gen2.source.source_path));
     assert_eq!(diagnostics[0].code, "conflicting_sequence");
     assert!(
         !diagnostics[0].message.contains("UNIQUE") && !diagnostics[0].message.contains("sqlite"),
@@ -475,7 +477,8 @@ fn conflict_names_the_first_conflicting_seq() {
     let outcome = a.import_batch(&gen2).unwrap();
     assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
     let d = a.diagnostics(&gen1.source.key()).unwrap();
-    assert_eq!(d.len(), 1);
+    assert_eq!(d.len(), 2);
+    assert_eq!(d[1].code, "conflict");
     assert!(d[0].message.contains("seq 2"), "{}", d[0].message);
     assert_eq!(a.stats().unwrap().messages, 3);
 }
