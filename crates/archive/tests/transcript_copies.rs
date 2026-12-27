@@ -95,3 +95,10 @@ fn previously_imported_task_can_continue_as_a_session() {
 fn interrupted_session_can_continue_after_repair() {
     continue_task(Some(r#"{"messages":["#));
 }
+
+#[test]
+fn empty_session_does_not_hide_a_task() {
+    for empty in [r#"{"messages":[]}"#, "{}", r#"{"messages":[{"content":""}]}"#] {
+        continue_task(Some(empty));
+    }
+}
