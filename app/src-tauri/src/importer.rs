@@ -3474,6 +3474,46 @@ mod skip_notices {
     }
 
     #[test]
+    fn a_conflict_on_a_requested_reread_survives_the_next_scan() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let owner = project.join("a.jsonl");
+        let record = |word| appended_user_record_with_uuid(word, word);
+        let prefix = record("shared");
+        let first = format!("{prefix}\n{}\n", record("original"));
+        let second = format!("{prefix}\n{}\n{}\n", record("different"), record("later"));
+
+        // Each backup agreed with the owner when it was made.
+        std::fs::write(&owner, &first).unwrap();
+        std::fs::write(project.join("b.jsonl"), &first).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+        std::fs::write(&owner, &second).unwrap();
+        let copy = project.join("c.jsonl");
+        std::fs::write(&copy, &second).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+
+        // Replace two messages with metadata without shrinking the file or record count.
+        let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(second.len()));
+        std::fs::write(&owner, format!("{prefix}\n{metadata}\n{metadata}\n")).unwrap();
+        let told = "Not updated, conflicting messages in projects/app/c.jsonl";
+        for scan in 1..=3 {
+            let (errors, _) = run(&archive, &targets);
+            assert_eq!(notices(&archive), [told], "scan {scan}, errors {errors:?}");
+            assert!(errors.iter().any(|e| e == told), "{errors:?}");
+            assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
+            assert!(archive.search("different", &Default::default()).unwrap().is_empty());
+        }
+
+        std::fs::write(copy, &first).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+        assert!(notices(&archive).is_empty());
+    }
+
+    #[test]
     fn a_damaged_line_is_told_until_the_file_is_repaired_or_removed() {
         let home = crate::archive_api::testkit::tmp();
         let dir = home.path().join(".gemini/antigravity-cli");

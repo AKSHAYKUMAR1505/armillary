@@ -368,6 +368,21 @@ impl Archive {
                 // under a checkpoint accepted from a different payload.
                 verify_replay(tx, batch)?;
                 if !again {
+                    // A requested read can be refused at an already accepted checkpoint.
+                    // Recheck conflicts with restored rows until the copies agree. A replay
+                    // must never restore rows itself or request another read.
+                    if matches!(batch.mode, ImportMode::Snapshot) {
+                        let mut restored = tx.prepare_cached(
+                            "SELECT 1 FROM messages WHERE session_id=?1 AND restored=1 AND source_key<>?2",
+                        )?;
+                        for n in &batch.sessions {
+                            if restored.exists(params![n.session.id, key])? {
+                                if let Some(OtherFile::Conflict(seq)) = against_other_file(tx, &key, n, true)? {
+                                    return conflicting_sequence(tx, &batch.source, &n.session.id, seq, true);
+                                }
+                            }
+                        }
+                    }
                     return Ok(ImportOutcome { applied: false, sessions: 0, reason: Some("replay".into()) });
                 }
                 replay = true;
