@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, useId } from "react";
 import {
   AgentGlyph,
   AGENT_FAMILIES,
+  Button,
   CloseIcon,
   IconButton,
   Kbd,
@@ -15,6 +16,7 @@ import {
   type SearchResult,
   type SearchFilter,
 } from "../../api/archive";
+import type { SessionAnchor } from "../../api/types";
 import { agents_list, type Agent } from "../../api/agents";
 import { useAccess } from "../../access";
 import { appNow } from "../../api/client";
@@ -24,7 +26,7 @@ import "./Search.css";
 
 export interface SearchProps {
   initialQuery?: string;
-  onOpenFolio?: (sessionId: string, hitSeq: number) => void;
+  onOpenFolio?: (sessionId: string, anchor: SessionAnchor) => void;
 }
 
 /** The most hits one search asks for. */
@@ -108,6 +110,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
   const [agents, setAgents] = useState<Agent[]>([]);
   const [hits, setHits] = useState<SearchResult[]>([]);
   const [searchFailed, setSearchFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [settledQuery, setSettledQuery] = useState<string>("");
   const [resultSet, setResultSet] = useState<number>(0);
@@ -160,7 +163,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Run the search whenever the query or a filter changes.
+  // Runs when the query or a filter changes, and again on Try again. A late reply to an older run is ignored.
   useEffect(() => {
     let active = true;
 
@@ -201,7 +204,13 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     return () => {
       active = false;
     };
-  }, [query, selectedAgent, selectedProject, datePreset]);
+  }, [query, selectedAgent, selectedProject, datePreset, retryCount]);
+
+  // The button goes away while the search runs, so the focus moves to the box and is not lost.
+  const retrySearch = () => {
+    searchInputRef.current?.focus();
+    setRetryCount((count) => count + 1);
+  };
 
   const projectOptions = useProjectRoots();
   const groups = useMemo(() => groupHits(hits), [hits]);
@@ -222,19 +231,31 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     listRef.current?.querySelector<HTMLElement>(`[data-hit-index="${index}"]`)?.focus();
   };
 
+  const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.key !== "ArrowDown" || loading || hits.length === 0) return;
+    // With a modifier the key moves or selects text in the box.
+    if (e.shiftKey || e.metaKey || e.altKey || e.ctrlKey) return;
+    e.preventDefault();
+    focusHit(0);
+  };
+
   const onHitKeyDown = (e: React.KeyboardEvent<HTMLElement>, index: number) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       focusHit(Math.min(hits.length - 1, index + 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      focusHit(Math.max(0, index - 1));
+      if (index === 0) {
+        searchInputRef.current?.focus();
+      } else {
+        focusHit(index - 1);
+      }
     }
   };
 
   const open = (hit: SearchResult, index: number) => {
     setSelectedHitIndex(index);
-    onOpenFolio?.(hit.session_id, hit.seq);
+    onOpenFolio?.(hit.session_id, { message_id: hit.message_id, seq: hit.seq, block_index: hit.block_index });
   };
 
   const hasQuery = query.trim().length > 0;
@@ -273,6 +294,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
             className="search-box__input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={onSearchKeyDown}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             placeholder="Prompts, replies, tool names, file paths"
@@ -323,7 +345,14 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
 
       <div className="search-results" aria-busy={loading} ref={listRef}>
         <p className="search-status" role="status" aria-live="polite">
-          {searchFailed ? "Search failed. Please try again." : loading
+          {searchFailed ? (
+            <>
+              Search failed. Please try again.{" "}
+              <Button type="button" size="sm" onClick={retrySearch}>
+                Try again
+              </Button>
+            </>
+          ) : loading
             ? "Searching"
             : hasQuery && hits.length > 0
               ? `${plural(hits.length, "hit", "hits")} in ${plural(groups.length, "session", "sessions")}${
@@ -351,7 +380,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
           </div>
         )}
 
-        {hasQuery && hits.length > 0 &&
+        {hasQuery && !loading && hits.length > 0 &&
           groups.map((group) => {
             const project = group.projectRoot ? getProjectBasename(group.projectRoot) : null;
             const date = formatSessionDate(group.startedAt);

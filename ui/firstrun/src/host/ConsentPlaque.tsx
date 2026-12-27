@@ -68,9 +68,6 @@ export const ConsentPlaque: React.FC<ConsentPlaqueProps> = ({ plan, interactive,
       e.stopPropagation();
       // A held Escape from skipping the intro must not also decline.
       if (interactiveSince.current !== null && performance.now() - interactiveSince.current > 400) onDecline();
-    } else if (e.key === "Enter" && !(document.activeElement instanceof HTMLButtonElement)) {
-      e.preventDefault();
-      onContinue();
     }
   };
 

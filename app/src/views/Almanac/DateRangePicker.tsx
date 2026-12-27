@@ -208,18 +208,19 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
   const handlePopoverKeyDown = (e: React.KeyboardEvent) => {
     // Arrow keys move between days; Enter and Space are the day button's own click.
     if (!(e.target as HTMLElement).closest("[data-date]")) return;
-    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
-    let next: number | null = null;
+    let offset: number;
+    if (e.key === "ArrowLeft") offset = -1;
+    else if (e.key === "ArrowRight") offset = 1;
+    else if (e.key === "ArrowUp") offset = -7;
+    else if (e.key === "ArrowDown") offset = 7;
+    else return;
 
-    if (e.key === "ArrowLeft") next = focusedDay > 1 ? focusedDay - 1 : daysInMonth;
-    else if (e.key === "ArrowRight") next = focusedDay < daysInMonth ? focusedDay + 1 : 1;
-    else if (e.key === "ArrowUp") next = focusedDay > 7 ? focusedDay - 7 : focusedDay;
-    else if (e.key === "ArrowDown") next = focusedDay + 7 <= daysInMonth ? focusedDay + 7 : focusedDay;
-    if (next === null) return;
-
+    const next = new Date(viewYear, viewMonth, focusedDay + offset);
     e.preventDefault();
     focusDayRef.current = true;
-    setFocusedDay(next);
+    setViewYear(next.getFullYear());
+    setViewMonth(next.getMonth());
+    setFocusedDay(next.getDate());
   };
 
   // Calendar calculations

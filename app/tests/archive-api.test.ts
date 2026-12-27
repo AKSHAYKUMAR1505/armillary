@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import {
   sessions_query,
+  sessionsQueryAll,
+  setArchiveClient,
+  MockArchiveClient,
+  MAX_PAGE,
   search,
   resetArchiveClient,
   generateSyntheticSessions,
@@ -85,6 +89,38 @@ describe("Archive API Client and Mock Data", () => {
     expect(page1.items.length).toBe(2);
     expect(page2.items.length).toBe(2);
     expect(page1.items[0].id).not.toBe(page2.items[0].id);
+  });
+
+  it("keeps every session once when an import adds a newer row between pages", async () => {
+    const rows = generateSyntheticSessions(MAX_PAGE + 1);
+    const initial = new MockArchiveClient(rows, []);
+    const updated = new MockArchiveClient([...rows, { ...rows[0], id: "new", started_at: rows[0].started_at! + 1 }], []);
+    const first = initial.sessions_query.bind(initial);
+    initial.sessions_query = async (filter) => {
+      initial.sessions_query = updated.sessions_query.bind(updated);
+      return first(filter);
+    };
+    setArchiveClient(initial);
+    const page = await sessionsQueryAll();
+    expect(page.items.map((s) => s.id)).toEqual(
+      (await updated.sessions_query({ limit: rows.length + 1 })).items.map((s) => s.id),
+    );
+  });
+
+  it("returns the sessions it read, each of them once, when the archive keeps growing", async () => {
+    const rows = generateSyntheticSessions(MAX_PAGE + 1);
+    const client = new MockArchiveClient(rows, []);
+    let added: typeof rows = [];
+    let calls = 0;
+    client.sessions_query = async (filter) => {
+      if (++calls > 9) throw new Error("Too many attempts");
+      added = [{ ...rows[0], id: `new-${calls}`, started_at: rows[0].started_at! + calls }, ...added];
+      return new MockArchiveClient([...added, ...rows], []).sessions_query(filter);
+    };
+    setArchiveClient(client);
+    const ids = (await sessionsQueryAll()).items.map((s) => s.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const row of rows) expect(ids).toContain(row.id);
   });
 
   it("searches prompts, tools, and files with ranked snippets", async () => {

@@ -472,6 +472,32 @@ describe("anchorSeq", () => {
   const current = (root: HTMLElement) =>
     [...root.querySelectorAll<HTMLElement>("[data-current='true']")].map((n) => n.dataset.seq);
 
+  it("accounts for the prompt heading, code and notes when locating a checklist", () => {
+    const prompt = cMsg(1, "user", [
+      text("Title\n\nIntro"),
+      call("c", "Bash", {}),
+      { type: "code", code: "let x = 1;", language: "js" },
+      { type: "checklist", items: [{ text: "Check", checked: false }] },
+    ]);
+    const part = (block_index: number) => fromContract(cSession(), [prompt], { seq: 1, block_index }).anchorPart;
+    expect(part(0)).toBeUndefined(); // The first block starts at the row heading.
+    expect(part(1)).toEqual({ kind: "note", index: 0 });
+    expect(part(2)).toEqual({ kind: "body", index: 1 });
+    expect(part(3)).toEqual({ kind: "body", index: 2 });
+    expect(part(9)).toBeUndefined();
+  });
+
+  it("maps a result back to its own call even across an intervening reply", () => {
+    const input = [
+      cMsg(1, "assistant", [call("c", "Bash", {}), call("d", "Read", {})]),
+      cMsg(2, "assistant", [text("Later reply")]),
+      cMsg(3, "user", [result("d", "selected output")]),
+    ];
+    const out = fromContract(cSession(), input, { seq: 3, block_index: 0 });
+    expect(out.anchorPart).toEqual({ kind: "note", index: 1 });
+    expect(out.toolCalls[1].result_summary).toBe("selected output");
+  });
+
   it("anchorSeqFor returns the seq of a message id or null", () => {
     expect(anchorSeqFor(messages, "msg-5")).toBe(5);
     expect(anchorSeqFor(messages, "nope")).toBeNull();

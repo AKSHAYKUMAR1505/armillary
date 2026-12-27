@@ -244,7 +244,9 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
       case "archive_delete":
         return fail("unavailable_in_presentation", "the sample archive cannot be deleted");
       case "archive_status":
-        return { ok: true, message: null };
+        return { ok: true, message: null, canMoveAside: false };
+      case "archive_retry":
+        return fail("unavailable_in_presentation", "the sample archive is already open");
       case "archive_move_aside":
         return fail("unavailable_in_presentation", "the sample archive cannot be moved");
       case "display_context": {

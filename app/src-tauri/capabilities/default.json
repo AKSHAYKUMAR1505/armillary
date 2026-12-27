@@ -24,6 +24,7 @@
     "allow-services-start",
     "allow-archive-delete",
     "allow-archive-status",
+    "allow-archive-retry",
     "allow-archive-move-aside",
     "allow-ui-trace",
     "allow-display-context",

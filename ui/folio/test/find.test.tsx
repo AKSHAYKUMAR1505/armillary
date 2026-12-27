@@ -11,6 +11,19 @@ function total() {
 }
 
 describe("find in session", () => {
+  it("keeps hits separate for two tools and diffs in the same message", async () => {
+    const source = mockSessions.refactor;
+    const toolCalls = ["needle", "absent"].map((word) => ({
+      session_id: source.session.id, seq: 2, name: "Edit", input_summary: word,
+      result_summary: "", files: [], edits: [{ path: word + ".ts", diff: "+" + word }],
+    }));
+    const { page } = renderFolio({ ...source, toolCalls });
+    await user.type(findInput(), "needle");
+    expect(total()).toBe(2);
+    expect(Array.from(page().querySelectorAll("mark"), (mark) => mark.textContent)).toEqual(["needle", "needle"]);
+    expect(page().querySelectorAll("[data-diff-for]")).toHaveLength(1);
+  });
+
   it("counts matches across the whole session", async () => {
     const { page } = renderFolio(mockSessions.refactor);
     await user.type(findInput(), "adapter");
@@ -80,6 +93,51 @@ describe("find in session", () => {
     expect(total()).toBeGreaterThan(0);
     expect(total()).toBe(lower);
     expect(page().querySelectorAll("[data-find-match]")).toHaveLength(lower);
+  });
+
+  function renderReply(text: string) {
+    const source = mockSessions.refactor;
+    const { page } = renderFolio({
+      ...source,
+      messages: [{ ...source.messages[1], text }],
+      toolCalls: [],
+    });
+    const body = () => page().querySelector(".folio-reply p")!;
+    const marks = () => [...body().querySelectorAll("mark")].map((mark) => mark.textContent);
+    return { body, marks };
+  }
+
+  it("highlights the original letters after lowercase expansions and navigates in reading order", async () => {
+    const text = "İstanbul train. İzmir TRAIN.";
+    const { body, marks } = renderReply(text);
+    await user.type(findInput(), "train");
+    expect(total()).toBe(2);
+    expect(marks()).toEqual(["train", "TRAIN"]);
+    expect(body().textContent).toBe(text);
+    expect(body().querySelector("[data-find-match='active']")?.textContent).toBe("train");
+    await user.click(screen.getByRole("button", { name: /next match/i }));
+    expect(status().textContent).toBe("2 of 2");
+    expect(body().querySelector("[data-find-match='active']")?.textContent).toBe("TRAIN");
+    await user.click(screen.getByRole("button", { name: /previous match/i }));
+    expect(status().textContent).toBe("1 of 2");
+    expect(body().querySelector("[data-find-match='active']")?.textContent).toBe("train");
+    expect(body().textContent).toBe(text);
+  });
+
+  it.each([
+    ["İstanbul train. İzmir TRAIN.", "İ", ["İ", "İ"]],
+    ["İstanbul train. İzmir TRAIN.", ".", [".", "."]],
+    ["😀İİ train", "train", ["train"]],
+    ["I\u0307 İ", "İ", ["I\u0307", "İ"]],
+    ["ΟΣ İ", "ος", ["ΟΣ"]],
+    ["İ aaaa", "aa", ["aa", "aa"]],
+    ["İİİ", "\u0307i", ["İİ"]],
+  ])("preserves literal, nonoverlapping marks in %s for %s", async (text, query, expected) => {
+    const { body, marks } = renderReply(text);
+    await user.type(findInput(), query);
+    expect(total()).toBe(expected.length);
+    expect(marks()).toEqual(expected);
+    expect(body().textContent).toBe(text);
   });
 
   it("searches marginal notes as well as the body", async () => {

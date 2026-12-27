@@ -321,6 +321,8 @@ const RULES = `
 
 /* ---------- the page ---------- */
 .folio-page {
+  /* the leaf is light paper in both themes, and so are the scroll bars on it */
+  color-scheme: light;
   position: relative;
   max-width: 1120px;
   margin: 0 auto;
@@ -362,9 +364,12 @@ const RULES = `
   padding: 14px 0 14px 56px;
 }
 
+/* a floating row looks the same whatever row is mounted before it, so its height does not depend on the window */
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"]),
 .folio-row + .folio-row[data-block-kind="prompt"] { margin-top: 12px; padding-top: 26px; }
 
 /* a turn begins: a short ruled line with a diamond, set into the left margin */
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"])::before,
 .folio-row + .folio-row[data-block-kind="prompt"]::before {
   content: "";
   position: absolute;
@@ -403,9 +408,11 @@ const RULES = `
   z-index: 1;
   transform: translateY(var(--note-shift, 0px));
 }
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"]) .folio-margin,
 .folio-row--sidenotes + .folio-row--sidenotes[data-block-kind="prompt"] .folio-margin { top: 26px; }
 /* a tall note group above makes the reading column yield: the layout pass writes the extra top margin */
 .folio-row--sidenotes { margin-top: var(--note-push, 0px); }
+.folio-row--floating[data-block-kind="prompt"]:not([data-message-index="0"]),
 .folio-row--sidenotes + .folio-row--sidenotes[data-block-kind="prompt"] { margin-top: calc(12px + var(--note-push, 0px)); }
 
 .folio-prompt { margin: 0; }
@@ -638,6 +645,7 @@ button.folio-diff__path[aria-expanded="true"]::before { transform: translateY(-1
   overflow-x: auto;
 }
 
+[data-theme="dark"] .folio-code { color-scheme: dark; }
 .folio-code:focus-visible { outline: 2px solid var(--gilt); outline-offset: 1px; }
 .folio-code pre { margin: 0; font: inherit; }
 
@@ -686,6 +694,11 @@ button.folio-diff__path[aria-expanded="true"]::before { transform: translateY(-1
 
 .folio-export-doc { display: block; padding: 32px; }
 .folio-export-doc .folio-page { max-width: 960px; margin: 0 auto; padding: 32px; }
+
+/* beside the find field there is too little room for the title, so the field goes below it */
+@media (max-width: 1240px) {
+  .folio-head { flex-direction: column; align-items: flex-start; gap: 16px; }
+}
 
 @media (max-width: 960px) {
   .folio-shell {

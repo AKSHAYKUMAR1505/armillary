@@ -1,5 +1,5 @@
 import type { DiffLine } from "../diff";
-import { decorate, type FindState, EMPTY_FIND } from "../find";
+import { keys, decorate, type FindState, EMPTY_FIND } from "../find";
 import type { NoteEdit } from "../blockify";
 import { useContext, useLayoutEffect, useState } from "react";
 import { SidenoteLayoutContext } from "./sidenotes";
@@ -26,7 +26,7 @@ export function DiffBody({
   scroll = false,
 }: {
   edit: NoteEdit;
-  seq: number;
+  seq: number | string;
   editIndex: number;
   find?: FindState;
   /** An open diff in the live reader is capped at about sixteen lines and scrolls inside itself. */
@@ -46,7 +46,7 @@ export function DiffBody({
       {...scrollProps}
     >
       {edit.lines.map((line, index) => {
-        const key = `d-${seq}-${editIndex}-${index}`;
+        const key = keys.diff(seq, editIndex, index);
         const shown = displayText(line);
         return (
           <span key={index} className={`diff-line diff-line--${line.kind}`} data-diff-kind={line.kind}>
@@ -69,7 +69,7 @@ export function DiffView({
   interactive = true,
 }: {
   edit: NoteEdit;
-  seq: number;
+  seq: number | string;
   editIndex: number;
   find?: FindState;
   defaultOpen?: boolean;
@@ -78,7 +78,7 @@ export function DiffView({
   const [expanded, setExpanded] = useState(defaultOpen);
   // a search hit inside a collapsed diff opens it so the reader can see the mark
   const searched = edit.lines.some(
-    (_, index) => find.byUnit.size > 0 && find.byUnit.has(`d-${seq}-${editIndex}-${index}`),
+    (_, index) => find.byUnit.size > 0 && find.byUnit.has(keys.diff(seq, editIndex, index)),
   );
   const open = interactive ? expanded || searched : true;
   const requestLayout = useContext(SidenoteLayoutContext);

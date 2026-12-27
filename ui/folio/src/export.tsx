@@ -103,10 +103,6 @@ function notesByAnchor(plan: ReturnType<typeof buildBlocks>): Map<number, Margin
   return map;
 }
 
-function firstLine(text: string): string {
-  return (text.split("\n").find((line) => line.trim() !== "") ?? "").trim();
-}
-
 /** A backtick fence longer than any backtick run in the body, so content can never close it early. */
 function fenceFor(body: string): string {
   let longest = 0;
@@ -116,8 +112,13 @@ function fenceFor(body: string): string {
 
 function blockMarkdown(block: FolioBlock): string {
   if (block.kind === "prompt") {
-    const heading = `## ${firstLine(block.text)}`;
-    return block.bodyText ? `${heading}\n\n${block.bodyText}` : heading;
+    // The reader puts the tail of a shortened heading in bodyText. Export the
+    // full first line and only the following lines from the original prompt.
+    const lines = block.text.split("\n");
+    const first = lines.findIndex((line) => line.trim() !== "");
+    const heading = `## ${lines[first]?.trim() ?? ""}`;
+    const body = lines.slice(first + 1).join("\n").replace(/^\n+/, "");
+    return body ? `${heading}\n\n${body}` : heading;
   }
   if (block.kind === "system") return `> ${block.bodyText}`;
   return block.bodyText;

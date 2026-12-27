@@ -14,7 +14,7 @@
         },
         "source_id": "factory-droid-sessions",
         "adapter_id": "factory-droid",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
         "source_path": "sessions/-Users-developer-code-api-service/droid-sess-001.jsonl",
         "file_identity": "synthetic:sessions/-Users-developer-code-api-service/droid-sess-001.jsonl",
         "generation": 1,

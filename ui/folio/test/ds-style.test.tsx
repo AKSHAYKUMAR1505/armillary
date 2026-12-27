@@ -31,6 +31,13 @@ describe("Folio presentation (DS)", () => {
     expect(first.textContent?.replace(/\s+/g, " ").trim()).toBe(`Show diff for ${visible}`);
   });
 
+  it("puts the find field below the title when there is too little room beside it", () => {
+    const rule = FOLIO_CSS.match(/@media \(max-width: (\d+)px\) \{\s*\.folio-head \{ flex-direction: column;/);
+    // the app opens 1280 wide, and there the field stays beside the title
+    expect(Number(rule?.[1])).toBeGreaterThanOrEqual(1024);
+    expect(Number(rule?.[1])).toBeLessThan(1280);
+  });
+
   it("marks errors in the margin rather than colouring the whole note", () => {
     expect(FOLIO_CSS).toMatch(/\.folio-note--error::before \{[\s\S]*?background: var\(--vermilion-page\)/);
     expect(FOLIO_CSS).not.toMatch(/\.folio-note--error \{[^}]*[\s;{]color: var\(--vermilion-page\)/);

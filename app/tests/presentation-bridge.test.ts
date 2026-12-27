@@ -175,6 +175,10 @@ afterEach(() => {
 });
 
 describe("presentation bridge", () => {
+  it("reports a healthy sample archive that cannot be moved", async () => {
+    await expect(call("archive_status")).resolves.toEqual({ ok: true, message: null, canMoveAside: false });
+  });
+
   it("marks the data as sample data and exposes the tour", () => {
     expect(dataMode()).toBe("presentation");
     expect((window as unknown as { __armillaryTour?: unknown }).__armillaryTour).toBeDefined();

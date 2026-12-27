@@ -5,7 +5,7 @@ pub fn read_markdown(boundary: &ReadBoundary, path: &Path) -> Result<Value, Read
     parse_markdown(&boundary.read(path)?.bytes)
 }
 pub fn parse_markdown(bytes: &[u8]) -> Result<Value, ReaderError> {
-    let text = std::str::from_utf8(bytes).map_err(|e| ReaderError::Parse(e.to_string()))?;
+    let text = std::str::from_utf8(super::without_utf8_bom(bytes)).map_err(|e| ReaderError::Parse(e.to_string()))?;
     let mut title = String::new();
     let mut role = String::new();
     let mut body = vec![];

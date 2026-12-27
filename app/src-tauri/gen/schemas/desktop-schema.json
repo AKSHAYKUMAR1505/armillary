@@ -195,6 +195,12 @@
           "markdownDescription": "Enables the archive_move_aside command without any pre-configured scope."
         },
         {
+          "description": "Enables the archive_retry command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-archive-retry",
+          "markdownDescription": "Enables the archive_retry command without any pre-configured scope."
+        },
+        {
           "description": "Enables the archive_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-archive-status",
@@ -355,6 +361,12 @@
           "type": "string",
           "const": "deny-archive-move-aside",
           "markdownDescription": "Denies the archive_move_aside command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the archive_retry command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-archive-retry",
+          "markdownDescription": "Denies the archive_retry command without any pre-configured scope."
         },
         {
           "description": "Denies the archive_status command without any pre-configured scope.",

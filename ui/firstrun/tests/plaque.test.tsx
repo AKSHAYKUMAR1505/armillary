@@ -1,7 +1,7 @@
 // P3-3 / V-REG-6 (r2 fix round 1, asked first by R2-REV-4): the plaque says what Not now does to
 // sessions that were already imported (they stay until Delete archive and reset).
 import React, { act } from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { vi } from "vitest";
 import { ConsentPlaque } from "../src/host/ConsentPlaque";
 import { FirstRun } from "../src/host/FirstRun";
@@ -30,6 +30,21 @@ function stub2dContext(): CanvasRenderingContext2D {
 }
 
 describe("consent plaque", () => {
+  it("leaves Enter on the folder disclosure to the browser without giving consent", () => {
+    const onContinue = vi.fn();
+    render(
+      <ConsentPlaque plan={LOG.plan} interactive={true} onContinue={onContinue}
+        onDecline={() => {}} rigRef={React.createRef<HTMLDivElement>()} />,
+    );
+    const summary = screen.getByText(/Show the folders of all/);
+    summary.focus();
+    const allowed = fireEvent.keyDown(summary, { key: "Enter" });
+    expect(onContinue).not.toHaveBeenCalled();
+    expect(allowed).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(onContinue).toHaveBeenCalledTimes(1);
+  });
+
   it("says that Not now stops reading and keeps imported sessions until the archive is deleted", () => {
     const rigRef = React.createRef<HTMLDivElement>();
     render(<ConsentPlaque plan={null} interactive={true} onContinue={() => {}} onDecline={() => {}} rigRef={rigRef} />);
@@ -70,4 +85,3 @@ describe("consent plaque", () => {
     }
   });
 });
-

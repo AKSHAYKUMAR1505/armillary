@@ -133,6 +133,7 @@ export function Marginalia({
     <div
       className={note.isError ? "folio-note folio-note--error" : "folio-note"}
       data-marginalia="true"
+      data-note-id={note.id}
       data-anchor-seq={note.anchorSeq ?? ""}
       data-tool={note.tool}
       data-error={note.isError ? "true" : "false"}
@@ -187,7 +188,7 @@ export function Marginalia({
         <DiffView
           key={index}
           edit={edit}
-          seq={note.seq}
+          seq={note.id}
           editIndex={index}
           find={find}
           defaultOpen={diffDefaultOpen}

@@ -76,7 +76,7 @@ pub fn parse_batches(
                 continue;
             }
         };
-        let doc = match serde_json::from_slice::<Value>(&bytes.bytes) {
+        let doc = match crate::readers::json::parse_json(&bytes.bytes) {
             Ok(d) => d,
             Err(e) => {
                 let e = ReaderError::Parse(format!("thread is not valid JSON: {e}"));

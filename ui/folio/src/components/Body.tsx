@@ -15,7 +15,7 @@ export function Body({
   className?: string;
 }) {
   return (
-    <div className={className}>
+    <div className={className} data-folio-body="">
       {renderBlocks(parseMarkdown(text), { keyPrefix: keys.unitPrefix(blockIndex), find })}
     </div>
   );

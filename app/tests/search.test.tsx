@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, within, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import { readFileSync } from "node:fs";
@@ -117,6 +117,18 @@ describe("Search View (SPEC 2.7)", () => {
     expect(quoted.textContent).toBe("zzzq");
   });
 
+  it("removes clickable hits while a replacement filter is pending", async () => {
+    const { client } = fakeClient(1);
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    expect(await screen.findByTestId("search-hit-item")).toBeInTheDocument();
+
+    client.search = () => new Promise(() => {});
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Date" }), "Today");
+    expect(screen.getByText("Searching")).toBeInTheDocument();
+    expect(screen.queryByTestId("search-hit-item")).toBeNull();
+  });
+
   it("clears stale hits after a failed search and recovers on success", async () => {
     const { client } = fakeClient(2);
     const search = client.search;
@@ -135,6 +147,58 @@ describe("Search View (SPEC 2.7)", () => {
     await userEvent.type(box, "y");
     expect(await screen.findAllByTestId("search-hit-item")).toHaveLength(2);
     expect(screen.queryByText("Search failed. Please try again.")).not.toBeInTheDocument();
+  });
+
+  it("retries the same search and filters once, without typing", async () => {
+    (window as unknown as { __ARMILLARY_NOW__: number }).__ARMILLARY_NOW__ = NOW;
+    const { client } = fakeClient(1);
+    const search = vi.spyOn(client, "search");
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    await screen.findByTestId("search-hit-item");
+    const agent = screen.getByRole("combobox", { name: "Agent" });
+    const project = screen.getByRole("combobox", { name: "Project" });
+    await waitFor(() => expect(within(project).getAllByRole("option").length).toBeGreaterThan(1));
+    await userEvent.selectOptions(agent, "claude-code");
+    await userEvent.selectOptions(project, within(project).getAllByRole("option")[1]);
+    search.mockRejectedValueOnce(new Error("Unavailable"));
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Date" }), "Today");
+
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    const failed = search.mock.calls[search.mock.calls.length - 1];
+    const before = search.mock.calls.length;
+    await userEvent.click(retry);
+    expect(await screen.findByTestId("search-hit-item")).toBeInTheDocument();
+    expect(search.mock.calls.slice(before)).toEqual([failed]);
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("offers another retry on failure and ignores a late result after clearing", async () => {
+    const { client } = fakeClient(1);
+    const search = vi.spyOn(client, "search");
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    await screen.findByTestId("search-hit-item");
+    search.mockRejectedValueOnce(new Error("Offline")).mockRejectedValueOnce(new Error("Still offline"));
+    const box = screen.getByRole("searchbox");
+    await userEvent.type(box, "x");
+    const retry = () => screen.findByRole("button", { name: "Try again" });
+    await userEvent.click(await retry());
+
+    let finish!: () => void;
+    search.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ items: [hit(1)], limit: 20, offset: 0, has_more: false });
+    }));
+    await userEvent.click(await retry());
+    expect(screen.getByText("Searching")).toBeInTheDocument();
+    expect(box).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
+    await userEvent.clear(box);
+    await act(async () => finish());
+    expect(screen.getByText("Search every session you have archived.")).toBeInTheDocument();
+    expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
   });
 
   it("groups hits under a header per session with agent, title, project, date and count", async () => {
@@ -248,6 +312,10 @@ describe("Search View (SPEC 2.7)", () => {
 
   it("opens the Folio at the hit when clicking or pressing Enter", async () => {
     const { client } = fakeClient(4);
+    client.search = async () => ({
+      items: [hit(1), hit(1, { block_index: 3 }), hit(2), hit(3)],
+      limit: 4, offset: 0, has_more: false,
+    });
     setArchiveClient(client);
     const onOpenFolio = vi.fn();
     render(<SearchView initialQuery="lantern" onOpenFolio={onOpenFolio} />);
@@ -256,11 +324,11 @@ describe("Search View (SPEC 2.7)", () => {
     const hits = screen.getAllByTestId("search-hit-item");
     expect(hits[0].tagName).toBe("BUTTON");
     await userEvent.click(hits[0]);
-    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", 1);
+    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", { message_id: "m-1", seq: 1, block_index: 0 });
 
     hits[1].focus();
     await userEvent.keyboard("{Enter}");
-    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", 2);
+    expect(onOpenFolio).toHaveBeenLastCalledWith("sess-a", { message_id: "m-1", seq: 1, block_index: 3 });
   });
 
   it("moves through interleaved sessions in the order displayed", async () => {
@@ -297,6 +365,52 @@ describe("Search View (SPEC 2.7)", () => {
     expect(document.activeElement).toBe(hits[5]);
   });
 
+  it("moves from the search box to the first hit and back without clearing the query", async () => {
+    const { client } = fakeClient(3);
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    await waitFor(() => expect(screen.getAllByTestId("search-hit-item")).toHaveLength(3));
+
+    const searchBox = screen.getByRole("searchbox");
+    const firstHit = screen.getAllByTestId("search-hit-item")[0];
+    await userEvent.click(searchBox);
+    await userEvent.keyboard("{ArrowDown}");
+    expect(firstHit).toHaveFocus();
+
+    await userEvent.keyboard("{ArrowUp}");
+    expect(searchBox).toHaveFocus();
+    expect(searchBox).toHaveValue("lantern");
+  });
+
+  it("leaves ArrowDown alone when there are no hits, with a modifier key or while text is composed", async () => {
+    const { client } = fakeClient(3);
+    setArchiveClient(client);
+    render(<SearchView initialQuery="zzz" />);
+    await waitFor(() => expect(screen.getByText("Nothing matches")).toBeInTheDocument());
+
+    const searchBox = screen.getByRole("searchbox");
+    await userEvent.click(searchBox);
+    expect(fireEvent.keyDown(searchBox, { key: "ArrowDown", cancelable: true })).toBe(true);
+    expect(searchBox).toHaveFocus();
+
+    await userEvent.clear(searchBox);
+    await userEvent.type(searchBox, "lantern");
+    await waitFor(() => expect(screen.getAllByTestId("search-hit-item")).toHaveLength(3));
+    await userEvent.click(searchBox);
+    for (const modifier of ["shiftKey", "metaKey", "altKey", "ctrlKey"]) {
+      expect(fireEvent.keyDown(searchBox, { key: "ArrowDown", cancelable: true, [modifier]: true })).toBe(true);
+      expect(searchBox).toHaveFocus();
+    }
+    const composingDown = new KeyboardEvent("keydown", {
+      bubbles: true,
+      key: "ArrowDown",
+      cancelable: true,
+    });
+    Object.defineProperty(composingDown, "isComposing", { value: true });
+    expect(fireEvent(searchBox, composingDown)).toBe(true);
+    expect(searchBox).toHaveFocus();
+  });
+
   it("twinkles each hit once, staggered and capped, and not at all under reduced motion", async () => {
     const { client } = fakeClient(14);
     setArchiveClient(client);
@@ -317,7 +431,10 @@ describe("Search View (SPEC 2.7)", () => {
     expect(CSS).toMatch(/@keyframes\s+search-twinkle/);
 
     const reduced = CSS.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
-    expect(reduced).toMatch(/\.search-hit__glint[\s\S]*display:\s*none/);
+    const glint = reduced.match(/\.search-hit__glint\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(glint).not.toMatch(/display:\s*none/); // Keep the first grid column occupied.
+    expect(glint).toMatch(/visibility:\s*hidden/);
+    expect(glint).toMatch(/animation:\s*none/);
   });
 
   it("restarts the glint only when a new result set arrives", async () => {

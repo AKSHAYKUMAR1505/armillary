@@ -85,10 +85,10 @@ function fakeCore(messagesBySession: Record<string, Message[]>, sessions: Sessio
   return shim;
 }
 
-function Opener({ id, seq }: { id: string; seq?: number }) {
+function Opener({ id, seq, block }: { id: string; seq?: number; block?: number }) {
   const nav = useNavigation();
   return (
-    <button type="button" onClick={() => nav.openSession(id, seq === undefined ? null : { seq, message_id: `${id}-${seq}` })}>
+    <button type="button" onClick={() => nav.openSession(id, seq === undefined ? null : { seq, message_id: `${id}-${seq}`, block_index: block })}>
       open {id.slice(0, 1)} {seq ?? ""}
     </button>
   );
@@ -177,6 +177,61 @@ describe("FolioView on the contract", () => {
       const current = document.querySelector(".folio-row[data-current='true']") as HTMLElement | null;
       expect(current?.dataset.seq).toBe("14");
     });
+  });
+
+  it.each([
+    [2, 0, "First paragraph"],
+    [2, 2, "Last paragraph"],
+    [350, 2, "Last paragraph"],
+    [351, 0, "out 350"],
+  ] as const)("scrolls to the hit in message %i, block %i", async (seq, block, expected) => {
+    const messages = conversation(SID, seq > 200 ? 450 : 6);
+    const reply = messages[seq % 3 === 0 ? seq - 2 : seq - 1];
+    reply.blocks[0] = { type: "text", text: "First paragraph\n\n" + "long reply ".repeat(250) };
+    reply.blocks.push({ type: "text", text: "Last paragraph" });
+    fakeCore({ [SID]: messages }, [session(SID, "Two hits")]);
+    const original = HTMLElement.prototype.scrollIntoView;
+    const scrolled: HTMLElement[] = [];
+    HTMLElement.prototype.scrollIntoView = function () { scrolled.push(this); };
+    try {
+      render(
+        <StandaloneNavigation initialView="search">
+          <Opener id={SID} seq={seq} block={block} />
+          <FolioView />
+        </StandaloneNavigation>,
+      );
+      act(() => screen.getByRole("button", { name: /open a/ }).click());
+      await waitFor(() => {
+        const target = scrolled.at(-1);
+        if (seq % 3 === 0) {
+          expect(target?.matches("[data-marginalia]")).toBe(true);
+          expect(target?.textContent).toContain(expected);
+        } else {
+          expect(target?.textContent === expected).toBe(true);
+        }
+      });
+    } finally {
+      if (original) HTMLElement.prototype.scrollIntoView = original;
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
+  it("warns when a search hit is beyond the reader limit and keeps the partial session readable", async () => {
+    const messages = Array.from({ length: 20001 }, (_, i): Message => ({
+      id: `${SID}-${i + 1}`, session_id: SID, seq: i + 1, role: "assistant",
+      blocks: [{ type: "text", text: `Reply ${i + 1}` }],
+    }));
+    fakeCore({ [SID]: messages }, [session(SID, "Long session")]);
+    render(
+      <StandaloneNavigation initialView="search">
+        <Opener id={SID} seq={20001} />
+        <FolioView />
+      </StandaloneNavigation>,
+    );
+    act(() => screen.getByRole("button", { name: /open a/ }).click());
+    await screen.findByRole("heading", { name: "Long session" });
+    expect(document.body.textContent).toContain("Showing only the first 20000 of 20001 messages");
+    expect(document.body.textContent).toContain("The requested message is not shown");
   });
 
   it("with no target opens the most recent session", async () => {

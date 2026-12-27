@@ -26,6 +26,7 @@ const COMMANDS: &[&str] = &[
     "archive_delete",
     // a damaged or newer archive: report it, and move it aside on request
     "archive_status",
+    "archive_retry",
     "archive_move_aside",
     "ui_trace",
     "display_context",

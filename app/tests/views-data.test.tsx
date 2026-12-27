@@ -191,6 +191,22 @@ describe("Orrery data", () => {
     return <output data-testid="nav">{`${nav.view}:${nav.folioTarget?.sessionId ?? "none"}`}</output>;
   }
 
+  it("refreshes the archived turn count when a live session advances", async () => {
+    let turns = 3;
+    const s = core((command) => {
+      if (command === "live_list") return [live(A, "working")];
+      if (command === "session_get") return session(A, { turns });
+      return [];
+    });
+    render(<OrreryView />);
+    fireEvent.click(await screen.findByText(`planet ${A}`));
+    expect(screen.getByText(/3 turns/)).toBeInTheDocument();
+    turns = 7;
+    await act(async () => { s.emit("live:update", [live(A, "waiting")]); });
+    expect(screen.getByText("Needs you")).toBeInTheDocument();
+    expect(screen.getByText(/7 turns/)).toBeInTheDocument();
+  });
+
   it("shows counts from the real live list, never the mock, and follows live:update", async () => {
     const s = orreryCore([live(A, "waiting")]);
     render(<OrreryView />);

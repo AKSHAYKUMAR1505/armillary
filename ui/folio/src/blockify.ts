@@ -117,8 +117,8 @@ function toNoteEdit(edit: FileEdit): NoteEdit {
   };
 }
 
-function promptParts(message: Message): { title: string; bodyText: string } {
-  const lines = message.text.split("\n");
+export function promptParts(text: string): { title: string; bodyText: string } {
+  const lines = text.split("\n");
   const firstIndex = lines.findIndex((line) => line.trim() !== "");
   const firstLine = (lines[firstIndex] ?? "").trim();
   // the same spacing as in the heading, so that positions in both match
@@ -136,7 +136,7 @@ function promptParts(message: Message): { title: string; bodyText: string } {
 
 function blockifyMessage(message: Message, index: number): FolioBlock {
   const kind: BlockKind = message.role === "user" ? "prompt" : message.role === "system" ? "system" : "reply";
-  const parts = kind === "prompt" ? promptParts(message) : { title: "", bodyText: message.text };
+  const parts = kind === "prompt" ? promptParts(message.text) : { title: "", bodyText: message.text };
   const bodyText = parts.bodyText;
   const blocks = parseMarkdown(bodyText);
   const checklists: ChecklistData[] = blocks
@@ -176,7 +176,7 @@ function noteKindFor(call: ToolCall): MarginalNote["kind"] {
   return "tool";
 }
 
-function toNote(call: ToolCall): MarginalNote {
+function toNote(call: ToolCall, index: number): MarginalNote {
   const error = call.error ?? (call.status === "error" ? call.result_summary : null);
   const plan =
     call.items && call.items.length > 0
@@ -191,7 +191,7 @@ function toNote(call: ToolCall): MarginalNote {
         : null;
 
   const note: MarginalNote = {
-    id: `note-${call.seq}`,
+    id: `note-${call.seq}-${index}`,
     seq: call.seq,
     kind: noteKindFor(call),
     tool: call.name,

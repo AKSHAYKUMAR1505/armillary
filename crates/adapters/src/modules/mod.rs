@@ -335,20 +335,7 @@ pub fn dispatch_sqlite_module_batches(
                 });
             }
             Err(e) => {
-                let code = match &e {
-                    ReaderError::CredentialBlocked(_) => "credential_blocked",
-                    ReaderError::Boundary(_) => "boundary",
-                    ReaderError::Io(_) => "io",
-                    ReaderError::Limit(_) => "limit",
-                    ReaderError::Changed(_) => "changed",
-                    ReaderError::Parse(_) => "parse",
-                };
-                let diag = armillary_model::ImportDiagnostic {
-                    source_key: provenance.key(),
-                    code: code.into(),
-                    message: e.to_string(),
-                    retryable: matches!(e, ReaderError::Io(_) | ReaderError::Changed(_)),
-                };
+                let diag = shared::failure_diagnostic(&provenance, &provenance.source_path, &e);
                 batches.push(ImportBatch {
                     source: provenance,
                     mode: crate::model::ImportMode::Snapshot,

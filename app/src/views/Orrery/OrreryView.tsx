@@ -12,7 +12,7 @@ import {
   type AgentFamily,
 } from "@orrery/design";
 import { OrreryView as CanvasOrrery, Session, type Orrery as OrreryController, type OrreryLayout } from "@orrery/orrery";
-import { fetchLiveList, getMockLiveList, watchLiveModel, LiveListResult } from "../../api/live";
+import { getMockLiveList, watchLiveModel, LiveListResult } from "../../api/live";
 import { appNow, dataMode, isCoreAvailable } from "../../api/client";
 import { useNavigation } from "../../navigation";
 import "./orrery-view.css";
@@ -63,7 +63,7 @@ export const OrreryView: React.FC = () => {
   // "Needs you for Nm" counts from this wall time: the real clock, or the snapshot's reference time.
   const [wallEpochMs] = useState<number>(() => appNow());
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [selectedSession, setSelectedSession] = useState<Session | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number }>({ width: 1000, height: 560 });
   const [currentTheme, setCurrentTheme] = useState<"dark" | "light">("dark");
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -74,24 +74,21 @@ export const OrreryView: React.FC = () => {
   useEffect(() => {
     let mounted = true;
     let unsubscribe: (() => void) | null = null;
-    fetchLiveList()
-      .then((res) => {
-        if (mounted) setLiveData(res);
-      })
-      .catch((err: unknown) => {
-        if (mounted) setLoadError(isConsentRequired(err) ? NO_ACCESS : err instanceof Error ? err.message : String(err));
-      });
+    const showError = (err: unknown) => {
+      if (mounted) setLoadError(isConsentRequired(err) ? NO_ACCESS : err instanceof Error ? err.message : String(err));
+    };
     watchLiveModel((model) => {
       if (mounted) {
         setLiveData(model);
+        setSelectedId((id) => model.sessions.some((session) => session.id === id) ? id : null);
         setLoadError(null);
       }
-    }).then(
+    }, showError).then(
       (off) => {
         if (mounted) unsubscribe = off;
         else off();
       },
-      () => {},
+      showError,
     );
     return () => {
       mounted = false;
@@ -177,6 +174,7 @@ export const OrreryView: React.FC = () => {
   const projects = liveData?.projects || [];
   const sessions = liveData?.sessions || [];
   const telemetry = liveData?.telemetry || EMPTY_MODEL.telemetry;
+  const selectedSession = sessions.find((session) => session.id === selectedId);
   const selectedProject = selectedSession
     ? projects.find((p) => selectedSession.project_root === p.root)?.name
     : undefined;
@@ -231,7 +229,7 @@ export const OrreryView: React.FC = () => {
             height={dimensions.height}
             theme={currentTheme}
             wallEpochMs={wallEpochMs}
-            onSelectSession={(sess) => setSelectedSession(sess)}
+            onSelectSession={(sess) => setSelectedId(sess.id)}
             onLocator={onLocator}
             onReady={onReady}
             style={{ width: "100%", height: "100%" }}
@@ -270,7 +268,7 @@ export const OrreryView: React.FC = () => {
                 selectedSession.agent_id,
                 selectedProject,
                 // a live session that is not archived yet has unknown turns (0 only sizes its planet)
-                (selectedSession as { archived?: boolean }).archived === false ? "turns unknown" : `${selectedSession.turns} turns`,
+                selectedSession.archived === false ? "turns unknown" : `${selectedSession.turns} turns`,
               ]
                 .filter(Boolean)
                 .join("  ·  ")}
@@ -282,7 +280,7 @@ export const OrreryView: React.FC = () => {
           <Button variant="gilt" size="sm" onClick={() => navigation.openSession(selectedSession.id)}>
             Open in Folio
           </Button>
-          <IconButton aria-label="Clear the selection" onClick={() => setSelectedSession(null)}>
+          <IconButton aria-label="Clear the selection" onClick={() => setSelectedId(null)}>
             <CloseIcon size={14} />
           </IconButton>
         </div>

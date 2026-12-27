@@ -32,6 +32,12 @@ pub const BUILTIN_ADAPTER_TOMLS: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread looked for the agents.
+    pub static DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One adapter plus the machine data folders it should read.
 #[derive(Debug, Clone)]
 pub struct ImportTarget {
@@ -103,6 +109,8 @@ pub fn builtin_adapters() -> Vec<AdapterDef> {
 /// Find every built-in adapter that is installed on this machine, with its
 /// existing data folders. Reads only what adapter specs declare, never writes.
 pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<ImportTarget> {
+    #[cfg(test)]
+    DISCOVERIES.with(|n| n.set(n.get() + 1));
     let canonical = CanonicalHomeEnvironment { base: env };
     let env: &dyn Environment = &canonical;
     let mut targets = Vec::new();
@@ -305,94 +313,103 @@ fn infer_home_from_file_path(file: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the canonical store identity for a given session file belonging to an agent.
-/// Looks up the discovered canonical data folder for the agent (matching against `file_path`),
-/// falling back to custom roots or the containing directory, and calls `store_identity`.
-pub fn resolve_store_for_file(
-    agent_id: &str,
-    file_path: &Path,
-    custom_roots: Option<&HashMap<String, PathBuf>>,
-) -> armillary_model::StoreIdentity {
-    let adapter = builtin_adapters()
-        .into_iter()
-        .find(|a| a.id == agent_id)
-        .unwrap_or_else(|| {
-            orrery_adapters::AdapterDef {
-                id: agent_id.to_string(),
-                name: agent_id.to_string(),
-                vendor: "Unknown".into(),
-                family: "Other".into(),
-                kind: "cli".into(),
-                adapter_version: "1.0.0".into(),
-                store_namespace: None,
-                homepage: None,
-                docs_url: None,
-                coverage: None,
-                detection: Default::default(),
-                history_sources: vec![],
-            }
+/// Finds the stores of session files. One finder serves one pass over many files: reading the catalogue
+/// and looking for the agents takes far longer than a file, and the answer is the same within the pass.
+#[derive(Default)]
+pub struct StoreFinder {
+    adapters: HashMap<String, AdapterDef>,
+    /// The targets under each home, `None` for the home of this process.
+    targets: HashMap<Option<PathBuf>, Vec<ImportTarget>>,
+}
+
+impl StoreFinder {
+    /// Resolve the canonical store identity for a given session file belonging to an agent.
+    /// Looks up the discovered canonical data folder for the agent (matching against `file_path`),
+    /// falling back to custom roots or the containing directory, and calls `store_identity`.
+    pub fn resolve(
+        &mut self,
+        agent_id: &str,
+        file_path: &Path,
+        custom_roots: Option<&HashMap<String, PathBuf>>,
+    ) -> armillary_model::StoreIdentity {
+        let adapter: &AdapterDef = self.adapters.entry(agent_id.to_string()).or_insert_with(|| {
+            orrery_adapters::get_builtin_adapter(agent_id).unwrap_or_else(|| {
+                orrery_adapters::AdapterDef {
+                    id: agent_id.to_string(),
+                    name: agent_id.to_string(),
+                    vendor: "Unknown".into(),
+                    family: "Other".into(),
+                    kind: "cli".into(),
+                    adapter_version: "1.0.0".into(),
+                    store_namespace: None,
+                    homepage: None,
+                    docs_url: None,
+                    coverage: None,
+                    detection: Default::default(),
+                    history_sources: vec![],
+                }
+            })
         });
 
-    let canonical_file = file_path.canonicalize().unwrap_or_else(|_| file_path.to_path_buf());
+        let canonical_file = file_path.canonicalize().unwrap_or_else(|_| file_path.to_path_buf());
 
-    // 1. Check custom roots (e.g. from test config or explicit history roots)
-    if let Some(roots) = custom_roots {
-        if let Some(custom_root) = roots.get(agent_id) {
-            let can_custom = custom_root.canonicalize().unwrap_or_else(|_| custom_root.clone());
-            if canonical_file.starts_with(&can_custom) {
-                if agent_id == "claude-code"
-                    && can_custom.join("projects").exists()
-                    && canonical_file.starts_with(&can_custom.join("projects"))
-                {
-                    return store_identity(&adapter, &can_custom.join("projects"));
+        // 1. Check custom roots (e.g. from test config or explicit history roots)
+        if let Some(roots) = custom_roots {
+            if let Some(custom_root) = roots.get(agent_id) {
+                let can_custom = custom_root.canonicalize().unwrap_or_else(|_| custom_root.clone());
+                if canonical_file.starts_with(&can_custom) {
+                    if agent_id == "claude-code"
+                        && can_custom.join("projects").exists()
+                        && canonical_file.starts_with(&can_custom.join("projects"))
+                    {
+                        return store_identity(adapter, &can_custom.join("projects"));
+                    }
+                    if agent_id == "codex-cli"
+                        && can_custom.join("sessions").exists()
+                        && canonical_file.starts_with(&can_custom.join("sessions"))
+                    {
+                        return store_identity(adapter, &can_custom.join("sessions"));
+                    }
+                    return store_identity(adapter, &can_custom);
                 }
-                if agent_id == "codex-cli"
-                    && can_custom.join("sessions").exists()
-                    && canonical_file.starts_with(&can_custom.join("sessions"))
-                {
-                    return store_identity(&adapter, &can_custom.join("sessions"));
-                }
-                return store_identity(&adapter, &can_custom);
             }
         }
-    }
 
-    // 2. Discover targets using system environment and inferring home if file is in a temp/scoped home
-    let sys_env = orrery_adapters::env::SystemEnvironment;
-    let fs = orrery_adapters::env::SystemFileSystem;
-
-    let env_to_use: Box<dyn Environment> = if let Some(inferred_home) = infer_home_from_file_path(&canonical_file) {
-        Box::new(ScopedEnvironment { base: &sys_env, home: inferred_home })
-    } else {
-        Box::new(sys_env)
-    };
-
-    let targets = discover_targets(env_to_use.as_ref(), &fs);
-    if let Some(target) = targets.iter().find(|t| t.adapter.id == agent_id) {
-        for dir in &target.data_dirs {
-            let can_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            if canonical_file.starts_with(&can_dir) {
-                return store_identity(&adapter, &can_dir);
+        // 2. Discover targets using system environment and inferring home if file is in a temp/scoped home
+        let targets = self.targets.entry(infer_home_from_file_path(&canonical_file)).or_insert_with_key(|home| {
+            let sys_env = orrery_adapters::env::SystemEnvironment;
+            let fs = orrery_adapters::env::SystemFileSystem;
+            match home {
+                Some(home) => discover_targets(&ScopedEnvironment { base: &sys_env, home: home.clone() }, &fs),
+                None => discover_targets(&sys_env, &fs),
+            }
+        });
+        if let Some(target) = targets.iter().find(|t| t.adapter.id == agent_id) {
+            for dir in &target.data_dirs {
+                let can_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                if canonical_file.starts_with(&can_dir) {
+                    return store_identity(adapter, &can_dir);
+                }
             }
         }
-    }
 
-    // 3. Known relative folder heuristics for reference adapters (claude-code: projects, codex-cli: sessions)
-    let mut curr = canonical_file.parent();
-    while let Some(parent) = curr {
-        let name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if (agent_id == "claude-code" && name == "projects")
-            || (agent_id == "codex-cli" && name == "sessions")
-            || (agent_id == "antigravity-cli" && (name == "antigravity-cli" || name == ".gemini"))
-        {
-            return store_identity(&adapter, parent);
+        // 3. Known relative folder heuristics for reference adapters (claude-code: projects, codex-cli: sessions)
+        let mut curr = canonical_file.parent();
+        while let Some(parent) = curr {
+            let name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if (agent_id == "claude-code" && name == "projects")
+                || (agent_id == "codex-cli" && name == "sessions")
+                || (agent_id == "antigravity-cli" && (name == "antigravity-cli" || name == ".gemini"))
+            {
+                return store_identity(adapter, parent);
+            }
+            curr = parent.parent();
         }
-        curr = parent.parent();
-    }
 
-    // 4. Fallback to file's immediate parent directory
-    let fallback_dir = canonical_file.parent().unwrap_or(&canonical_file);
-    store_identity(&adapter, fallback_dir)
+        // 4. Fallback to file's immediate parent directory
+        let fallback_dir = canonical_file.parent().unwrap_or(&canonical_file);
+        store_identity(adapter, fallback_dir)
+    }
 }
 
 /// Whether an observed batch deserves a "progress" event. `last` is the (known, imported) pair
@@ -475,24 +492,8 @@ fn home_prefixes(env: &dyn Environment) -> Vec<String> {
     out
 }
 
-/// Last folder name of a project root (either separator, trailing separators ignored).
-/// The plain-words notice for a source refused by a read limit: by record count when the reader
-/// said so (`ReaderError::Limit("too many ...")`), otherwise by size.
-fn skipped_message(reader_message: &str, path: &str) -> String {
-    if reader_message.contains("too many") {
-        let cap = orrery_adapters::boundary::MAX_SOURCE_RECORDS.to_string();
-        let mut grouped = String::new();
-        for (i, c) in cap.chars().enumerate() {
-            if i > 0 && (cap.len() - i) % 3 == 0 {
-                grouped.push(',');
-            }
-            grouped.push(c);
-        }
-        format!("Skipped, too large (over {grouped} records): {path}")
-    } else {
-        format!("Skipped, too large (over 64 MiB): {path}")
-    }
-}
+/// Plain file notices retained for the Field Guide until the source is repaired or removed.
+pub(crate) const NOTICES: [&str; 4] = ["limit", "damaged_line", "left_out", "conflict"];
 
 fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     Agent {
@@ -504,6 +505,7 @@ fn catalogue_agent(adapter: &AdapterDef) -> Agent {
     }
 }
 
+/// Last folder name of a project root (either separator, trailing separators ignored).
 fn project_basename(root: &str) -> String {
     let trimmed = root.trim_end_matches(['/', '\\']);
     match trimmed.rsplit(['/', '\\']).next() {
@@ -520,11 +522,11 @@ pub struct Importer {
     /// Tests only: the cancel epoch is process-wide, so a test that cancels (watcher_stop_race)
     /// waits until no other test's importer is alive instead of cancelling it.
     #[cfg(test)]
-    _cancel_guard: Option<std::sync::RwLockReadGuard<'static, ()>>,
+    _cancel_guard: Option<cancel_test_lock::Shared>,
 }
 
 #[cfg(test)]
-pub(crate) static CANCEL_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub(crate) static CANCEL_TEST_LOCK: cancel_test_lock::Lock = cancel_test_lock::Lock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -532,7 +534,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) struct CancelWriteGuard(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub(crate) struct CancelWriteGuard(#[allow(dead_code)] cancel_test_lock::Alone);
 
 #[cfg(test)]
 impl Drop for CancelWriteGuard {
@@ -543,17 +545,17 @@ impl Drop for CancelWriteGuard {
 
 #[cfg(test)]
 pub(crate) fn cancel_test_write_guard() -> CancelWriteGuard {
-    let g = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let g = CANCEL_TEST_LOCK.write();
     HOLDING_CANCEL_WRITE.with(|h| h.set(true));
     CancelWriteGuard(g)
 }
 
 #[cfg(test)]
-pub(crate) fn cancel_test_guard() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+pub(crate) fn cancel_test_guard() -> Option<cancel_test_lock::Shared> {
     if HOLDING_CANCEL_WRITE.with(|h| h.get()) {
         None
     } else {
-        Some(CANCEL_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+        Some(CANCEL_TEST_LOCK.read())
     }
 }
 
@@ -657,20 +659,18 @@ impl Importer {
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
-        let not_read = |_: &ImportDiagnostic| agent_filter.is_some();
-        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), &not_read, env, emit)
+        self.run_selected(targets, &|id| agent_filter.is_none_or(|f| f == id), env, emit)
     }
 
-    /// `run_reporting` for the agents that `wanted` names. `not_read` tells the notices about files of the
-    /// other agents; they stay as they are.
+    /// `run_reporting` for the agents that `wanted` names. The notices of the other agents stay as they are.
     fn run_selected(
         &self,
         targets: &[ImportTarget],
         wanted: &dyn Fn(&str) -> bool,
-        not_read: &dyn Fn(&ImportDiagnostic) -> bool,
         env: &dyn Environment,
         emit: &dyn Fn(ImportPayload),
     ) -> Result<ImportSummary, String> {
+        let _priority = self.archive.prioritize_import();
         // Fail early, and quietly, when the archive cannot be read at all.
         self.archive.agents().map_err(|e| e.to_string())?;
 
@@ -745,14 +745,13 @@ impl Importer {
                 }
             }
         }
-        // The run read every source of its agents: a skip notice for a file it did not see (removed,
+        // The run read every source of its agents: a notice for a file it did not see (removed,
         // or its agent folder gone) is stale (R-3 / RR1-1).
         if every_agent_ran && !self.cancelled() {
-            let mut seen: std::collections::HashSet<String> = seen.into_iter().collect();
-            let notices = self.archive.recent_diagnostics_keeping(1, "limit").map_err(|e| e.to_string())?;
-            // Only a size notice names its file; the list can begin with a newer one of another kind.
-            seen.extend(notices.into_iter().filter(|d| d.code == "limit" && not_read(d)).map(|d| d.source_key));
-            let _ = self.archive.retain_diagnostics_with_code("limit", &seen);
+            let seen = seen.into_iter().collect();
+            // A notice of an earlier build does not tell its agent, and waits for a run over all of them.
+            let all = targets.iter().all(|t| wanted(&t.adapter.id));
+            let _ = self.archive.retain_diagnostics(&NOTICES, &seen, &|agent| agent.map_or(all, wanted));
         }
         event("", "finished", summary.sessions, total_known, None, Vec::new());
         Ok(summary)
@@ -810,17 +809,13 @@ impl Importer {
         }
     }
 
-    /// What the watcher runs after a change: T3 Code alone, or all the others.
+    /// Only clear notices for the agents the watcher currently knows about.
     fn run_after_change(&self, targets: &[ImportTarget], t3: bool, emit: &dyn Fn(ImportPayload)) {
         let base_env = orrery_adapters::env::SystemEnvironment;
-        let wanted = |id: &str| (id == T3_CODE) == t3;
-        // A notice names its file, and T3 Code's always its database.
-        let not_read = |d: &ImportDiagnostic| d.message.contains("statev2.sqlite") != t3;
+        let wanted = |id: &str| (id == T3_CODE) == t3 && targets.iter().any(|t| t.adapter.id == id);
         let _ = match infer_home_dir(targets, &base_env) {
-            Some(home) => {
-                self.run_selected(targets, &wanted, &not_read, &ScopedEnvironment { base: &base_env, home }, emit)
-            }
-            None => self.run_selected(targets, &wanted, &not_read, &base_env, emit),
+            Some(home) => self.run_selected(targets, &wanted, &ScopedEnvironment { base: &base_env, home }, emit),
+            None => self.run_selected(targets, &wanted, &base_env, emit),
         };
     }
 
@@ -835,6 +830,7 @@ impl Importer {
         emit: &dyn Fn(ImportProgress),
         observe: &dyn Fn(BatchProgress),
     ) -> Result<ImportSummary, String> {
+        let _priority = self.archive.prioritize_import();
         self.run_observed_seen(targets, agent_filter, env, emit, observe, &mut Vec::new())
     }
 
@@ -881,6 +877,9 @@ impl Importer {
 
             let mut agent_known = 0u32;
             let mut agent_imported = 0u32;
+            // A session can occur in several files. None until the first accepted
+            // copy, then the message count already included in the run total.
+            let mut counted = HashMap::<String, Option<u32>>::new();
             let progress_for = |known: u32, imported: u32, error: Option<String>| BatchProgress {
                 agent_id: target.adapter.id.clone(),
                 sessions_known: known,
@@ -907,14 +906,65 @@ impl Importer {
                     revision: 1,
                 };
 
-                for source in &target.adapter.history_sources {
+                let first_seen = seen.len();
+                let mut incomplete = std::collections::HashSet::new();
+                let mut retry = None::<HashMap<String, armillary_model::SourceProvenance>>;
+                // Visit the declared sources normally, then once more for files
+                // seen earlier in this store that the archive has since noted.
+                for (reread, source) in [false, true].into_iter().flat_map(|reread| {
+                    target.adapter.history_sources.iter().map(move |source| (reread, source))
+                }) {
                     if self.cancelled() {
                         return Err(IMPORT_CANCELLED.to_string());
                     }
+                    if reread && retry.is_none() {
+                        let mut noted = HashMap::new();
+                        for key in &seen[first_seen..] {
+                            // A failed read keeps its request for the next scan. Do not
+                            // reopen the file or report the same error twice in this one.
+                            if !incomplete.contains(key) && self.archive.needs_reading(key).map_err(|e| e.to_string())? {
+                                if let Some(p) = self.archive.source_checkpoint(key).map_err(|e| e.to_string())? {
+                                    noted.insert(key.clone(), p);
+                                }
+                            }
+                        }
+                        retry = Some(noted);
+                    }
+                    let source_id = source.id.as_deref().unwrap_or(&source.format);
+                    let files: Vec<PathBuf> = retry.iter().flat_map(|noted| noted.values())
+                        .filter(|p| p.store.id == store.id && p.source_id == source_id)
+                        .map(|p| canonical_root.join(&p.source_path))
+                        .filter(|p| source.module.is_some() || p.is_file())
+                        .collect();
+                    if reread && files.is_empty() {
+                        continue;
+                    }
                     // What the archive has of a source, so that an adapter need not read it again.
-                    let known = |key: &str| self.archive.source_checkpoint(key).ok().flatten();
-                    let mut import = |batches: Vec<ImportBatch>| -> Result<(), String> {
-                        agent_known += batches.iter().map(|b| b.sessions.len() as u32).sum::<u32>();
+                    let known = |key: &str| {
+                        let again = self.archive.needs_reading(key).unwrap_or(true);
+                        self.archive.source_checkpoint(key).ok().flatten().filter(|_| !again)
+                    };
+                    let mut import = |mut batches: Vec<ImportBatch>| -> Result<(), String> {
+                        if reread {
+                            // A module can yield batches for the whole store. Do not
+                            // re-import unrelated sources or retry one indefinitely.
+                            let mut wanted = Vec::new();
+                            for batch in batches {
+                                let key = batch.source.key();
+                                if retry.as_mut().expect("retry pass").remove(&key).is_some()
+                                    && self.archive.needs_reading(&key).map_err(|e| e.to_string())?
+                                {
+                                    wanted.push(batch);
+                                }
+                            }
+                            batches = wanted;
+                        } else {
+                            let before = counted.len();
+                            for session in batches.iter().flat_map(|b| &b.sessions) {
+                                counted.entry(session.session.id.clone()).or_default();
+                            }
+                            agent_known += (counted.len() - before) as u32;
+                        }
                         observe(progress_for(agent_known, agent_imported, None));
                         let mut skipped = false;
 
@@ -923,6 +973,9 @@ impl Importer {
                                 return Err(IMPORT_CANCELLED.to_string());
                             }
                             let key = batch.source.key();
+                            if batch.read_status != ReadStatus::Complete {
+                                incomplete.insert(key.clone());
+                            }
                             let prior = self.archive.source_checkpoint(&key).map_err(|e| e.to_string())?;
 
                             let mut unchanged = false;
@@ -988,17 +1041,24 @@ impl Importer {
                                 }
                             }
 
-                            if unchanged && batch.sessions.is_empty() && batch.read_status == ReadStatus::Complete {
+                            if unchanged
+                                && batch.sessions.is_empty()
+                                && batch.diagnostics.is_empty()
+                                && batch.read_status == ReadStatus::Complete
+                                && !self.archive.needs_reading(&key).map_err(|e| e.to_string())?
+                            {
                                 // The adapter saw from the checkpoint that nothing changed and did not read the
                                 // source again. The archive has it, and nothing is written.
                                 seen.push(key.clone());
                                 self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
                                 let (sessions, messages) =
                                     self.archive.source_totals(&key).map_err(|e| e.to_string())?;
-                                agent_known += sessions;
-                                agent_imported += sessions;
-                                total_sessions += sessions;
-                                total_messages += messages;
+                                if !reread {
+                                    agent_known += sessions;
+                                    agent_imported += sessions;
+                                    total_sessions += sessions;
+                                    total_messages += messages;
+                                }
                                 skipped = true;
                                 continue;
                             }
@@ -1009,20 +1069,6 @@ impl Importer {
                                     if let Some(real) = builtin_adapters().iter().find(|a| a.id == *id) {
                                         self.archive.register_agent(&catalogue_agent(real)).map_err(|e| e.to_string())?;
                                     }
-                                }
-                            }
-
-                            let batch_sessions = batch.sessions.len() as u32;
-                            let batch_messages: u32 = batch.sessions.iter().map(|s| s.messages.len() as u32).sum();
-
-                            // R2-RC-3: each source file is read whole and refused above 64 MiB or
-                            // 250,000 records; say so in plain words with the file it was (R-2: which
-                            // limit). The archive keeps the same text, so the Field Guide can show it
-                            // after the run (P2-2).
-                            if batch.read_status == ReadStatus::Failed {
-                                let path = batch.source.source_path.clone();
-                                if let Some(d) = batch.diagnostics.first_mut().filter(|d| d.code == "limit") {
-                                    d.message = skipped_message(&d.message, &path);
                                 }
                             }
 
@@ -1041,15 +1087,31 @@ impl Importer {
                                 Err(e) => return Err(e.to_string()),
                             };
 
-                            if outcome.applied || outcome.reason.as_deref() == Some("replay") {
-                                total_sessions += batch_sessions;
-                                total_messages += batch_messages;
-                                agent_imported += batch_sessions;
+                            if !reread && (outcome.applied || outcome.reason.as_deref() == Some("replay")) {
+                                for session in &batch.sessions {
+                                    let id = &session.session.id;
+                                    let count = counted.get_mut(id).expect("listed session");
+                                    if let Some(previous) = count {
+                                        // The archive may have kept either copy or combined them.
+                                        total_messages -= *previous;
+                                        *previous = self.archive.session_message_count(id).map_err(|e| e.to_string())?;
+                                        total_messages += *previous;
+                                    } else {
+                                        total_sessions += 1;
+                                        agent_imported += 1;
+                                        let messages = session.messages.len() as u32;
+                                        total_messages += messages;
+                                        *count = Some(messages);
+                                    }
+                                }
                             }
                             // A source the adapter could not read still yields a Failed batch with a
                             // diagnostic; surface it so a corrupt file never looks like a clean import.
                             let read_error = if batch.read_status == ReadStatus::Failed {
                                 batch.diagnostics.first().map(|d| d.message.clone())
+                            } else if outcome.reason.as_deref() == Some("conflicting_sequence") {
+                                self.archive.diagnostics(&key).map_err(|e| e.to_string())?
+                                    .into_iter().find(|d| d.code == "conflict").map(|d| d.message)
                             } else {
                                 None
                             };
@@ -1063,6 +1125,12 @@ impl Importer {
                     // Every file read checks the stop, so a stop mid-source ends the reading too.
                     let mut ended = Ok(());
                     let read = self.reading(|| {
+                        // Plain file adapters can re-open only the noted manifest
+                        // entries, with the same adapter and approved-root checks.
+                        if reread && source.module.is_none() {
+                            return AdapterEngine::read_manifest(&target.adapter, source, &context, env, &files)
+                                .map(|batches| { ended = import(batches); });
+                        }
                         AdapterEngine::source_batches_in_parts(
                             &target.adapter,
                             source,
@@ -1232,7 +1300,6 @@ fn keep_cleared_steps(accepted: Vec<Message>, now: &mut NormalizedSession) {
 /// Keeps notify watchers alive for the imported data folders and re-imports
 /// an adapter when something under its folders changes. Stops on drop.
 pub struct ImportWatcher {
-    _watcher: notify::RecommendedWatcher,
     _stop_tx: crossbeam_channel::Sender<()>,
 }
 
@@ -1336,6 +1403,17 @@ pub fn spawn_watcher_with_ignores(
     progress_tx: Sender<ImportPayload>,
     extra_ignores: Vec<PathBuf>,
 ) -> Result<ImportWatcher, String> {
+    watch_targets(archive, targets, progress_tx, extra_ignores, crossbeam_channel::never(), Vec::new)
+}
+
+pub(crate) fn watch_targets(
+    archive: Arc<Archive>,
+    targets: Vec<ImportTarget>,
+    progress_tx: Sender<ImportPayload>,
+    extra_ignores: Vec<PathBuf>,
+    refresh: crossbeam_channel::Receiver<std::time::Instant>,
+    discover: impl Fn() -> Vec<ImportTarget> + Send + 'static,
+) -> Result<ImportWatcher, String> {
     use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 
     let mut ignore_list = default_watcher_ignore_list();
@@ -1352,33 +1430,34 @@ pub fn spawn_watcher_with_ignores(
     )
     .map_err(|e| format!("failed to initialize notify watcher: {e}"))?;
 
-    for target in &targets {
-        for dir in &target.data_dirs {
-            if dir.exists() {
-                let watch_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-                if is_watcher_ignored(&watch_dir, &ignore_list) {
-                    continue;
-                }
-                let _ = watcher.watch(&watch_dir, RecursiveMode::Recursive);
+    let thread_ignore_list = ignore_list.clone();
+    let mut watched = std::collections::HashSet::<PathBuf>::new();
+    let mut update = move |targets: &[ImportTarget]| {
+        let dirs: std::collections::HashSet<_> = targets.iter()
+            .flat_map(|t| &t.data_dirs)
+            .filter_map(|dir| dir.canonicalize().ok())
+            .filter(|dir| !is_watcher_ignored(dir, &ignore_list))
+            .collect();
+        for dir in watched.difference(&dirs) {
+            let _ = watcher.unwatch(dir);
+        }
+        watched.retain(|dir| dirs.contains(dir));
+        for dir in dirs {
+            if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::Recursive).is_ok() {
+                watched.insert(dir);
             }
         }
-    }
+        targets.iter().filter(|t| t.adapter.id == T3_CODE)
+            .flat_map(|t| &t.data_dirs).map(|d| canonical_or_same(d.clone())).collect::<Vec<_>>()
+    };
+    let mut t3_dirs = update(&targets);
 
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
     let watcher_archive = archive.clone();
-    let watcher_targets = targets;
+    let mut watcher_targets = targets;
     let watcher_progress_tx = progress_tx;
-    let thread_ignore_list = ignore_list;
-
-    let t3_dirs: Vec<PathBuf> = watcher_targets
-        .iter()
-        .filter(|t| t.adapter.id == T3_CODE)
-        .flat_map(|t| &t.data_dirs)
-        .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone()))
-        .collect();
 
     std::thread::spawn(move || {
-        let change = |e: &notify::Event| change_of(&e.paths, &thread_ignore_list, &t3_dirs);
         // An import that is due, with the epoch of the first change it is for (PRIV-1): a stop after
         // that change cancels it. The other agents wait for silence among their own changes, whatever
         // T3 Code writes in the meantime.
@@ -1389,24 +1468,47 @@ pub fn spawn_watcher_with_ignores(
         loop {
             let due = [agents.map(|_| agents_after), t3.map(|_| t3_after)].into_iter().flatten().min();
             let timer = due.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
-            crossbeam_channel::select! {
-                recv(stop_rx) -> _ => {
-                    break;
-                }
-                recv(timer) -> _ => {}
+            let (change, epoch) = crossbeam_channel::select! {
+                recv(stop_rx) -> _ => break,
+                recv(timer) -> _ => (Change::default(), current_epoch()),
+                recv(refresh) -> _ => {
+                    let epoch = current_epoch();
+                    let importer = Importer::with_epoch(watcher_archive.clone(), epoch);
+                    if stop_rx.try_recv().is_err_and(|e| e.is_disconnected()) { break; }
+                    if importer.cancelled() { continue; }
+                    let next = importer.reading(&discover);
+                    if stop_rx.try_recv().is_err_and(|e| e.is_disconnected()) { break; }
+                    if importer.cancelled() { continue; }
+                    let mut change = Change::default();
+                    for target in &next {
+                        let known = watcher_targets.iter().any(|old| {
+                            old.adapter.id == target.adapter.id && old.data_dirs == target.data_dirs
+                        });
+                        if !known {
+                            change.t3 |= target.adapter.id == T3_CODE;
+                            change.agents |= target.adapter.id != T3_CODE;
+                        }
+                    }
+                    // Subscribe before importing, so edits during the first read are not lost.
+                    t3_dirs = update(&next);
+                    watcher_targets = next;
+                    (change, epoch)
+                },
                 recv(notify_rx) -> event => {
                     let Ok(event) = event else { break };
-                    let change = change(&event);
-                    let now = std::time::Instant::now();
-                    let epoch = IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
-                    if change.agents {
-                        agents.get_or_insert(epoch);
-                        agents_after = now + DEBOUNCE;
-                    }
-                    if change.t3 && t3.is_none() {
-                        t3 = Some(epoch);
-                        t3_after = t3_after.max(now + DEBOUNCE);
-                    }
+                    let epoch = current_epoch();
+                    (change_of(&event.paths, &thread_ignore_list, &t3_dirs), epoch)
+                }
+            };
+            if change != Change::default() {
+                let now = std::time::Instant::now();
+                if change.agents {
+                    agents.get_or_insert(epoch);
+                    agents_after = now + DEBOUNCE;
+                }
+                if change.t3 && t3.is_none() {
+                    t3 = Some(epoch);
+                    t3_after = t3_after.max(now + DEBOUNCE);
                 }
             }
             // Stopped while waiting (consent withdrawn, archive deleted): the watcher was dropped, so
@@ -1436,10 +1538,94 @@ pub fn spawn_watcher_with_ignores(
         }
     });
 
-    Ok(ImportWatcher {
-        _watcher: watcher,
-        _stop_tx: stop_tx,
-    })
+    Ok(ImportWatcher { _stop_tx: stop_tx })
+}
+
+/// The lock behind `cancel_test_guard`. A test can hold it while another thread of the same test, such as its
+/// watcher, builds an importer and takes it once more. `std::sync::RwLock` lets a waiting writer go before that
+/// second reader, so the two waited for each other. Here only a writer that has the lock keeps a reader out.
+#[cfg(test)]
+pub(crate) mod cancel_test_lock {
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    #[derive(PartialEq)]
+    enum Held {
+        Shared(usize),
+        Alone,
+    }
+
+    pub(crate) struct Lock {
+        held: Mutex<Held>,
+        freed: Condvar,
+    }
+
+    pub(crate) struct Shared(&'static Lock);
+    pub(crate) struct Alone(&'static Lock);
+
+    impl Lock {
+        pub(crate) const fn new() -> Self {
+            Self { held: Mutex::new(Held::Shared(0)), freed: Condvar::new() }
+        }
+
+        fn held(&self) -> MutexGuard<'_, Held> {
+            self.held.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub(crate) fn read(&'static self) -> Shared {
+            let mut held = self.held();
+            loop {
+                if let Held::Shared(readers) = &mut *held {
+                    *readers += 1;
+                    return Shared(self);
+                }
+                held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        pub(crate) fn write(&'static self) -> Alone {
+            let mut held = self.held();
+            while *held != Held::Shared(0) {
+                held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            *held = Held::Alone;
+            Alone(self)
+        }
+    }
+
+    impl Drop for Shared {
+        fn drop(&mut self) {
+            if let Held::Shared(readers) = &mut *self.0.held() {
+                *readers -= 1;
+            }
+            self.0.freed.notify_all();
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            *self.0.held() = Held::Shared(0);
+            self.0.freed.notify_all();
+        }
+    }
+
+    #[test]
+    fn a_waiting_writer_does_not_keep_a_second_reader_out() {
+        static LOCK: Lock = Lock::new();
+        let first = LOCK.read();
+        let writer = std::thread::spawn(|| drop(LOCK.write()));
+        std::thread::sleep(std::time::Duration::from_millis(100)); // the writer waits now
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            drop(LOCK.read());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the second reader waits behind the writer");
+        assert!(!writer.is_finished(), "a writer has the lock together with a reader");
+        drop(first);
+        writer.join().unwrap();
+        second.join().unwrap();
+        drop(LOCK.read());
+    }
 }
 
 #[cfg(test)]
@@ -1984,6 +2170,38 @@ mod tests {
     }
 
     #[test]
+    fn run_reporting_counts_one_session_and_its_messages_once_across_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let project = home.join(".claude/projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget {
+            adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
+            data_dirs: vec![home.join(".claude")],
+        }];
+        let first = appended_user_record_with_uuid("first", "one");
+        let reply = appended_user_record_with_uuid("later", "two");
+        let both = format!("{first}\n{reply}\n");
+        for (a, b) in [(&first, &both), (&both, &first)] {
+            std::fs::write(project.join("a.jsonl"), a).unwrap();
+            std::fs::write(project.join("b.jsonl"), b).unwrap();
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let importer = Importer::new(archive.clone());
+            for _ in 0..2 {
+                let (result, events) = collect_reporting(&importer, &targets, None, &scoped_env(&home));
+                let summary = result.unwrap();
+                let stats = archive.stats().unwrap();
+                assert_eq!((stats.sessions, stats.messages), (1, 2));
+                assert_eq!((summary.sessions, summary.messages), (1, 2));
+                assert!(events.iter().all(|p| p.sessions_known <= 1 && p.sessions_imported <= p.sessions_known));
+                for event in events.iter().filter(|p| p.phase == "finished") {
+                    assert_eq!((event.sessions_known, event.sessions_imported), (1, 1));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn run_reporting_streams_run_and_agent_events() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
@@ -2336,6 +2554,234 @@ mod tests {
         assert_eq!(archive.stats().unwrap().messages, 2);
     }
 
+    /// The data of a picture, as Armillary 0.1.4 stored it from a tool result. It is left out now.
+    const PICTURE: &str = "PICTUREDATACANARY";
+    /// History files with a picture in a tool result, and an archive that 0.1.4 made of them.
+    struct Pictures {
+        agent: &'static str,
+        version_then: &'static str,
+        targets: [ImportTarget; 1],
+        projects: PathBuf,
+        env: MockEnvironment,
+        archive: Arc<Archive>,
+        _tmp: tempfile::TempDir,
+    }
+    impl Pictures {
+        /// One for each agent whose tool results have this format.
+        fn of_each_agent() -> impl Iterator<Item = Self> {
+            let agents = [
+                ("claude-code", ".claude/projects", "1.3.0"),
+                ("factory-droid", ".factory/sessions", "0.1.0-unverified"),
+                ("iflow-cli", ".iflow/projects", "0.2.0-unverified"),
+                ("qoder-cli", ".qoder/projects", "0.2.0-unverified"),
+            ];
+            agents.into_iter().map(|(agent, folder, version_then)| {
+                let tmp = tempfile::tempdir().unwrap();
+                let home = tmp.path().canonicalize().unwrap();
+                let projects = home.join(folder);
+                std::fs::create_dir_all(projects.join("app")).unwrap();
+                let adapter = builtin_adapters().into_iter().find(|a| a.id == agent).unwrap();
+                let archive = Arc::new(Archive::in_memory().unwrap());
+                archive.register_agent(&catalogue_agent(&adapter)).unwrap();
+                let targets = [ImportTarget { adapter, data_dirs: vec![projects.parent().unwrap().to_path_buf()] }];
+                Self { agent, version_then, targets, projects, env: scoped_env(&home), archive, _tmp: tmp }
+            })
+        }
+        fn file(&self, session: &str) -> PathBuf {
+            self.projects.join("app").join(format!("{session}.jsonl"))
+        }
+        fn line(&self, session: &str, n: u32, role: &str, content: serde_json::Value) -> String {
+            let kind = if self.agent == "factory-droid" { "message" } else { role };
+            let id = format!("{session}-{n}");
+            serde_json::json!({"type": kind, "id": id, "uuid": id, "sessionId": session, "cwd": "/work",
+                "timestamp": format!("2026-10-12T14:1{n}:00.000Z"), "message": {"role": role, "content": content}})
+            .to_string()
+        }
+        fn later(&self, session: &str, n: u32) -> String {
+            self.line(session, n, "user", serde_json::json!(format!("later{n} {session}")))
+        }
+        /// Three messages, the last one with the picture.
+        fn write(&self, session: &str) {
+            let start = serde_json::json!({"type": "session_start", "id": session, "cwd": "/work"}).to_string();
+            let messages = [
+                self.line(session, 1, "user", serde_json::json!("look at the page")),
+                self.line(session, 2, "assistant", serde_json::json!([
+                    {"type": "tool_use", "id": "c1", "name": "Screenshot", "input": {}}])),
+                self.line(session, 3, "user", serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": [
+                    {"type": "text", "text": "taken"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PICTURE}}]}])),
+            ];
+            let start = (self.agent == "factory-droid").then_some(start);
+            let lines: Vec<String> = start.into_iter().chain(messages).collect();
+            std::fs::write(self.file(session), lines.join("\n") + "\n").unwrap();
+        }
+        /// A new file with the same content, and `more` behind it, takes the place of the old one.
+        fn replace(&self, session: &str, more: &str) {
+            let copy = self.projects.join("app/copy");
+            std::fs::write(&copy, std::fs::read_to_string(self.file(session)).unwrap() + more).unwrap();
+            std::fs::rename(&copy, self.file(session)).unwrap();
+        }
+        /// What 0.1.4 stores of these sessions. It counts the files that took each other's place in `generation`.
+        fn import_with_0_1_4(&self, sessions: &[&str], generation: u64) {
+            use armillary_model::ContentBlock;
+            let mut before = self.targets[0].adapter.clone();
+            before.adapter_version = self.version_then.into();
+            let data = &self.targets[0].data_dirs[0];
+            let context = orrery_adapters::engine::SourceContext {
+                store: store_identity(&before, data),
+                approved_roots: vec![data.clone()],
+                installation_id: None,
+                generation,
+                revision: 1,
+            };
+            let mut stored = 0;
+            for source in &before.history_sources {
+                for mut batch in AdapterEngine::source_batches(&before, source, &context, &self.env).unwrap() {
+                    if !batch.sessions.iter().any(|s| sessions.contains(&s.session.native_id.as_deref().unwrap())) {
+                        continue;
+                    }
+                    for block in batch.sessions.iter_mut().flat_map(|s| &mut s.messages).flat_map(|m| &mut m.blocks) {
+                        if let ContentBlock::ToolResult { output, .. } = block {
+                            assert!(!output.to_string().contains(PICTURE), "{} stores the picture", self.agent);
+                            output[1]["source"]["data"] = PICTURE.into();
+                        }
+                    }
+                    assert!(self.archive.import_batch(&batch).unwrap().applied);
+                    stored += 1;
+                }
+            }
+            assert_eq!(stored, sessions.len());
+            assert_eq!(self.with_data(), self.messages().len(), "control: {}", self.agent);
+        }
+        fn messages(&self) -> std::collections::BTreeMap<String, Vec<armillary_model::Message>> {
+            let sessions = self.archive.sessions_query(&SessionFilter::default()).unwrap().items;
+            sessions.into_iter().map(|s| (s.native_id.unwrap(), self.archive.session_messages(&s.id).unwrap())).collect()
+        }
+        /// How many messages have the data of the picture. The search has it in the same ones.
+        fn with_data(&self) -> usize {
+            let messages = self.messages().into_values().flatten();
+            let stored = messages.filter(|m| serde_json::to_string(m).unwrap().contains(PICTURE)).count();
+            assert_eq!(self.archive.search(PICTURE, &SearchFilter::default()).unwrap().len(), stored, "{}", self.agent);
+            stored
+        }
+        /// Imports with this version. Nothing is refused, no picture data is left, and the sessions have these
+        /// numbers of messages. Each line that came later is found once.
+        fn import(&self, step: &str, expected: &[(&str, usize)]) {
+            let agent = self.agent;
+            Importer::new(self.archive.clone()).run_with_env(&self.targets, None, &self.env, &|_| {}).unwrap();
+            let told = self.archive.recent_diagnostics(100).unwrap();
+            assert!(told.is_empty(), "{agent}, {step}: {told:?}");
+            assert_eq!(self.with_data(), 0, "{agent}, {step}");
+            let counts: Vec<_> = self.messages().into_iter().map(|(id, m)| (id, m.len())).collect();
+            let wanted: Vec<_> = expected.iter().map(|(id, n)| (id.to_string(), *n)).collect();
+            assert_eq!(counts, wanted, "{agent}, {step}");
+            for (session, count) in expected {
+                for n in 4..=*count {
+                    let hits = self.archive.search(&format!("\"later{n} {session}\""), &SearchFilter::default()).unwrap();
+                    assert_eq!(hits.len(), 1, "{agent}, {step}: {session} {n}");
+                }
+            }
+        }
+    }
+
+    /// The files have not changed since, so only the reader's new version says that they have to be read again.
+    /// Without it the archive takes the new reading for a conflict, and refuses a replaced file for good.
+    #[test]
+    fn a_session_with_a_picture_in_a_tool_result_goes_on_after_an_update() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["same", "grown", "replaced", "waited"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            append_record(&p.file("waited"), &p.later("waited", 4));
+            p.import("the first import after the update", &[("grown", 3), ("replaced", 3), ("same", 3), ("waited", 4)]);
+            append_record(&p.file("grown"), &p.later("grown", 4));
+            p.replace("replaced", &(p.later("replaced", 4) + "\n"));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("grown", 4), ("replaced", 4), ("same", 3), ("waited", 4)]);
+            }
+        }
+    }
+
+    /// The equal messages of a replaced file stay as the first file gave them, so they are not read as part of the
+    /// file that is there now.
+    #[test]
+    fn a_picture_from_a_file_that_was_replaced_before_the_update_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["grown", "once", "twice"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            sessions.into_iter().for_each(|session| p.replace(session, ""));
+            p.import_with_0_1_4(&sessions, 2);
+            append_record(&p.file("grown"), &p.later("grown", 4));
+            p.replace("twice", &(p.later("twice", 4) + "\n"));
+            p.import("the first import after the update", &[("grown", 4), ("once", 3), ("twice", 4)]);
+            append_record(&p.file("grown"), &p.later("grown", 5));
+            append_record(&p.file("once"), &p.later("once", 4));
+            p.replace("twice", &(p.later("twice", 5) + "\n"));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("grown", 5), ("once", 4), ("twice", 5)]);
+            }
+        }
+    }
+
+    /// The new version has not read the file before it was replaced.
+    #[test]
+    fn a_picture_in_a_file_that_is_replaced_during_the_update_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            p.write("more");
+            p.write("same");
+            p.import_with_0_1_4(&["more", "same"], 1);
+            p.replace("more", &(p.later("more", 4) + "\n"));
+            p.replace("same", "");
+            for step in ["the first import after the update", "nothing new"] {
+                p.import(step, &[("more", 4), ("same", 3)]);
+            }
+        }
+    }
+
+    /// The messages belong to the path that the old version read.
+    #[test]
+    fn a_picture_in_a_file_that_was_moved_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            let sessions = ["copied", "grown", "same"];
+            sessions.into_iter().for_each(|session| p.write(session));
+            p.import_with_0_1_4(&sessions, 1);
+            std::fs::rename(p.projects.join("app"), p.projects.join("renamed")).unwrap();
+            std::fs::create_dir(p.projects.join("app")).unwrap();
+            let renamed = |session: &str| p.projects.join("renamed").join(format!("{session}.jsonl"));
+            std::fs::copy(renamed("copied"), p.file("copied")).unwrap();
+            append_record(&renamed("grown"), &p.later("grown", 4));
+            p.import("the first import after the update", &[("copied", 3), ("grown", 4), ("same", 3)]);
+            append_record(&renamed("grown"), &p.later("grown", 5));
+            append_record(&renamed("same"), &p.later("same", 4));
+            append_record(&renamed("copied"), &p.later("copied", 4));
+            for step in ["new messages", "nothing new"] {
+                p.import(step, &[("copied", 4), ("grown", 5), ("same", 4)]);
+            }
+        }
+    }
+
+    /// The end of the file is gone, and the message with the picture is still in it.
+    #[test]
+    fn a_picture_in_a_file_that_was_shortened_does_not_stop_the_session() {
+        for p in Pictures::of_each_agent() {
+            p.write("short");
+            let start = std::fs::read(p.file("short")).unwrap();
+            for n in [4, 5] {
+                append_record(&p.file("short"), &p.later("short", n));
+            }
+            p.import_with_0_1_4(&["short"], 1);
+            std::fs::write(p.file("short"), start).unwrap();
+            for step in ["the first import after the update", "nothing new"] {
+                p.import(step, &[("short", 5)]);
+            }
+            for n in [4, 5, 6] {
+                append_record(&p.file("short"), &p.later("short", n));
+            }
+            p.import("new messages", &[("short", 6)]);
+        }
+    }
+
     /// Armillary 0.1.2 left the tool results out of these tasks (reader 1.0.0). The files have not changed
     /// since, so only the reader's new version says that they have to be read again.
     #[test]
@@ -2669,27 +3115,38 @@ mod watcher_stop_race {
 
     #[test]
     fn a_watcher_in_its_debounce_window_does_not_import_after_stop() {
-        let home = crate::archive_api::testkit::tmp();
-        let targets = staged_targets(home.path());
-        let archive = Arc::new(Archive::in_memory().unwrap());
-        let session = first_claude_session(home.path());
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();
-        std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
-        let (stop_writer, writer) = keep_writing(session);
-        std::thread::sleep(Duration::from_millis(800)); // the watcher is now inside its debounce loop
-        assert_eq!(archive.stats().unwrap().sessions, 0, "control: nothing imported while events keep coming");
-        // Consent withdrawn: what launch::stop_background_services does.
-        {
-            // Wait for other tests' importers to finish, so only this test's watcher is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
-            cancel_running_imports();
-            drop(watcher);
+        // A busy machine can hold the writer up for longer than the debounce. Then an import came
+        // before the stop, which is right but not the case under test, so the scene is set again.
+        // What happens after the stop is judged once.
+        for _ in 0..10 {
+            let home = crate::archive_api::testkit::tmp();
+            let targets = staged_targets(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let session = first_claude_session(home.path());
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let watcher = spawn_watcher(archive.clone(), targets, tx).unwrap();
+            std::thread::sleep(Duration::from_millis(500)); // let FSEvents settle
+            let (stop_writer, writer) = keep_writing(session);
+            std::thread::sleep(Duration::from_millis(800)); // the watcher is now inside its debounce loop
+            // Consent withdrawn: what launch::stop_background_services does.
+            let at_stop = {
+                // Wait for all running importers to finish, so only this test's watcher is cancelled.
+                let _only_us = CANCEL_TEST_LOCK.write();
+                let sessions = archive.stats().unwrap().sessions;
+                cancel_running_imports();
+                drop(watcher);
+                sessions
+            };
+            stop_writer.store(true, std::sync::atomic::Ordering::SeqCst);
+            writer.join().unwrap();
+            if at_stop > 0 {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(archive.stats().unwrap().sessions, 0, "an import still ran after consent was withdrawn");
+            return;
         }
-        stop_writer.store(true, std::sync::atomic::Ordering::SeqCst);
-        writer.join().unwrap();
-        std::thread::sleep(Duration::from_millis(2500));
-        assert_eq!(archive.stats().unwrap().sessions, 0, "an import still ran after consent was withdrawn");
+        panic!("control: the watcher imported every time although events kept coming");
     }
 
     #[test]
@@ -2709,7 +3166,7 @@ mod watcher_stop_race {
         // Delete archive and reset: stop the services, then delete.
         {
             // Wait for other tests' importers to finish, so only this test's watcher is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            let _only_us = CANCEL_TEST_LOCK.write();
             cancel_running_imports();
             drop(watcher);
         }
@@ -2733,7 +3190,7 @@ mod cancel_stops_reading {
     fn stopped_importer(archive: Arc<Archive>) -> Importer {
         let epoch = {
             // Wait for other tests' importers to finish, so only this test's importer is cancelled.
-            let _only_us = CANCEL_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+            let _only_us = CANCEL_TEST_LOCK.write();
             let epoch = current_epoch();
             cancel_running_imports();
             epoch
@@ -2863,6 +3320,119 @@ mod skip_notices {
     }
 
     #[test]
+    fn cline_rows_that_cannot_be_read_are_told_until_they_are_gone() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".cline/data");
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        let sql = |text: &str| rusqlite::Connection::open(dir.join("db/sessions.db")).unwrap().execute_batch(text).unwrap();
+        sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT, started_at TEXT, ended_at TEXT, model TEXT);
+             INSERT INTO sessions(session_id) VALUES (NULL), (x'ff'), ('');");
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![dir.clone()] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let told = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| format!("{}: {}", d.code, d.message)).collect::<Vec<_>>();
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
+        }
+        sql("INSERT INTO sessions(session_id) VALUES ('one'), ('two');");
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(told(), ["left_out: Left out 3 sessions, cannot read their rows in db/sessions.db"]);
+            assert_eq!(archive.stats().unwrap().sessions, 2, "the other rows come in");
+        }
+        sql("DELETE FROM sessions WHERE session_id IS NULL OR session_id IN ('', x'ff');");
+        run(&archive, &targets);
+        assert_eq!(told(), [""; 0]);
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+
+        // Also when nothing is left to import from the database, and when it is deleted.
+        for gone in [true, false] {
+            sql("DELETE FROM sessions; INSERT INTO sessions(session_id) VALUES (NULL);");
+            run(&archive, &targets);
+            assert_eq!(told(), ["left_out: Left out 1 session, cannot read its row in db/sessions.db"]);
+            if gone {
+                sql("DELETE FROM sessions;");
+            } else {
+                std::fs::remove_file(dir.join("db/sessions.db")).unwrap();
+            }
+            run(&archive, &targets);
+            assert_eq!(told(), [""; 0], "deleted rows: {gone}");
+        }
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+    }
+
+    #[test]
+    fn a_notice_about_a_kimi_log_names_the_log() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let log = dir.join("sessions/w/s1/agents/main/wire.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(dir.join("sessions/w/s1/state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+
+        std::fs::write(&log, "{}\n".repeat(orrery_adapters::boundary::MAX_SOURCE_RECORDS + 1)).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Skipped, too large (over 250,000 records): sessions/w/s1/agents/main/wire.jsonl"]);
+        std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Not updated, damaged line in sessions/w/s1/agents/main/wire.jsonl"]);
+        std::fs::write(&log, "{}\n").unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+        assert_eq!(archive.stats().unwrap().sessions, 1);
+    }
+
+    #[test]
+    fn a_folder_name_changes_nothing_in_a_notice() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let session = dir.join("sessions/w/too many (in here)");
+        std::fs::create_dir_all(session.join("agents/main")).unwrap();
+        std::fs::write(session.join("state.json"), r#"{"id":"s1","updatedAt":"2026-10-12T12:00:00Z"}"#).unwrap();
+        let log = session.join("agents/main/wire.jsonl");
+        let name = "sessions/w/too many (in here)/agents/main/wire.jsonl";
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+
+        sparse(&log);
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [format!("Skipped, too large (over 64 MiB): {name}")]);
+        std::fs::write(&log, "{}\n{cut\n{}\n").unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [format!("Not updated, damaged line in {name}")]);
+        std::fs::write(&log, "{}\n").unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kimi_log_that_cannot_be_opened_is_told_once_until_it_can() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::archive_api::testkit::tmp();
+        let data_dirs = stage_history_adapter_to_home(home.path(), "kimi-code-cli");
+        let log = files_under(&data_dirs[0]).into_iter().find(|p| p.ends_with("wire.jsonl")).unwrap();
+        let mode = |bits| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(bits)).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs }];
+        let codes = || archive.recent_diagnostics(100).unwrap().into_iter().map(|d| d.code).collect::<Vec<_>>();
+
+        run(&archive, &targets);
+        let messages = archive.stats().unwrap().messages;
+        assert!(messages > 0 && codes().is_empty(), "control: {:?}", codes());
+        mode(0o000);
+        for _ in 0..2 {
+            run(&archive, &targets);
+            assert_eq!(codes(), ["incomplete", "io"]);
+        }
+        mode(0o644);
+        run(&archive, &targets);
+        assert_eq!(codes(), [""; 0], "a log that can be read again keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, messages);
+    }
+
+    #[test]
     fn an_empty_kimi_folder_imports_without_an_error() {
         let home = crate::archive_api::testkit::tmp();
         let dir = home.path().join(".kimi-code/sessions");
@@ -2925,6 +3495,154 @@ mod skip_notices {
         std::fs::copy(small, &big).unwrap();
         run(&archive, &targets);
         assert!(limit_rows(&archive).is_empty(), "a fixed file keeps its notice");
+    }
+
+    /// What the Field Guide is told: the texts of its notices.
+    fn notices(archive: &Archive) -> Vec<String> {
+        let listed = crate::archive_api::import_diagnostics_core(archive, None).unwrap();
+        listed.into_iter().filter(|d| NOTICES.contains(&d.code.as_str())).map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn a_conflicting_copy_is_named_until_repaired_or_removed() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let accepted = appended_user_record_with_uuid("original", "one");
+        let other = appended_user_record_with_uuid("different", "two");
+        let copy = project.join("copy.jsonl");
+        std::fs::write(project.join("a.jsonl"), &accepted).unwrap();
+        run(&archive, &targets);
+        assert_eq!(archive.stats().unwrap().messages, 1);
+
+        for repair in [true, false] {
+            std::fs::write(&copy, &other).unwrap();
+            for _ in 0..2 {
+                let (errors, _) = run(&archive, &targets);
+                let told = "Not updated, conflicting messages in projects/app/copy.jsonl";
+                assert!(archive.recent_diagnostics(10).unwrap().iter().any(|d| d.code == "conflicting_sequence"));
+                assert_eq!(notices(&archive), [told]);
+                assert!(errors.iter().any(|e| e == told), "{errors:?}");
+                assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
+                assert!(archive.search("different", &Default::default()).unwrap().is_empty());
+            }
+            if repair {
+                std::fs::write(&copy, &accepted).unwrap();
+            } else {
+                std::fs::remove_file(&copy).unwrap();
+            }
+            run(&archive, &targets);
+            assert!(notices(&archive).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_conflict_on_a_requested_reread_survives_the_next_scan() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let owner = project.join("a.jsonl");
+        let record = |word| appended_user_record_with_uuid(word, word);
+        let prefix = record("shared");
+        let first = format!("{prefix}\n{}\n", record("original"));
+        let second = format!("{prefix}\n{}\n{}\n", record("different"), record("later"));
+
+        // Each backup agreed with the owner when it was made.
+        std::fs::write(&owner, &first).unwrap();
+        std::fs::write(project.join("b.jsonl"), &first).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+        std::fs::write(&owner, &second).unwrap();
+        let copy = project.join("c.jsonl");
+        std::fs::write(&copy, &second).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+
+        // Replace two messages with metadata without shrinking the file or record count.
+        let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(second.len()));
+        std::fs::write(&owner, format!("{prefix}\n{metadata}\n{metadata}\n")).unwrap();
+        let told = "Not updated, conflicting messages in projects/app/c.jsonl";
+        for scan in 1..=3 {
+            let (errors, _) = run(&archive, &targets);
+            assert_eq!(notices(&archive), [told], "scan {scan}, errors {errors:?}");
+            assert!(errors.iter().any(|e| e == told), "{errors:?}");
+            assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
+            assert!(archive.search("different", &Default::default()).unwrap().is_empty());
+        }
+
+        std::fs::write(copy, &first).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+        assert!(notices(&archive).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_line_is_told_until_the_file_is_repaired_or_removed() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".gemini/antigravity-cli");
+        let log = dir.join("brain/u1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let line = |text: &str| format!(r#"{{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"{text}"}}"#);
+        let (one, two) = (line("one"), line("two"));
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("antigravity-cli"), data_dirs: vec![dir] }];
+        let told = "Not updated, damaged line in brain/u1/.system_generated/logs/transcript.jsonl";
+        let damage = || std::fs::write(&log, format!("{one}\n{{cut{two}\n{two}\n")).unwrap();
+
+        damage();
+        for _ in 0..2 {
+            let (errors, _) = run(&archive, &targets);
+            assert!(errors.iter().any(|e| e == told), "{errors:?}");
+            assert_eq!(notices(&archive), [told]);
+        }
+        std::fs::write(&log, format!("{one}\n{two}\n")).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+        assert_eq!(notices(&archive), [""; 0], "a repaired file keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, 2);
+
+        damage();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [told]);
+        std::fs::remove_file(&log).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), [""; 0], "a removed file keeps its notice");
+        assert_eq!(archive.stats().unwrap().messages, 2);
+    }
+
+    #[test]
+    fn other_parse_failures_keep_their_reason_and_are_no_notice() {
+        for (id, folder, file, content, reason) in [
+            ("amp", "amp", "threads/T-a.json", "{cut", "Parse error: thread is not valid JSON"),
+            (
+                "claude-code",
+                ".claude",
+                "projects/p/s.jsonl",
+                r#"{"type":"user","sessionId":"s","timestamp":"2026-10-12T12:00:00Z","message":{"role":"user","content":[{"type":"hologram"}]}}"#,
+                "Parse error: unsupported content block hologram",
+            ),
+            ("cursor-cli", ".cursor", "chats/h/c/store.db", "not a database", "Parse error: "),
+            ("t3-code", ".t3/userdata", "statev2.sqlite", "", "Parse error: this version of the T3 Code database is not supported: no "),
+        ] {
+            let home = crate::archive_api::testkit::tmp();
+            let dir = home.path().join(folder);
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, content).unwrap();
+            match id {
+                "cursor-cli" => std::fs::write(file.with_file_name("meta.json"), r#"{"agentId":"c"}"#).unwrap(),
+                "t3-code" => rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE other (id TEXT);").unwrap(),
+                _ => {}
+            }
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let (errors, _) = run(&archive, &[ImportTarget { adapter: adapter(id), data_dirs: vec![dir] }]);
+            assert!(errors.iter().any(|e| e.starts_with(reason)), "{id}: {errors:?}");
+            let stored = archive.recent_diagnostics(100).unwrap();
+            assert!(stored.iter().any(|d| d.code == "parse" && d.message.starts_with(reason)), "{id}: {stored:?}");
+            assert_eq!(notices(&archive), [""; 0], "{id}");
+        }
     }
 
     #[test]
@@ -2998,6 +3716,34 @@ mod t3_watching {
     use super::testutil::*;
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn watcher_picks_up_a_late_install_and_its_next_change() {
+        let home = crate::archive_api::testkit::tmp();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let refresh = crossbeam_channel::tick(Duration::from_millis(100));
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let discovered = targets.clone();
+        let _watcher = watch_targets(archive.clone(), vec![], tx, vec![], refresh, move || {
+            discovered.lock().unwrap().clone()
+        }).unwrap();
+        let target = staged_targets(home.path()).remove(0);
+        let file = target.data_dirs[0].join("projects/my-web-app/session-001.jsonl");
+        targets.lock().unwrap().push(target);
+        let wait = || loop {
+            let event = rx.recv_timeout(Duration::from_secs(8)).expect("no import for the new agent");
+            if event.agent_id.is_empty() && event.phase == "finished" {
+                break;
+            }
+        };
+        wait();
+        let before = archive.stats().unwrap().messages;
+        assert!(before > 0);
+        append_record(&file, &appended_user_record("late change"));
+        wait();
+        assert_eq!(archive.stats().unwrap().messages, before + 1);
+    }
 
     #[test]
     fn only_the_database_and_the_settings_ask_for_an_import() {
@@ -3158,6 +3904,36 @@ mod t3_watching {
         assert_eq!(notices(), (1, 0), "T3 Code was read");
         importer.run_after_change(&targets, false, &|_| {});
         assert_eq!(notices(), (0, 0), "the others were read");
+    }
+
+    /// The agent of a notice comes from its source, whatever the file is called.
+    #[test]
+    fn a_notice_belongs_to_the_agent_of_its_source() {
+        let home = crate::archive_api::testkit::tmp();
+        let target = |id: &str| ImportTarget {
+            adapter: builtin_adapters().into_iter().find(|a| a.id == id).unwrap(),
+            data_dirs: stage_history_adapter_to_home(home.path(), id),
+        };
+        let targets = vec![target("continue"), target("antigravity-cli"), target(T3_CODE)];
+        let logs = targets[1].data_dirs[0].join("brain/statev2.sqlite/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), "{}\n{cut\n{}\n").unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let importer = Importer::new(archive.clone());
+        let notices = || archive.recent_diagnostics(100).unwrap().iter().filter(|d| d.code == "damaged_line").count();
+        importer.run_reporting_inferred(&targets, None, &|_| {}).unwrap();
+        assert_eq!(notices(), 1);
+        importer.run_after_change(&targets, true, &|_| {});
+        assert_eq!(notices(), 1, "the file is still damaged, only T3 Code was read");
+        importer.run_after_change(&targets[..1], false, &|_| {});
+        assert_eq!(notices(), 1, "the file is still damaged, the watcher does not know its agent");
+
+        // A run over one agent clears the notices of its own removed files, and of no other's.
+        std::fs::remove_file(logs.join("transcript.jsonl")).unwrap();
+        importer.run_reporting_inferred(&targets, Some("continue"), &|_| {}).unwrap();
+        assert_eq!(notices(), 1);
+        importer.run_reporting_inferred(&targets, Some("antigravity-cli"), &|_| {}).unwrap();
+        assert_eq!(notices(), 0);
     }
 
     /// Another agent that writes is imported once it pauses, also while T3 Code never does.

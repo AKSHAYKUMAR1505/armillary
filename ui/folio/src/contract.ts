@@ -5,6 +5,8 @@
 import type { ContentBlock, Message as ContractMessage, Session as ContractSession } from "@armillary/model";
 import type { FileEdit, Message, MessageRole, Session, SessionStatus, ToolCall } from "./types";
 import { errorLine, isSubagentTool, presentTool, readableResult, relativePath, stripBoilerplate } from "./toolPresentation";
+import { promptParts } from "./blockify";
+import { parseMarkdown } from "./markdown";
 
 const INPUT_LIMIT = 160;
 const RESULT_LIMIT = 240;
@@ -121,10 +123,15 @@ function roleOf(role: string): MessageRole {
   return role === "user" || role === "system" ? role : "assistant";
 }
 
+/** A contract block can become a Markdown element or a note beside an earlier message. */
+export type AnchorPart = { kind: "body" | "note"; index: number };
+
 export function fromContract(
   session: ContractSession,
   messages: ContractMessage[],
-): { session: Session; messages: Message[]; toolCalls: ToolCall[] } {
+  anchor?: { seq: number; block_index: number },
+): { session: Session; messages: Message[]; toolCalls: ToolCall[]; anchorPart?: AnchorPart } {
+  let anchorPart: AnchorPart | undefined;
   const folioSession: Session = {
     id: session.id,
     agent_id: session.agent_id,
@@ -157,7 +164,9 @@ export function fromContract(
       return made;
     };
 
+    const selected = anchor?.seq === message.seq ? message.blocks[anchor.block_index] : undefined;
     for (const block of message.blocks) {
+      const before = toolCalls.length;
       switch (block.type) {
         case "tool_call": {
           const shown = presentTool(block.name, block.input, root);
@@ -196,6 +205,7 @@ export function fromContract(
                 }
               }
             }
+            if (block === selected) anchorPart = { kind: "note", index: toolCalls.indexOf(target) };
             target.result_summary = summary;
             if (failed) {
               target.status = "error";
@@ -243,6 +253,18 @@ export function fromContract(
         default:
           break;
       }
+      if (block === selected && toolCalls.length > before) anchorPart = { kind: "note", index: before };
+    }
+
+    if (selected && anchor && !anchorPart) {
+      // One text block may contain many paragraphs. Count the preceding rendered
+      // elements, allowing for the first line of a prompt becoming its heading.
+      const prefix = bodyText(message.blocks.slice(0, anchor.block_index));
+      const prompt = message.role === "user";
+      if (!prompt || prefix) {
+        const earlier = prompt ? promptParts(prefix).bodyText : prefix;
+        anchorPart = { kind: "body", index: parseMarkdown(earlier).length };
+      }
     }
 
     const text = bodyText(message.blocks);
@@ -251,7 +273,7 @@ export function fromContract(
     }
   }
 
-  return { session: folioSession, messages: outMessages, toolCalls };
+  return { session: folioSession, messages: outMessages, toolCalls, anchorPart };
 }
 
 /** The seq of the message with this id, or null when it is not in the list. */

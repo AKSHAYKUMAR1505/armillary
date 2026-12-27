@@ -120,7 +120,7 @@ export const Launchpad: React.FC = () => {
     try {
       let sessionId = `pty-${sessions.length + 1}`;
       // Listen first: what the program prints before its tab mounts waits in the hub.
-      await outputHub.current?.ready().catch(() => {});
+      await outputHub.current!.ready();
       try {
         const result = await call<{ id: string; agent_id?: string; cwd?: string }>(
           "pty_open",

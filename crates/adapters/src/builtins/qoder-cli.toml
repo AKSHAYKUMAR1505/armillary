@@ -18,7 +18,7 @@ vendor = "Bright Zenith Private Limited (Qoder)"
 family = "Chinese labs"
 kind = "cli"
 homepage = "https://qoder.com/cli"
-adapter_version = "0.2.0-unverified"
+adapter_version = "0.3.0-unverified"
 docs_url = "https://docs.qoder.com"
 
 [detection]

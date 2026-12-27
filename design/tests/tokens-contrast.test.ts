@@ -122,3 +122,11 @@ describe("raw accents fail as text (why the *-text tokens exist)", () => {
     expect(ratio, `ratio ${ratio.toFixed(2)}:1`).toBeLessThan(4.5);
   });
 });
+
+describe("what the system draws, for example scroll bars that are always shown", () => {
+  it.each([[":root,", "dark"], ['[data-theme="light"],', "light"]])("%s follows the theme", (selector, scheme) => {
+    const start = tokensCss.indexOf(`\n${selector}\n`);
+    expect(start).toBeGreaterThan(0);
+    expect(tokensCss.slice(start, tokensCss.indexOf("}", start))).toContain(`color-scheme: ${scheme};`);
+  });
+});

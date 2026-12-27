@@ -244,17 +244,28 @@ pub fn delete_data_in(data_dir: &Path, temp_dir: &Path, archive: &Archive) -> Re
     })
 }
 
+fn cleanup_entries(dir: &Path) -> Result<Option<std::fs::ReadDir>, ApiError> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ApiError::archive_failed(format!("could not list {}: {e}", dir.display()))),
+    }
+}
+
 /// Everything Delete archive and reset removes after the archive itself.
 fn delete_the_rest(data_dir: &Path, temp_dir: &Path) -> Result<(), ApiError> {
     remove_if_present(&data_dir.join(consent::CONSENT_FILE))?;
     remove_if_present(&data_dir.join("firstrun.json.tmp"))?;
     // PRIV-2: copies kept by "Move it aside" (<archive>.bak-<time>, with -wal and -shm) are full
     // archives too.
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
+    if let Some(entries) = cleanup_entries(data_dir)? {
         let aside = format!("{ARCHIVE_FILE}.bak-");
-        for entry in entries.flatten() {
-            let is_file = entry.file_type().map(|t| !t.is_dir()).unwrap_or(false);
-            if is_file && entry.file_name().to_string_lossy().starts_with(&aside) {
+        for entry in entries {
+            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list archive copies: {e}")))?;
+            let name = entry.file_name();
+            if (name.to_string_lossy().starts_with(&aside) || space_check_pid(&name).is_some())
+                && !entry.file_type().map_err(|e| ApiError::archive_failed(e.to_string()))?.is_dir()
+            {
                 remove_if_present(&entry.path())?;
             }
         }
@@ -269,8 +280,9 @@ pub fn remove_stale_snapshots(temp_dir: &Path) {
 }
 
 fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(), ApiError> {
-    if let Ok(entries) = std::fs::read_dir(temp_dir) {
-        for entry in entries.flatten() {
+    if let Some(entries) = cleanup_entries(temp_dir)? {
+        for entry in entries {
+            let entry = entry.map_err(|e| ApiError::archive_failed(format!("could not list snapshots: {e}")))?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !SNAPSHOT_PREFIXES.iter().any(|p| name.starts_with(p)) {
                 continue;
@@ -300,29 +312,102 @@ fn remove_snapshots(temp_dir: &Path, min_age: std::time::Duration) -> Result<(),
 /// Open the archive, or, when it is damaged or from a newer version, fall back to an empty
 /// in-memory archive and return a plain reason (R2-REV-7). The file is never changed here: the
 /// user decides to move it aside (`move_archive_aside_in`).
-pub fn open_or_recover_in(data_dir: &Path) -> (Arc<Archive>, Option<String>) {
+pub fn open_or_recover_in(data_dir: &Path) -> (Arc<Archive>, Option<ArchiveProblem>) {
+    remove_stale_space_checks(data_dir);
     match open_archive_in(data_dir) {
         Ok(archive) => (archive, None),
         Err(err) => {
             let fallback = Archive::in_memory().expect("an in-memory archive always opens");
-            (Arc::new(fallback), Some(open_problem_text(&err.message)))
+            let problem = match named_problem(&err.message) {
+                None if disk_is_full(data_dir) => full_disk_problem(),
+                _ => open_problem(&err.message),
+            };
+            (Arc::new(fallback), Some(problem))
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveProblem {
+    message: String,
+    can_move_aside: bool,
 }
 
 /// The plain reason shown when the archive does not open (R2-REV-7, V-REG-10). Only SQLite's own
 /// "not a database" and "malformed" errors, or a schema it cannot read, mean the file is damaged;
 /// anything else (a lock, permissions, a full disk, a folder in its place) is named as it is.
-fn open_problem_text(error: &str) -> String {
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("newer than this build") {
-        "The archive was made by a newer version of Armillary, so this version cannot open it.".into()
-    } else if lower.contains("not a database") || lower.contains("malformed") || lower.contains("schema") {
-        "The archive file is damaged or is not an Armillary archive, so it could not be opened.".into()
-    } else {
+fn open_problem(error: &str) -> ArchiveProblem {
+    named_problem(error).unwrap_or_else(|| {
         let reason = error.strip_prefix("failed to open archive: ").unwrap_or(error);
-        format!("The archive file could not be opened ({reason}). It may be in use or not readable; it was not changed.")
+        ArchiveProblem {
+            message: format!("The archive file could not be opened ({reason}). It may be in use or not readable; it was not changed."),
+            can_move_aside: true,
+        }
+    })
+}
+
+/// The problems that the error names itself.
+fn named_problem(error: &str) -> Option<ArchiveProblem> {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("database or disk is full") || lower.contains("no space left on device") {
+        return Some(full_disk_problem());
     }
+    let message = if lower.contains("newer than this build") {
+        "The archive was made by a newer version of Armillary, so this version cannot open it."
+    } else if lower.contains("not a database") || lower.contains("malformed") || lower.contains("schema") {
+        "The archive file is damaged or is not an Armillary archive, so it could not be opened."
+    } else {
+        return None;
+    };
+    Some(ArchiveProblem { message: message.into(), can_move_aside: true })
+}
+
+fn full_disk_problem() -> ArchiveProblem {
+    ArchiveProblem {
+        message: "There is not enough space to open the archive. Free up space on your Mac, then try again.".into(),
+        can_move_aside: false,
+    }
+}
+
+fn space_check_pid(name: &std::ffi::OsStr) -> Option<u32> {
+    let suffix = name.to_str()?.strip_prefix(".space-check-")?;
+    let pid = suffix.parse::<u32>().ok()?;
+    (pid != 0 && pid.to_string() == suffix).then_some(pid)
+}
+
+/// Like snapshots, leave recent checks from other instances alone. This
+/// process cannot already be checking the disk at startup, even on PID reuse.
+fn remove_stale_space_checks(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Some(pid) = space_check_pid(&entry.file_name()) else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
+        if !meta.is_dir() && (pid == std::process::id() || age.is_some_and(|a| a.as_secs() >= 3600)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// On a full disk SQLite often says only "unable to open database file" or "disk I/O error". The free space
+/// the system reports is no help either, so write a small file and remove it.
+fn disk_is_full(dir: &Path) -> bool {
+    use std::io::{ErrorKind, Write};
+    let path = dir.join(format!(".space-check-{}", std::process::id()));
+    // A killed check may still own this name even if the directory listing failed.
+    let _ = std::fs::remove_file(&path);
+    let mut file = match std::fs::File::create_new(&path) {
+        Ok(file) => file,
+        Err(e) => return e.kind() == ErrorKind::StorageFull,
+    };
+    // Unlink before writing so a kill during the write does not leave 4 MiB behind.
+    let unlinked = std::fs::remove_file(&path).is_ok();
+    let written = file.write_all(&vec![0xA5; 4 << 20]).and_then(|()| file.sync_all());
+    drop(file);
+    if !unlinked {
+        let _ = std::fs::remove_file(&path);
+    }
+    written.is_err_and(|e| e.kind() == ErrorKind::StorageFull)
 }
 
 /// Rename the archive (with its -wal and -shm) to `<name>.bak-<unix ms>` and start a new empty
@@ -354,46 +439,70 @@ pub fn move_archive_aside_in(data_dir: &Path, archive: &Archive) -> Result<PathB
 /// Whether the archive opened at launch, and if not, why (shown by the UI with a way out).
 #[derive(Debug, Default)]
 pub struct ArchiveHealth {
-    pub problem: Mutex<Option<String>>,
+    pub problem: Mutex<Option<ArchiveProblem>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArchiveStatus {
     pub ok: bool,
     pub message: Option<String>,
+    pub can_move_aside: bool,
+}
+
+impl ArchiveHealth {
+    fn status(&self) -> ArchiveStatus {
+        let problem = self.problem.lock().unwrap_or_else(|e| e.into_inner());
+        ArchiveStatus {
+            ok: problem.is_none(),
+            message: problem.as_ref().map(|p| p.message.clone()),
+            can_move_aside: problem.as_ref().is_some_and(|p| p.can_move_aside),
+        }
+    }
 }
 
 #[tauri::command]
 pub fn archive_status(health: tauri::State<'_, ArchiveHealth>) -> ArchiveStatus {
-    let problem = health.problem.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    ArchiveStatus { ok: problem.is_none(), message: problem }
+    health.status()
 }
 
-/// "Move it aside and start fresh": keeps the old file as a .bak copy, opens an empty archive.
 #[tauri::command]
-pub fn archive_move_aside(
+pub fn archive_retry(
     app: tauri::AppHandle,
     state: tauri::State<'_, CoreState>,
     health: tauri::State<'_, ArchiveHealth>,
-) -> Result<ArchiveStatus, ApiError> {
-    let data_dir = app_data_dir_of(&app)?;
-    let result = move_aside_core(&data_dir, &state.archive, &health);
-    match &result {
-        Ok(_) => trace("cmd archive_move_aside ok"),
-        Err(e) => trace(&format!("cmd archive_move_aside err {}", e.code)),
+) -> Result<(), ApiError> {
+    retry_archive_core(&app_data_dir_of(&app)?, &state.archive, &health)
+}
+
+fn retry_archive_core(data_dir: &Path, archive: &Archive, health: &ArchiveHealth) -> Result<(), ApiError> {
+    let mut problem = health.problem.lock().unwrap_or_else(|e| e.into_inner());
+    if !problem.as_ref().is_some_and(|p| !p.can_move_aside) {
+        return Err(ApiError::invalid("retry is only available after a full disk"));
     }
-    result
+    let failed = || ApiError::archive_failed(
+        "The archive still could not be opened. Check the free space, then quit and reopen Armillary.",
+    );
+    // SQLite NOFOLLOW checks every component. Resolve aliases in the directory only.
+    let dir = data_dir.canonicalize().map_err(|_| failed())?;
+    archive.retry_open(&dir.join(ARCHIVE_FILE)).map_err(|_| failed())?;
+    *problem = None;
+    Ok(())
 }
 
 /// The testable part of `archive_move_aside`.
 pub fn move_aside_core(data_dir: &Path, archive: &Archive, health: &ArchiveHealth) -> Result<ArchiveStatus, ApiError> {
     // Only an archive that failed to open is moved aside: a healthy one is the user's history.
-    if health.problem.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+    let mut problem = health.problem.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(failure) = problem.as_ref() else {
         return Err(ApiError::invalid("the archive opened normally, so there is nothing to move aside"));
+    };
+    if !failure.can_move_aside {
+        return Err(ApiError::invalid(failure.message.clone()));
     }
     move_archive_aside_in(data_dir, archive)?;
-    *health.problem.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    Ok(ArchiveStatus { ok: true, message: None })
+    *problem = None;
+    Ok(ArchiveStatus { ok: true, message: None, can_move_aside: false })
 }
 
 /// Open (creating if needed) the archive SQLite file inside the app data folder.
@@ -656,8 +765,8 @@ pub fn import_diagnostics_core(
             }
             archive.diagnostics(key)
         }
-        // Skip notices ("limit") are kept whatever came after them (R-3).
-        None => archive.recent_diagnostics_keeping(100, "limit"),
+        // The notices of the Field Guide are kept whatever came after them (R-3).
+        None => archive.recent_diagnostics_keeping(100, &crate::importer::NOTICES),
     };
     result.map_err(|e| ApiError::archive_failed(e.to_string()))
 }
@@ -771,7 +880,7 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
         }
         let session = sessions.get(&row.session_id).and_then(|s| s.as_ref());
         let (text, highlights) = match tool_hit_text(archive, &mut messages, &row)? {
-            Some(rendered) => window_hit(&rendered, trimmed),
+            Some(rendered) => window_hit(&rendered, trimmed, &row.snippet),
             None => split_snippet(&row.snippet),
         };
         items.push(SearchHit {
@@ -897,15 +1006,23 @@ fn fold_char(c: char) -> char {
     }
 }
 
-/// `[start, end)` char ranges of every case-insensitive occurrence of each term (non-overlapping
-/// per term), overlaps across terms merged, sorted.
-fn find_ranges(folded: &[char], terms: &[Vec<char>]) -> Vec<(usize, usize)> {
-    let mut found: Vec<(usize, usize)> = Vec::new();
-    for term in terms.iter().filter(|t| !t.is_empty()) {
-        let mut i = 0;
-        while i + term.len() <= folded.len() {
-            if folded[i..i + term.len()] == term[..] {
-                found.push((i, i + term.len()));
+/// Keep a short term from locating a different, longer word before the real hit.
+/// Test the neighbours in the full text, even at a cut edge of the displayed window.
+fn tool_match_at(text: &[char], term: &[char], i: usize) -> bool {
+    let end = i + term.len();
+    text[i..].starts_with(term)
+        && !(i > 0 && text[i - 1].is_alphanumeric() && term[0].is_alphanumeric())
+        && !(end < text.len() && text[end].is_alphanumeric() && term[term.len() - 1].is_alphanumeric())
+}
+
+/// Return the matching character ranges in the visible window, relative to its start.
+fn find_ranges(folded: &[char], terms: &[Vec<char>], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    for term in terms {
+        let mut i = start;
+        while i + term.len() <= end {
+            if tool_match_at(folded, term, i) {
+                found.push((i - start, i + term.len() - start));
                 i += term.len();
             } else {
                 i += 1;
@@ -926,14 +1043,28 @@ fn find_ranges(folded: &[char], terms: &[Vec<char>]) -> Vec<(usize, usize)> {
 /// Cut `text` to a window of about `HIT_WINDOW` characters around the first match of any query term
 /// (plain " ... " at a cut edge) and return it with `[start, end)` UTF-16 highlight ranges of every
 /// case-insensitive occurrence of each term in the windowed text.
-fn window_hit(text: &str, query: &str) -> (String, Vec<[u32; 2]>) {
+fn window_hit(text: &str, query: &str, snippet: &str) -> (String, Vec<[u32; 2]>) {
     let chars: Vec<char> = text.chars().collect();
     let folded: Vec<char> = chars.iter().map(|c| fold_char(*c)).collect();
-    let terms: Vec<Vec<char>> = query.split_whitespace().map(|t| t.chars().map(fold_char).collect()).collect();
+    // SQLite supplies the actual spelling, including accents and without query
+    // quotes. Keep the typed terms too, since its short snippet can omit some.
+    let matched = snippet.split(HIT_START).skip(1)
+        .filter_map(|part| part.split_once(HIT_END).map(|(word, _)| word))
+        .take(12);
+    let mut terms: Vec<Vec<char>> = query.split_whitespace().chain(matched)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().map(fold_char).collect())
+        .collect();
+    terms.sort();
+    terms.dedup();
     let n = chars.len();
     let (mut start, mut end) = (0, n);
     if n > HIT_WINDOW {
-        let (m, ml) = find_ranges(&folded, &terms).first().map(|(s, e)| (*s, e - s)).unwrap_or((0, 0));
+        // A short query can match thousands of times. Only the first sets the window.
+        let (m, ml) = (0..n).find_map(|i| {
+            terms.iter().filter(|term| tool_match_at(&folded, term, i))
+                .map(|term| (i, term.len())).max()
+        }).unwrap_or((0, 0));
         let before = (HIT_WINDOW - ml.min(HIT_WINDOW)) / 2;
         start = m.saturating_sub(before);
         end = start + HIT_WINDOW;
@@ -978,7 +1109,7 @@ fn window_hit(text: &str, query: &str) -> (String, Vec<[u32; 2]>) {
         at += c.len_utf16() as u32;
     }
     pos.push(at);
-    let highlights = find_ranges(&folded[start..end], &terms)
+    let highlights = find_ranges(&folded, &terms, start, end)
         .into_iter()
         .map(|(s, e)| [pos[s], pos[e]])
         .collect();
@@ -1275,6 +1406,34 @@ mod tests {
         assert!(data.path().join("armillary-archive-notes.txt").exists(), "other files stay");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn delete_reports_an_unreadable_snapshot_directory() {
+        use crate::archive_api::testkit::tmp;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = tmp();
+        let temp = tmp();
+        let archive = open_archive_in(data.path()).unwrap();
+        let snapshot = temp.path().join("armillary-sqlite-test");
+        fs::create_dir(&snapshot).unwrap();
+        fs::write(snapshot.join("snapshot.db"), "synthetic").unwrap();
+        let original = fs::metadata(temp.path()).unwrap().permissions();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let can_list = fs::read_dir(temp.path()).is_ok();
+        let result = delete_data_in(data.path(), temp.path(), &archive);
+        fs::set_permissions(temp.path(), original).unwrap();
+        if can_list {
+            // A privileged test runner can still list and remove the snapshot.
+            result.unwrap();
+            assert!(!snapshot.exists());
+        } else {
+            assert!(snapshot.join("snapshot.db").exists());
+            assert_eq!(result.unwrap_err().code, "partly_deleted");
+        }
+    }
+
     /// V-REG-10 (b): when the archive is emptied but a later file cannot be removed, the error says
     /// the archive was partly deleted (code partly_deleted), not that nothing was deleted.
     #[test]
@@ -1304,9 +1463,179 @@ mod tests {
         // A folder where the archive file should be: the open fails, the file is not damaged.
         std::fs::create_dir_all(data.path().join(ARCHIVE_FILE)).unwrap();
         let (_archive, problem) = open_or_recover_in(data.path());
-        let problem = problem.expect("the open failure is reported");
+        let problem = problem.expect("the open failure is reported").message;
         assert!(!problem.contains("damaged"), "{problem}");
         assert!(problem.starts_with("The archive file could not be opened"), "{problem}");
+    }
+
+    #[test]
+    fn a_full_disk_suggests_freeing_space_before_reopening() {
+        // Ask SQLite to hit a page limit without filling the machine's disk.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA max_page_count=1").unwrap();
+        let err = db.execute_batch("CREATE TABLE example(id INTEGER)").unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        for error in [
+            format!("failed to open archive: {}", orrery_archive::ArchiveError::Sqlite(err)),
+            format!("failed to create data dir: {}", std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        ] {
+            let problem = open_problem(&error);
+            assert!(!problem.can_move_aside);
+            let message = problem.message;
+            assert!(message.contains("Free up space"), "{message}");
+            assert!(!message.contains("in use") && !message.contains("damaged"), "{message}");
+        }
+    }
+
+    #[test]
+    fn space_check_from_a_reused_pid_does_not_block_the_next_probe() {
+        let data = testkit::tmp();
+        let path = data.path().join(format!(".space-check-{}", std::process::id()));
+        std::fs::write(&path, "interrupted").unwrap();
+        assert!(!disk_is_full(data.path()));
+        assert!(!path.exists(), "the previous probe still occupies this process's name");
+    }
+
+    #[test]
+    fn space_checks_are_cleaned_at_launch_and_reset() {
+        let data = testkit::tmp();
+        let temp = testkit::tmp();
+        let dir = data.path();
+        let current = dir.join(format!(".space-check-{}", std::process::id()));
+        let old = dir.join(".space-check-1234567");
+        let recent = dir.join(".space-check-1234568");
+        let unrelated = [".space-check-", ".space-check-123.txt", ".space-check-+1", ".space-check-001"];
+        for name in unrelated {
+            std::fs::write(dir.join(name), "keep").unwrap();
+        }
+        std::fs::create_dir(dir.join(".space-check-1234569")).unwrap();
+        std::fs::write(&current, "interrupted").unwrap();
+        std::fs::write(&recent, "another instance").unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::create(&old).unwrap().set_modified(earlier).unwrap();
+
+        let (archive, problem) = open_or_recover_in(dir);
+        assert!(problem.is_none());
+        assert!(!current.exists() && !old.exists());
+        assert!(recent.exists());
+        delete_data_in(dir, temp.path(), &archive).unwrap();
+        assert!(!recent.exists());
+        assert!(dir.join(".space-check-1234569").is_dir());
+        for name in unrelated {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn a_disk_with_room_is_not_called_full_and_keeps_no_trace_of_the_check() {
+        let data = testkit::tmp();
+        assert!(!disk_is_full(data.path()));
+        assert!(!disk_is_full(&data.path().join("missing")));
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+        // A folder in the place of the archive is no full disk.
+        std::fs::create_dir(data.path().join(ARCHIVE_FILE)).unwrap();
+        let problem = open_or_recover_in(data.path()).1.unwrap();
+        assert!(problem.can_move_aside);
+        assert!(problem.message.contains("could not be opened"), "{}", problem.message);
+    }
+
+    /// Run with `cargo test -- --ignored full_disk_image`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates and mounts a small disk image"]
+    fn a_really_full_disk_image_asks_for_space_and_opens_after_it_is_freed() {
+        let hdiutil = |args: &[&std::ffi::OsStr]| {
+            assert!(std::process::Command::new("hdiutil").args(args).output().unwrap().status.success());
+        };
+        for format in ["APFS", "HFS+"] {
+            let work = testkit::tmp();
+            let (image, disk) = (work.path().join("small.dmg"), work.path().join("disk"));
+            hdiutil(&["create".as_ref(), "-size".as_ref(), "16m".as_ref(), "-fs".as_ref(), format.as_ref(), image.as_ref()]);
+            hdiutil(&["attach".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), disk.as_ref(), image.as_ref()]);
+            let outcome = std::panic::catch_unwind(|| {
+                drop(open_archive_in(&disk).unwrap());
+                let before = std::fs::read(disk.join(ARCHIVE_FILE)).unwrap();
+                // A previous probe died before cleanup and this launch reused its PID.
+                let probe = disk.join(format!(".space-check-{}", std::process::id()));
+                std::fs::write(&probe, []).unwrap();
+                let filler = disk.join("filler");
+                let mut file = std::fs::File::create(&filler).unwrap();
+                for size in [1 << 20, 4096, 512] {
+                    while std::io::Write::write_all(&mut file, &vec![7; size]).and_then(|()| file.sync_all()).is_ok() {}
+                }
+                drop(file);
+                let (fallback, problem) = open_or_recover_in(&disk);
+                assert!(!probe.exists());
+                let health = ArchiveHealth { problem: Mutex::new(problem) };
+                let status = health.status();
+                assert!(status.message.clone().unwrap().contains("Free up space"), "{format}: {status:?}");
+                assert!(!status.can_move_aside);
+                assert!(move_aside_core(&disk, &fallback, &health).is_err());
+                assert!(retry_archive_core(&disk, &fallback, &health).is_err());
+                assert_eq!(std::fs::read(disk.join(ARCHIVE_FILE)).unwrap(), before);
+                std::fs::remove_file(&filler).unwrap();
+                retry_archive_core(&disk, &fallback, &health).unwrap();
+                assert!(health.status().ok);
+            });
+            hdiutil(&["detach".as_ref(), "-force".as_ref(), disk.as_ref()]);
+            outcome.unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_keeps_the_fallback_until_the_existing_archive_opens() {
+        let data = testkit::tmp();
+        let home = testkit::tmp();
+        let expected = {
+            let state = CoreState::new(open_archive_in(data.path()).unwrap(), staged_targets(home.path()));
+            import_now_core(&state, None, &|_| {}).unwrap();
+            state.archive.stats().unwrap()
+        };
+        assert!(expected.sessions > 0);
+        let fallback = Arc::new(Archive::in_memory().unwrap());
+        let state = CoreState::new(fallback.clone(), vec![]);
+        let health = ArchiveHealth {
+            problem: Mutex::new(Some(open_problem("database or disk is full"))),
+        };
+
+        let missing = testkit::tmp();
+        let path = missing.path().join(ARCHIVE_FILE);
+        assert!(retry_archive_core(missing.path(), &fallback, &health).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, b"unreadable").unwrap();
+        assert!(retry_archive_core(missing.path(), &fallback, &health).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"unreadable");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(data.path().join(ARCHIVE_FILE), &path).unwrap();
+            assert!(retry_archive_core(missing.path(), &fallback, &health).is_err());
+        }
+        assert!(!health.status().ok);
+        assert!(!health.status().can_move_aside);
+        assert_eq!(state.archive.stats().unwrap().sessions, 0);
+
+        retry_archive_core(data.path(), &fallback, &health).unwrap();
+        assert!(health.status().ok);
+        assert_eq!(state.archive.stats().unwrap(), expected);
+        assert!(retry_archive_core(data.path(), &fallback, &health).is_err());
+        assert!(fallback.retry_open(&data.path().join(ARCHIVE_FILE)).is_err());
+        assert_eq!(state.archive.stats().unwrap(), expected);
+    }
+
+    #[test]
+    fn move_aside_is_refused_when_the_disk_is_full() {
+        let data = testkit::tmp();
+        let path = data.path().join(ARCHIVE_FILE);
+        std::fs::write(&path, b"original archive").unwrap();
+        let health = ArchiveHealth {
+            problem: Mutex::new(Some(open_problem("database or disk is full"))),
+        };
+        assert!(!health.status().can_move_aside);
+        let archive = Archive::in_memory().unwrap();
+        assert!(move_aside_core(data.path(), &archive, &health).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"original archive");
+        assert!(health.problem.lock().unwrap().is_some());
     }
 
     /// V-REG-10 (a): Move it aside is refused while the archive opened normally.
@@ -1322,7 +1651,8 @@ mod tests {
         let names: Vec<String> = std::fs::read_dir(data.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert!(!names.iter().any(|n| n.contains(".bak-")), "{names:?}");
         // With a recorded problem the move goes ahead and the problem is cleared.
-        *health.problem.lock().unwrap() = Some("damaged".into());
+        *health.problem.lock().unwrap() = Some(open_problem("not a database"));
+        assert!(health.status().can_move_aside);
         move_aside_core(data.path(), &archive, &health).unwrap();
         assert!(health.problem.lock().unwrap().is_none());
     }
@@ -1337,7 +1667,7 @@ mod tests {
         std::fs::write(&path, b"this is not a database, it is a damaged archive file").unwrap();
         let before = std::fs::read(&path).unwrap();
         let (archive, problem) = open_or_recover_in(data.path());
-        let problem = problem.expect("a damaged archive is reported");
+        let problem = problem.expect("a damaged archive is reported").message;
         assert!(problem.contains("damaged"), "{problem}");
         assert_eq!(archive.stats().unwrap().sessions, 0, "the app runs on an empty archive");
         assert_eq!(std::fs::read(&path).unwrap(), before, "the file is left untouched");
@@ -1360,7 +1690,7 @@ mod tests {
         let _ = std::fs::remove_file(newer.path().join(format!("{ARCHIVE_FILE}-wal")));
         let _ = std::fs::remove_file(newer.path().join(format!("{ARCHIVE_FILE}-shm")));
         let (_a, problem) = open_or_recover_in(newer.path());
-        assert!(problem.unwrap().contains("newer version"));
+        assert!(problem.unwrap().message.contains("newer version"));
     }
 
     fn state_with_fixtures(tmp: &Path) -> CoreState {
@@ -2198,6 +2528,21 @@ mod tests {
         );
         let marked: Vec<String> = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
         assert_eq!(marked, vec!["Needle", "NEEDLE", "needle", "other"]);
+    }
+
+    #[test]
+    fn tool_hit_shows_the_word_that_matched_instead_of_an_unrelated_prefix() {
+        let mut wrong = Vec::new();
+        for (query, word) in [("\"quoted\"", "quoted"), ("cafe", "café"), ("x", "x"), ("東京", "東京")] {
+            let filler = "prefix 東京駅 ".repeat(40);
+            let output = format!("{filler}found 😀 {word} here");
+            let hit = one_hit(tool_result(serde_json::json!(output)), query);
+            let marked: Vec<_> = hit.highlights.iter().map(|r| utf16_slice(&hit.text, *r)).collect();
+            if !hit.text.contains("found 😀") || marked != [word] {
+                wrong.push((query, hit.text, marked));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

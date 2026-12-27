@@ -156,7 +156,14 @@ pub struct KnownAgentConfig {
     pub history_patterns: Vec<String>,
 }
 
+struct PreviousClaim {
+    started_at: i64,
+    session_id: String,
+    newest_write: i64,
+}
+
 pub struct LiveDetector {
+    previous_claims: HashMap<u32, PreviousClaim>,
     pub config: LiveDetectorConfig,
     pub scanner: Box<dyn ProcessScanner>,
     pub state_tracker: HashMap<String, (LiveState, i64)>,
@@ -173,6 +180,7 @@ impl LiveDetector {
             config,
             scanner,
             state_tracker: HashMap::new(),
+            previous_claims: HashMap::new(),
             known_agents: Vec::new(),
             rate_limiter: RateLimiter::new(min_interval),
             process_scan: true,
@@ -227,8 +235,11 @@ impl LiveDetector {
         }
 
         let mut results = Vec::new();
+        let mut next_tracker = HashMap::new();
+        let mut next_claims = HashMap::new();
         let mut seen_sessions = HashMap::new();
-        // A process is evidence for at most one session: the newest file that matches it.
+        let mut stores = crate::importer::StoreFinder::default();
+        // A process is evidence for at most one session across all agents.
         let mut claimed_pids: HashSet<u32> = HashSet::new();
 
         for agent in &self.known_agents {
@@ -239,16 +250,16 @@ impl LiveDetector {
             // Newest first, ties broken by path, so the assignment below is deterministic.
             files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-            for (file_path, mtime_ms) in files {
+            let mut sessions = Vec::new();
+            let mut claims = Vec::new();
+            let mut newest_write = HashMap::new();
+            for (index, (file_path, mtime_ms)) in files.into_iter().enumerate() {
                 if stop.load(Ordering::SeqCst) {
                     return None;
                 }
                 if orrery_adapters::credentials::is_credential_file(&file_path) {
                     continue;
                 }
-
-                let elapsed_secs = (now_ms - mtime_ms).max(0) / 1000;
-                let is_recent = elapsed_secs <= (self.config.active_window_secs as i64);
 
                 let header_info = parse_session_header(&agent.agent_id, &file_path);
                 let native_id = header_info
@@ -259,6 +270,7 @@ impl LiveDetector {
                     &file_path,
                     &native_id,
                     Some(&self.config.history_roots),
+                    &mut stores,
                 );
                 let project_root = header_info.cwd;
 
@@ -267,24 +279,75 @@ impl LiveDetector {
                 }
                 seen_sessions.insert(session_id.clone(), ());
 
-                let candidates = matching_processes(
-                    agent,
-                    project_root.as_deref(),
-                    &running_processes,
-                );
-                let matching_process = candidates
-                    .iter()
-                    .copied()
-                    .find(|p| !claimed_pids.contains(&p.pid));
-                if matching_process.is_none() && !candidates.is_empty() {
-                    // Every process that fits this file is busy with a newer session, so this
-                    // file is neither live nor known to be finished: do not list it.
-                    continue;
+                let candidates = matching_processes(agent, project_root.as_deref(), &running_processes);
+                let elapsed_secs = (now_ms - mtime_ms).max(0) / 1000;
+                let session = (index, file_path, mtime_ms, session_id, elapsed_secs);
+                if candidates.is_empty() {
+                    if elapsed_secs <= self.config.active_window_secs as i64 {
+                        sessions.push((session, None));
+                    }
+                } else {
+                    let depth = normalize_path_str(project_root.as_deref().unwrap_or_default())
+                        .split(['/', '\\']).count();
+                    // Files arrive newest first. A change in the most recent matching
+                    // write is fresh evidence for assigning this process.
+                    for p in &candidates {
+                        newest_write.entry(p.pid).or_insert(mtime_ms);
+                    }
+                    claims.push((std::cmp::Reverse(depth), session, candidates));
                 }
-                if let Some(p) = matching_process {
-                    claimed_pids.insert(p.pid);
-                }
+            }
 
+            // Most specific project first, newest transcript first within a project.
+            // Keep the original file order for the resulting live list.
+            claims.sort_by_key(|(depth, _, _)| *depth);
+            // First match writes that could belong to each process. A resumed session may
+            // have no such write yet, so offer unclaimed processes to those sessions next.
+            for allow_resume in [false, true] {
+                let mut deferred = Vec::new();
+                for (depth, session, candidates) in claims {
+                    if stop.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let (_, _, mtime_ms, ref session_id, _) = session;
+                    let process = candidates.iter().copied()
+                        .filter(|p| !claimed_pids.contains(&p.pid))
+                        // Process starts have whole seconds. A two-second filesystem clock
+                        // can round a write down to the second before that start.
+                        .filter(|p| allow_resume || p.started_at.is_none_or(|start| {
+                            start.div_euclid(1000) <= mtime_ms.div_euclid(1000) + 1
+                                // If the parent process exits, its unchanged transcript
+                                // must not take the process we saw resume in the child.
+                                || self.previous_claims.get(&p.pid).is_some_and(|old|
+                                    old.started_at == start && old.session_id == *session_id
+                                        && old.newest_write == newest_write[&p.pid])
+                        }))
+                        .min_by_key(|p| (
+                            p.cwd.as_ref().map(|cwd| cwd.components().count()),
+                            std::cmp::Reverse(p.started_at),
+                        ));
+                    if let Some(p) = process {
+                        claimed_pids.insert(p.pid);
+                        if let Some(started_at) = p.started_at {
+                            next_claims.insert(p.pid, PreviousClaim {
+                                started_at,
+                                session_id: session_id.clone(),
+                                newest_write: newest_write[&p.pid],
+                            });
+                        }
+                        sessions.push((session, Some(p)));
+                    } else if !allow_resume && candidates.iter().any(|p| !claimed_pids.contains(&p.pid)) {
+                        deferred.push((depth, session, candidates));
+                    }
+                }
+                claims = deferred;
+            }
+
+            sessions.sort_unstable_by_key(|((index, ..), _)| *index);
+            for ((_, file_path, mtime_ms, session_id, elapsed_secs), matching_process) in sessions {
+                if stop.load(Ordering::SeqCst) {
+                    return None;
+                }
                 let is_alive = matching_process.is_some();
                 let pid = matching_process.map(|p| p.pid);
                 let process = matching_process.map(|p| ProcessIdentity {
@@ -297,9 +360,6 @@ impl LiveDetector {
                 let expires_at = Some(mtime_ms + active_window_ms);
 
                 let (state, confidence, evidence) = if !self.process_scan {
-                    if !is_recent {
-                        continue;
-                    }
                     (
                         LiveState::Unknown,
                         Confidence::Low,
@@ -311,9 +371,6 @@ impl LiveDetector {
                         }],
                     )
                 } else if !is_alive {
-                    if !is_recent {
-                        continue;
-                    }
                     (
                         LiveState::Done,
                         Confidence::Medium,
@@ -378,8 +435,7 @@ impl LiveDetector {
                     Some(&(prev_state, prev_since)) if prev_state == state => Some(prev_since),
                     _ => Some(now_ms),
                 };
-                self.state_tracker
-                    .insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
+                next_tracker.insert(session_id.clone(), (state, since.unwrap_or(now_ms)));
 
                 results.push(Live {
                     session_id,
@@ -397,6 +453,9 @@ impl LiveDetector {
         if stop.load(Ordering::SeqCst) {
             return None;
         }
+        // Only consecutive observations count toward the same wait.
+        self.state_tracker = next_tracker;
+        self.previous_claims = next_claims;
         Some(results)
     }
 
@@ -664,8 +723,9 @@ fn contract_session_id(
     file_path: &Path,
     native_id: &str,
     history_roots: Option<&HashMap<String, PathBuf>>,
+    stores: &mut crate::importer::StoreFinder,
 ) -> String {
-    let store = crate::importer::resolve_store_for_file(&agent.agent_id, file_path, history_roots);
+    let store = stores.resolve(&agent.agent_id, file_path, history_roots);
     let is_path_fallback = native_id == file_path.to_string_lossy();
     let relative = file_path
         .strip_prefix(&store.canonical_root)
@@ -688,6 +748,10 @@ pub struct SessionHeader {
 struct ClaudeRecordHeader {
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: Option<serde_json::Value>,
+    #[serde(rename = "agentId")]
+    agent_id: Option<serde_json::Value>,
     cwd: Option<String>,
 }
 
@@ -702,6 +766,14 @@ struct CodexPayloadHeader {
     cwd: Option<String>,
 }
 
+fn history_reader(file: fs::File) -> BufReader<fs::File> {
+    let mut reader = BufReader::new(file);
+    if reader.fill_buf().is_ok_and(|bytes| bytes.starts_with(b"\xef\xbb\xbf")) {
+        reader.consume(3);
+    }
+    reader
+}
+
 fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
     if orrery_adapters::credentials::is_credential_file(file_path) {
         return SessionHeader::default();
@@ -712,7 +784,7 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
         None => return SessionHeader::default(),
     };
 
-    let reader = BufReader::new(file);
+    let reader = history_reader(file);
     let mut header = SessionHeader::default();
 
     for line in reader.lines().map_while(Result::ok).take(20) {
@@ -724,7 +796,15 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
         if agent_id == "claude-code" {
             if let Ok(parsed) = serde_json::from_str::<ClaudeRecordHeader>(trimmed) {
                 if header.session_id.is_none() && parsed.session_id.is_some() {
-                    header.session_id = parsed.session_id;
+                    // Claude 2.0 sidechains carry the parent's sessionId. Match the
+                    // importer's choice on the first record that names the session.
+                    let sidechain = matches!(parsed.is_sidechain, Some(serde_json::Value::Bool(true)));
+                    let child = parsed.agent_id.filter(|_| sidechain);
+                    header.session_id = match child {
+                        Some(serde_json::Value::String(id)) if !id.is_empty() => Some(id),
+                        Some(serde_json::Value::Number(id)) if id.is_i64() => Some(id.to_string()),
+                        _ => parsed.session_id,
+                    };
                 }
                 if header.cwd.is_none() && parsed.cwd.is_some() {
                     header.cwd = parsed.cwd;
@@ -866,7 +946,8 @@ pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
     use std::io::Read;
     file.read_exact(&mut buf).ok()?;
 
-    let text = String::from_utf8_lossy(&buf);
+    let tail = if file_len == read_size { orrery_adapters::readers::without_utf8_bom(&buf) } else { &buf };
+    let text = String::from_utf8_lossy(tail);
     let mut lines = text
         .lines()
         .map(|l| l.trim())
@@ -875,7 +956,7 @@ pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
 
     if file_len > read_size && lines.len() <= 1 {
         file.seek(SeekFrom::Start(0)).ok()?;
-        let reader = BufReader::new(file);
+        let reader = history_reader(file);
         let mut all_lines = Vec::new();
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
@@ -894,7 +975,7 @@ pub fn read_first_non_empty_line(path: &Path) -> Option<String> {
         return None;
     }
     let file = open_history_file(path)?;
-    let reader = BufReader::new(file);
+    let reader = history_reader(file);
     for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
@@ -1172,6 +1253,16 @@ mod tests {
         assert_eq!(list[0].state, LiveState::Done);
         assert!(list[0].process.is_none());
         assert_eq!(list[0].confidence, Confidence::Medium);
+    }
+
+    #[test]
+    fn a_utf8_bom_does_not_hide_the_live_session_or_its_wait() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let record = r#"{"type":"permission_prompt","sessionId":"s","cwd":"/app"}"#;
+        fs::write(&file, format!("\u{feff}{record}\r\n")).unwrap();
+        assert_eq!(parse_session_header("claude-code", &file).session_id.as_deref(), Some("s"));
+        assert!(is_waiting_record("claude-code", &file));
     }
 
     #[test]
@@ -2130,7 +2221,7 @@ mod tests {
             .find(|a| a.agent_id == "claude-code")
             .unwrap()
             .clone();
-        contract_session_id(&agent, path, native_id, Some(&detector.config.history_roots))
+        contract_session_id(&agent, path, native_id, Some(&detector.config.history_roots), &mut Default::default())
     }
 
     fn ms(t: SystemTime) -> i64 {
@@ -2277,5 +2368,249 @@ mod tests {
             detector.scan_until(ms(now), &stop).is_none(),
             "a live scan pass must stop immediately when stop is set during the pass"
         );
+    }
+
+    #[test]
+    fn waiting_sidechain_uses_its_archived_id() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "f0.jsonl", "f0", "/proj", false,
+                             now - Duration::from_secs(30));
+        let side = write_claude_session(dir.path(), "agent-7c1.jsonl", "f0", "/proj", true, now);
+        let body = fs::read_to_string(&side).unwrap()
+            .replacen('{', r#"{"isSidechain":true,"agentId":"7c1","#, 1);
+        fs::write(&side, body).unwrap();
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(10, "/proj")]);
+        let list = detector.scan(ms(now) + 1000);
+        let waiting = list.iter().find(|l| l.state == LiveState::Waiting).unwrap();
+        assert_eq!(waiting.session_id, expected_session_id(&detector, &side, "7c1"));
+    }
+
+    #[test]
+    fn resumed_session_does_not_inherit_a_previous_wait() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "a", "/proj", true, now);
+        let mut detector = claim_detector(dir.path(), vec![claude_proc(11, "/proj")]);
+        let first = detector.scan(ms(now));
+        assert_eq!(first[0].state, LiveState::Waiting);
+        assert_eq!(first[0].since, Some(ms(now)));
+
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![]));
+        assert!(detector.scan(ms(now) + 601_000).is_empty());
+
+        let resumed = now + Duration::from_secs(900);
+        write_claude_session(dir.path(), "a.jsonl", "a", "/proj", true, resumed);
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![claude_proc(12, "/proj")]));
+        let next = detector.scan(ms(resumed));
+        assert_eq!(next[0].session_id, first[0].session_id);
+        assert_eq!(next[0].state, LiveState::Waiting);
+        assert_eq!(next[0].since, Some(ms(resumed)));
+        assert_eq!(detector.scan(ms(resumed) + 2000)[0].since, next[0].since);
+    }
+
+    #[test]
+    fn lone_nested_process_belongs_to_the_waiting_child() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub/", true,
+                                         now - Duration::from_secs(30));
+        for cwd in ["/proj/sub", "/proj/sub/src"] {
+            let mut detector = claim_detector(dir.path(), vec![claude_proc(11, cwd)]);
+            let list = detector.scan(ms(now));
+            let id = expected_session_id(&detector, &child, "inner");
+            assert_eq!(list.len(), 1, "{list:?}");
+            assert_eq!(list[0].session_id, id, "{list:?}");
+            assert_eq!(list[0].state, LiveState::Waiting);
+            assert_eq!(list[0].process.as_ref().unwrap().pid, 11);
+        }
+    }
+
+    fn started_process(pid: u32, cwd: &str, start: SystemTime) -> ProcessInfo {
+        let mut process = claude_proc(pid, cwd);
+        process.started_at = Some(ms(start) / 1000 * 1000);
+        process
+    }
+
+    #[test]
+    fn same_project_wait_keeps_the_earlier_process_in_either_scan_order() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let older = started_process(11, "/proj", now - Duration::from_secs(2700));
+        let newer = started_process(12, "/proj", now - Duration::from_secs(300));
+        for (first, second) in [("a.jsonl", "b.jsonl"), ("b.jsonl", "a.jsonl")] {
+            let wait = write_claude_session(dir.path(), first, "wait", "/proj", true,
+                                            now - Duration::from_secs(900));
+            let work = write_claude_session(dir.path(), second, "work", "/proj", false, now);
+            for procs in [vec![older.clone(), newer.clone()], vec![newer.clone(), older.clone()]] {
+                let mut detector = claim_detector(dir.path(), procs);
+                let list = detector.scan(ms(now));
+                assert_eq!(list.len(), 2, "{list:?}");
+                assert_eq!(list[0].session_id, expected_session_id(&detector, &work, "work"));
+                assert_eq!(list[0].process.as_ref().unwrap().pid, 12);
+                assert_eq!(list[1].session_id, expected_session_id(&detector, &wait, "wait"));
+                assert_eq!(list[1].state, LiveState::Waiting);
+                assert_eq!(list[1].process.as_ref().unwrap().pid, 11);
+            }
+        }
+    }
+
+    #[test]
+    fn resumed_session_is_live_before_its_first_write() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let path = write_claude_session(dir.path(), "a.jsonl", "resumed", "/proj", false,
+                                        now - Duration::from_secs(86_400));
+        let mut detector = claim_detector(dir.path(), vec![started_process(11, "/proj", now)]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &path, "resumed"));
+        assert_eq!(list[0].state, LiveState::Idle);
+        assert_eq!(list[0].process.as_ref().unwrap().pid, 11);
+    }
+
+    #[test]
+    fn resumed_inner_session_keeps_its_process_beside_an_active_parent() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                                         now - Duration::from_secs(2000));
+        let mut detector = claim_detector(dir.path(), vec![
+            started_process(11, "/proj/sub", now),
+            started_process(12, "/proj", now - Duration::from_secs(60)),
+        ]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0].process.as_ref().unwrap().pid, 12);
+        assert_eq!(list[1].session_id, expected_session_id(&detector, &child, "inner"));
+        assert_eq!(list[1].process.as_ref().unwrap().pid, 11);
+    }
+
+    #[test]
+    fn resumed_inner_session_keeps_its_lone_process_when_the_parent_exits() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                                         now - Duration::from_secs(2000));
+        let inner = started_process(11, "/proj/sub", now - Duration::from_secs(5));
+        let parent = started_process(12, "/proj", now - Duration::from_secs(60));
+        let mut detector = claim_detector(dir.path(), vec![inner.clone(), parent]);
+        let id = expected_session_id(&detector, &child, "inner");
+        let first = detector.scan(ms(now));
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[1].session_id, id);
+        assert_eq!(first[1].process.as_ref().unwrap().pid, 11);
+
+        // Nothing else changed. The parent's last write still looks recent.
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![inner]));
+        for seconds in [2, 4] {
+            let list = detector.scan(ms(now) + seconds * 1000);
+            assert_eq!(list.len(), 1, "{list:?}");
+            assert_eq!(list[0].session_id, id, "{list:?}");
+            assert_eq!(list[0].state, LiveState::Waiting);
+            assert_eq!(list[0].since, first[1].since);
+        }
+
+        // A different process can reuse a PID. The stale child has no claim on it.
+        let replacement = started_process(11, "/proj/sub", now - Duration::from_secs(1));
+        detector.scanner = Box::new(FakeProcessScanner::new(vec![replacement]));
+        let list = detector.scan(ms(now) + 6000);
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
+    }
+
+    #[test]
+    fn a_new_parent_write_supersedes_a_guessed_resume() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                             now - Duration::from_secs(2000));
+        let mut detector = claim_detector(dir.path(), vec![started_process(11, "/proj/sub", now)]);
+        assert_eq!(detector.scan(ms(now))[0].state, LiveState::Waiting);
+        let next = now + Duration::from_secs(2);
+        let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, next);
+        let list = detector.scan(ms(next));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
+    }
+
+    #[test]
+    fn a_scan_of_many_transcripts_looks_for_the_agents_once() {
+        let home = crate::archive_api::testkit::tmp();
+        let projects = home.path().join(".claude/projects");
+        let mut detector = LiveDetector::new(LiveDetectorConfig::default(), Box::new(FakeProcessScanner::new(vec![])));
+        // Only the invented home, never the real one.
+        detector.known_agents.retain(|a| a.agent_id == "claude-code");
+        detector.known_agents[0].history_patterns = vec![projects.join("*/*.jsonl").to_string_lossy().into_owned()];
+        let now = SystemTime::now();
+        let mut expected = Vec::new();
+        for n in 0..30 {
+            let dir = projects.join(format!("p{}", n % 3));
+            fs::create_dir_all(&dir).unwrap();
+            // Old transcripts are read too, although only the recent ones are shown.
+            let age = Duration::from_secs(if n < 5 { 60 } else { 86_400 * n });
+            let id = format!("s{n}");
+            let file = write_claude_session(&dir, &format!("{id}.jsonl"), &id, "/proj", false, now - age);
+            if n < 5 {
+                expected.push(expected_session_id(&detector, &file, &id));
+            }
+        }
+        crate::importer::DISCOVERIES.with(|n| n.set(0));
+        let mut shown: Vec<_> = detector.scan(ms(now)).into_iter().map(|l| l.session_id).collect();
+        shown.sort();
+        expected.sort();
+        assert_eq!(shown, expected);
+        assert_eq!(crate::importer::DISCOVERIES.with(|n| n.get()), 1);
+    }
+
+    #[test]
+    fn same_second_and_coarse_file_times_do_not_rule_out_the_closest_project() {
+        let dir = tempdir().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(1_800_000_001);
+        let now = start + Duration::from_millis(900);
+        write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        for time in [start + Duration::from_millis(200), start - Duration::from_secs(1)] {
+            let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true, time);
+            let mut detector = claim_detector(dir.path(), vec![started_process(11, "/proj/sub", start)]);
+            let list = detector.scan(ms(now));
+            assert_eq!(list.len(), 1, "{list:?}");
+            assert_eq!(list[0].session_id, expected_session_id(&detector, &child, "inner"));
+        }
+    }
+
+    #[test]
+    fn old_nested_transcript_cannot_take_a_later_process() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let outer = write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                             now - Duration::from_secs(2000));
+        let process = started_process(11, "/proj/sub", now - Duration::from_secs(60));
+        let mut detector = claim_detector(dir.path(), vec![process]);
+        let list = detector.scan(ms(now));
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
+        assert_eq!(list[0].state, LiveState::Working);
+    }
+
+    #[test]
+    fn nested_project_keeps_its_waiting_process() {
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        write_claude_session(dir.path(), "a.jsonl", "outer", "/proj", false, now);
+        let child = write_claude_session(dir.path(), "b.jsonl", "inner", "/proj/sub", true,
+                                         now - Duration::from_secs(30));
+        for procs in [
+            vec![claude_proc(11, "/proj/sub"), claude_proc(12, "/proj")],
+            vec![claude_proc(12, "/proj"), claude_proc(11, "/proj/sub")],
+        ] {
+            let mut detector = claim_detector(dir.path(), procs);
+            let list = detector.scan(ms(now));
+            let id = expected_session_id(&detector, &child, "inner");
+            assert!(list.iter().any(|l| l.session_id == id && l.state == LiveState::Waiting
+                && l.process.as_ref().map(|p| p.pid) == Some(11)), "{list:?}");
+        }
     }
 }

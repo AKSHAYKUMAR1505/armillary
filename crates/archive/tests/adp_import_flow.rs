@@ -77,6 +77,81 @@ fn aider_history_that_grows_imports_as_a_new_revision_of_the_same_source() {
 }
 
 #[test]
+fn a_short_backup_cannot_hide_the_rest_of_an_extension_session() {
+    let mut missing = Vec::new();
+    for id in ["continue", "cline", "roo-code", "kilo-code", "cline-cli"] {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = if id == "cline-cli" { "cline" } else { id };
+        let write = |folder: &str, long: bool| {
+            let base = dir.path().join(folder);
+            let mut messages = vec![serde_json::json!({"role":"user", "content":"firstprompt"})];
+            if long {
+                messages.push(serde_json::json!({"role":"assistant", "content":"lastreply"}));
+            }
+            let (path, body) = match id {
+                "continue" => {
+                    let history = messages.iter().map(|m| serde_json::json!({"message":m})).collect::<Vec<_>>();
+                    ("sessions/s.json", serde_json::json!({"sessionId":"s", "history":history}))
+                }
+                "cline-cli" => {
+                    fs::create_dir_all(base.join("sessions/s")).unwrap();
+                    fs::write(base.join("sessions/s/s.json"), r#"{"session_id":"s"}"#).unwrap();
+                    ("sessions/s/s.messages.json", serde_json::json!({"messages":messages}))
+                }
+                _ => ("tasks/s/api_conversation_history.json", serde_json::json!(messages)),
+            };
+            let path = base.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body.to_string()).unwrap();
+        };
+        // Exercise both directory orders without assuming how the filesystem enumerates them.
+        for long_first in [false, true] {
+            write("one", long_first);
+            write("two", !long_first);
+            let a = Archive::in_memory().unwrap();
+            a.register_agent(&agent(adapter)).unwrap();
+            for _ in 0..2 {
+                import_all(&a, adapter, dir.path());
+                assert_eq!(a.stats().unwrap().sessions, 1, "{id}");
+                assert_eq!(a.search("firstprompt", &Default::default()).unwrap().len(), 1, "{id}");
+                if a.search("lastreply", &Default::default()).unwrap().len() != 1 {
+                    missing.push(id);
+                    break;
+                }
+                assert_eq!(a.stats().unwrap().messages, 2, "{id}");
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing the reply in {missing:?}");
+}
+
+#[test]
+fn an_old_cline_task_that_was_continued_is_not_a_conflicting_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let messages = |reply: &str| serde_json::json!([
+        {"role":"user", "content":"firstprompt"}, {"role":"assistant", "content":reply},
+    ]);
+    fs::create_dir_all(dir.path().join("tasks/s")).unwrap();
+    fs::create_dir_all(dir.path().join("sessions/s")).unwrap();
+    fs::write(dir.path().join("tasks/s/api_conversation_history.json"), messages("halfreply").to_string()).unwrap();
+    fs::write(dir.path().join("sessions/s/s.json"), r#"{"session_id":"s"}"#).unwrap();
+    let body = serde_json::json!({"messages": messages("wholereply")});
+    fs::write(dir.path().join("sessions/s/s.messages.json"), body.to_string()).unwrap();
+
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&agent("cline")).unwrap();
+    for _ in 0..2 {
+        let outcomes = import_all(&a, "cline", dir.path());
+        assert_eq!(outcomes.len(), 1);
+        // The second scan finds nothing new.
+        assert!(matches!(outcomes[0].reason.as_deref(), None | Some("replay")), "{:?}", outcomes[0].reason);
+        assert_eq!(a.stats().unwrap().sessions, 1);
+        assert_eq!(a.search("wholereply", &Default::default()).unwrap().len(), 1);
+        assert_eq!(a.search("halfreply", &Default::default()).unwrap().len(), 0);
+    }
+}
+
+#[test]
 fn cline_family_tool_results_without_ids_import() {
     let mut failures = Vec::new();
     for (id, cli) in [
@@ -147,4 +222,132 @@ fn cline_family_tool_results_without_ids_import() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn cline_imports_every_database_session_at_one_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT,
+                               started_at TEXT, ended_at TEXT, model TEXT);
+         INSERT INTO sessions(session_id, prompt) VALUES
+             ('cli', 'summary'), ('one', 'first'), ('two', 'second');",
+    )
+    .unwrap();
+    drop(db);
+
+    // The CLI transcript takes precedence over its summary in the database.
+    fs::write(dir.path().join("cli.json"), r#"{"session_id":"cli"}"#).unwrap();
+    fs::write(
+        dir.path().join("cli.messages.json"),
+        r#"{"messages":[{"role":"user","content":"transcriptcanary"}]}"#,
+    )
+    .unwrap();
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("cline")).unwrap();
+    let first = import_all(&archive, "cline", dir.path());
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|o| o.applied));
+    assert_eq!(first.iter().map(|o| o.sessions).sum::<u64>(), 3);
+    let again = import_all(&archive, "cline", dir.path());
+    assert!(again.iter().all(|o| o.reason.as_deref() == Some("replay")));
+    assert_eq!(archive.stats().unwrap().sessions, 3);
+    assert_eq!(archive.search("transcriptcanary", &SearchFilter::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_broken_line_cannot_replace_a_complete_kimi_or_antigravity_transcript() {
+    for (id, path, line) in [
+        (
+            "kimi-code-cli",
+            "sessions/example/agents/main/wire.jsonl",
+            r#"{"type":"context.append_message","message":{"role":"user","content":"WORD"}}"#,
+        ),
+        (
+            "antigravity-cli",
+            "brain/example/.system_generated/logs/transcript.jsonl",
+            r#"{"type":"USER_INPUT","created_at":"2026-10-12T12:00:00Z","content":"WORD"}"#,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if id == "kimi-code-cli" {
+            fs::write(
+                dir.path().join("sessions/example/state.json"),
+                r#"{"id":"example","updatedAt":"2026-10-12T12:00:00Z"}"#,
+            )
+            .unwrap();
+        }
+        let adapter = get_builtin_adapter(id).unwrap();
+        let read = |words: &[&str]| {
+            let lines = words.iter().map(|word| line.replace("WORD", word)).collect::<Vec<_>>();
+            fs::write(&file, lines.join("\n") + "\n").unwrap();
+            AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0)
+        };
+        let a = Archive::in_memory().unwrap();
+        a.register_agent(&agent(id)).unwrap();
+        let first = read(&["first", "acceptedcanary"]);
+        assert!(a.import_batch(&first).unwrap().applied);
+
+        let mut broken = read(&["first", "acceptedcanary\"", "later"]);
+        revision(&mut broken, 2);
+        assert!(!a.import_batch(&broken).unwrap().applied, "{id} accepted a partial transcript");
+        assert_eq!(broken.read_status, ReadStatus::Failed);
+        assert_eq!(broken.diagnostics[0].code, "damaged_line");
+        assert_eq!(a.source_checkpoint(&first.source.key()).unwrap().unwrap(), first.source);
+        assert_eq!(a.search("acceptedcanary", &SearchFilter::default()).unwrap().len(), 1);
+
+        let mut repaired = read(&["first", "acceptedcanary", "later"]);
+        revision(&mut repaired, 2);
+        assert!(a.import_batch(&repaired).unwrap().applied);
+        assert_eq!(a.stats().unwrap().messages, 3);
+    }
+}
+
+#[test]
+fn a_cline_database_row_without_an_id_does_not_hide_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT,
+                               started_at TEXT, ended_at TEXT, model TEXT);
+         INSERT INTO sessions(session_id, prompt) VALUES ('one', 'first'), ('', 'no id'), ('two', 'second');",
+    )
+    .unwrap();
+    drop(db);
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("cline")).unwrap();
+    import_all(&archive, "cline", dir.path());
+    assert_eq!(archive.stats().unwrap().sessions, 2);
+}
+
+#[test]
+fn cline_database_sessions_missing_from_a_1_1_0_archive_come_in_after_the_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, cwd TEXT, prompt TEXT,
+                               started_at TEXT, ended_at TEXT, model TEXT);
+         INSERT INTO sessions(session_id, prompt) VALUES ('one', '1'), ('two', '2'), ('three', '3');",
+    )
+    .unwrap();
+    drop(db);
+    let adapter = get_builtin_adapter("cline").unwrap();
+    let mut now = AdapterEngine::fixture_batches(&adapter, dir.path()).unwrap().remove(0);
+    // 1.1.0 stored the first session of the database and was refused the others.
+    let mut before = now.clone();
+    before.source.adapter_version = "1.1.0".into();
+    before.sessions.truncate(1);
+    revision(&mut before, 1);
+    assert_ne!(now.source.adapter_version, before.source.adapter_version, "the version makes the importer read it again");
+    let archive = Archive::in_memory().unwrap();
+    archive.register_agent(&agent("cline")).unwrap();
+    assert!(archive.import_batch(&before).unwrap().applied);
+    // The importer gives another adapter version of the same bytes the next revision.
+    revision(&mut now, 2);
+    assert!(archive.import_batch(&now).unwrap().applied);
+    assert_eq!(archive.stats().unwrap().sessions, 3);
+    assert_eq!(archive.import_batch(&now).unwrap().reason.as_deref(), Some("replay"));
 }

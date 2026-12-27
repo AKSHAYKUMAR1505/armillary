@@ -19,6 +19,12 @@ export interface FirstRunGateApi {
   deleteArchive: () => Promise<void>;
 }
 
+interface ArchiveStatus {
+  ok: boolean;
+  message: string | null;
+  canMoveAside: boolean;
+}
+
 type Phase = "pending" | "running" | "done" | "broken";
 
 const FRESH: FirstRunStatus = { consented: false, completed: false };
@@ -40,22 +46,23 @@ export function FirstRunGate({
   const live = useRef<LiveListResult | null>(null);
   const orreryMountedAt = useRef<number | null>(null);
 
-  const [archiveProblem, setArchiveProblem] = useState<string | null>(null);
-  const [moveError, setMoveError] = useState<string | null>(null);
+  const [archiveProblem, setArchiveProblem] = useState<ArchiveStatus | null>(null);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recovering, setRecovering] = useState(false);
 
-  // Decide once on mount (and again after a damaged archive is moved aside).
+  // Decide once on mount and again after archive recovery.
   const decide = useCallback(async (isCancelled: () => boolean = () => false) => {
     const forced = firstRunForced(window.location.search);
     // R2-REV-7: a damaged or newer archive is explained, not a failed launch. Asked alongside the status.
     const [health, status] = isCoreAvailable()
       ? await Promise.all([
-          call<{ ok?: boolean; message?: string | null } | null>("archive_status").catch(() => null),
+          call<ArchiveStatus | null>("archive_status").catch(() => null),
           statusFromCore().catch(() => ({ ...FRESH })),
         ])
       : [null, readLocalStatus()];
     if (isCancelled()) return;
     if (health && health.ok === false) {
-      setArchiveProblem(health.message ?? "The archive could not be opened.");
+      setArchiveProblem(health);
       setPhase("broken");
       return;
     }
@@ -74,20 +81,23 @@ export function FirstRunGate({
     };
   }, [decide]);
 
-  const moveArchiveAside = useCallback(async () => {
-    setMoveError(null);
+  const recoverArchive = async () => {
+    if (!archiveProblem || recovering) return;
+    setRecovering(true);
+    setRecoveryError(null);
     try {
-      await call("archive_move_aside");
+      if (archiveProblem.canMoveAside) await call("archive_move_aside");
+      else await call("archive_retry");
+      const status = await decide();
+      // Launch skipped background services while the archive was unavailable.
+      if (status?.consented && status.completed) await call("services_start").catch(() => {});
     } catch (err) {
-      const message = err && typeof err === "object" && "message" in err ? String((err as { message: unknown }).message) : String(err);
-      setMoveError(message);
-      return;
+      const message = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
+      setRecoveryError(message);
+    } finally {
+      setRecovering(false);
     }
-    setArchiveProblem(null);
-    const status = await decide();
-    // The launch skipped the services because the archive was broken; start them now if allowed.
-    if (status?.consented && status.completed) await call("services_start").catch(() => {});
-  }, [decide]);
+  };
 
   // Pick the source and the frame-time logging once the first run is going to show.
   const wantsFirstRun = phase === "running";
@@ -252,18 +262,20 @@ export function FirstRunGate({
           <h2 id="archive-problem-title" className="no-access__title">
             The archive could not be opened
           </h2>
-          <p className="no-access__body">{archiveProblem}</p>
-          <p className="no-access__body">
-            Nothing was changed. Armillary can rename the old file (it is kept next to the new one, with
-            .bak and the time added to its name) and start a new, empty archive.
-          </p>
-          {moveError ? (
-            <p className="delete-confirm__error" role="alert">
-              The archive was not moved: {moveError}
+          <p className="no-access__body">{archiveProblem?.message ?? "The archive could not be opened."}</p>
+          {archiveProblem?.canMoveAside && (
+            <p className="no-access__body">
+              Nothing was changed. Armillary can rename the old file (it is kept next to the new one, with
+              .bak and the time added to its name) and start a new, empty archive.
             </p>
-          ) : null}
-          <button type="button" className="obs-button obs-button--gilt" onClick={() => void moveArchiveAside()}>
-            Move it aside and start fresh
+          )}
+          {recoveryError && (
+            <p className="delete-confirm__error" role="alert">
+              {archiveProblem?.canMoveAside && "The archive was not moved. "}{recoveryError}
+            </p>
+          )}
+          <button type="button" className="obs-button obs-button--gilt" disabled={recovering} onClick={() => void recoverArchive()}>
+            {archiveProblem?.canMoveAside ? "Move it aside and start fresh" : "Try again"}
           </button>
         </section>
       </div>
