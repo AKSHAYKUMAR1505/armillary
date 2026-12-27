@@ -226,3 +226,16 @@ fn a_saved_copy_takes_its_own_tokens_along_and_no_others() {
         }
     }
 }
+
+#[test]
+fn the_usual_folder_is_known_by_any_letter_case() {
+    for (live, backup) in [("Tasks", "tasks-backup"), ("TASKS", "Tasks-old")] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &TASK.replace("tasks", backup), &OLD.replace("part", "discarded"));
+        write(dir.path(), &TASK.replace("tasks", live), &OLD.replace("part", "current"));
+        let a = Archive::in_memory().unwrap();
+        scan(&a, dir.path(), "roo-code");
+        let hit = a.search("current", &Default::default()).unwrap().remove(0);
+        assert_eq!(a.get_session(&hit.session_id).unwrap().unwrap().native_id.as_deref(), Some("s"), "{live}");
+    }
+}

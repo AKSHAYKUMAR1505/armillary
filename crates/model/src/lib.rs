@@ -474,7 +474,12 @@ impl Session {
     pub fn transcript_priority(&self) -> u8 {
         let Some(id) = self.native_id.as_deref() else { return 0 };
         let path = &self.provenance.source_path;
-        let mut parts = path.split('/');
+        // macOS opens a folder by any letter case, and a copied one can come back with another.
+        let mut parts = path.split('/').enumerate().map(|(at, part)| match at {
+            0 if part.eq_ignore_ascii_case("sessions") => "sessions",
+            0 if part.eq_ignore_ascii_case("tasks") => "tasks",
+            _ => part,
+        });
         let (first, second, third) = (parts.next(), parts.next(), parts.next());
         if parts.next().is_some() {
             return 0;
