@@ -126,6 +126,32 @@ fn a_short_backup_cannot_hide_the_rest_of_an_extension_session() {
 }
 
 #[test]
+fn an_old_cline_task_that_was_continued_is_not_a_conflicting_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let messages = |reply: &str| serde_json::json!([
+        {"role":"user", "content":"firstprompt"}, {"role":"assistant", "content":reply},
+    ]);
+    fs::create_dir_all(dir.path().join("tasks/s")).unwrap();
+    fs::create_dir_all(dir.path().join("sessions/s")).unwrap();
+    fs::write(dir.path().join("tasks/s/api_conversation_history.json"), messages("halfreply").to_string()).unwrap();
+    fs::write(dir.path().join("sessions/s/s.json"), r#"{"session_id":"s"}"#).unwrap();
+    let body = serde_json::json!({"messages": messages("wholereply")});
+    fs::write(dir.path().join("sessions/s/s.messages.json"), body.to_string()).unwrap();
+
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&agent("cline")).unwrap();
+    for _ in 0..2 {
+        let outcomes = import_all(&a, "cline", dir.path());
+        assert_eq!(outcomes.len(), 1);
+        // The second scan finds nothing new.
+        assert!(matches!(outcomes[0].reason.as_deref(), None | Some("replay")), "{:?}", outcomes[0].reason);
+        assert_eq!(a.stats().unwrap().sessions, 1);
+        assert_eq!(a.search("wholereply", &Default::default()).unwrap().len(), 1);
+        assert_eq!(a.search("halfreply", &Default::default()).unwrap().len(), 0);
+    }
+}
+
+#[test]
 fn cline_family_tool_results_without_ids_import() {
     let mut failures = Vec::new();
     for (id, cli) in [
