@@ -1782,8 +1782,10 @@ fn against_other_file(
     let mut accepted = if recovering { decode_rows(&mut real, params![stored.id])? } else { load_messages(tx, &stored.id)? };
     // Cline gives the old task's messages IDs and times when it continues
     // them as a session. Compare the words before treating that as a fork.
-    if !replay && cline_continuation(&stored, &accepted, normalized) {
-        return Ok(Some(OtherFile::HasLess));
+    if !replay {
+        if let Some(comparison) = cline_continuation(&stored, &accepted, normalized) {
+            return Ok(Some(comparison));
+        }
     }
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
@@ -1863,26 +1865,33 @@ fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
 
 /// Only the final assistant text may grow. A second tool call, a changed
 /// prompt or a different reply must still go through the conflict check.
-fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession) -> bool {
-    if new.session.provenance.adapter_id != "cline"
-        || new.session.transcript_priority() != 2
-        || stored.transcript_priority() == 2
-        || new.messages.len() < old.len()
-    {
-        return false;
+fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession) -> Option<OtherFile> {
+    if new.session.provenance.adapter_id != "cline" {
+        return None;
     }
-    let file = stored.provenance.source_path.rsplit('/').next();
-    if !matches!(file, Some("task_metadata.json" | "api_conversation_history.json" | "ui_messages.json")) {
-        return false;
+    let (task, session, task_path) = match (stored.transcript_priority(), new.session.transcript_priority()) {
+        (0 | 1, 2) => (old, new.messages.as_slice(), &stored.provenance.source_path),
+        (2, 0 | 1) => (new.messages.as_slice(), old, &new.session.provenance.source_path),
+        _ => return None,
+    };
+    if !matches!(task_path.rsplit('/').next(), Some("task_metadata.json" | "api_conversation_history.json" | "ui_messages.json")) {
+        return None;
     }
-    old.iter().zip(&new.messages).enumerate().all(|(i, (a, b))| {
-        a.seq == b.seq && a.role == b.role && (a.blocks == b.blocks || (
-            i + 1 == old.len() && a.role == "assistant"
-                && matches!((&a.blocks[..], &b.blocks[..]),
-                    ([ContentBlock::Text { text: start }], [ContentBlock::Text { text }])
-                        if text.starts_with(start))
-        ))
-    })
+    for (i, (a, b)) in task.iter().zip(session).enumerate() {
+        if a.seq != b.seq || a.role != b.role {
+            return None;
+        }
+        let finished = i + 1 == task.len() && a.role == "assistant"
+            && matches!((&a.blocks[..], &b.blocks[..]),
+                ([ContentBlock::Text { text: start }], [ContentBlock::Text { text }])
+                    if text.starts_with(start));
+        if a.blocks != b.blocks && !finished {
+            return None;
+        }
+    }
+    let longer = new.messages.len() > old.len();
+    let continued = new.messages.len() == old.len() && new.session.transcript_priority() == 2;
+    Some(if longer || continued { OtherFile::HasLess } else { OtherFile::HasAll { cleaned: vec![] } })
 }
 
 /// Compares the messages up to the end of the shorter list. Gives the accepted ones whose picture data the

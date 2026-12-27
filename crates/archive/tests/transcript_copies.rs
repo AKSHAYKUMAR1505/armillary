@@ -156,3 +156,18 @@ fn failure_to_index_the_live_branch_rolls_back_the_saved_copy_too() {
     assert_eq!(hits(&a, "part"), 1);
     assert_eq!(hits(&a, "current"), 0);
 }
+
+#[test]
+fn a_partial_session_does_not_hide_a_longer_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, TASK, OLD);
+    write(root, MANIFEST, r#"{"session_id":"s"}"#);
+    write(root, MESSAGES, r#"{"messages":[{"id":"q","role":"user","content":"question","ts":1791800000000}]}"#);
+    let a = Archive::in_memory().unwrap();
+    for _ in 0..2 {
+        scan(&a, root, "cline");
+        assert_eq!(hits(&a, "part"), 1);
+        assert_eq!(a.stats().unwrap().messages, 2);
+    }
+}
