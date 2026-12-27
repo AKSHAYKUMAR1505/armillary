@@ -860,6 +860,9 @@ impl Importer {
 
             let mut agent_known = 0u32;
             let mut agent_imported = 0u32;
+            // A session can occur in several files. None until the first accepted
+            // copy, then the message count already included in the run total.
+            let mut counted = HashMap::<String, Option<u32>>::new();
             let progress_for = |known: u32, imported: u32, error: Option<String>| BatchProgress {
                 agent_id: target.adapter.id.clone(),
                 sessions_known: known,
@@ -939,7 +942,11 @@ impl Importer {
                             }
                             batches = wanted;
                         } else {
-                            agent_known += batches.iter().map(|b| b.sessions.len() as u32).sum::<u32>();
+                            let before = counted.len();
+                            for session in batches.iter().flat_map(|b| &b.sessions) {
+                                counted.entry(session.session.id.clone()).or_default();
+                            }
+                            agent_known += (counted.len() - before) as u32;
                         }
                         observe(progress_for(agent_known, agent_imported, None));
                         let mut skipped = false;
@@ -1048,9 +1055,6 @@ impl Importer {
                                 }
                             }
 
-                            let batch_sessions = batch.sessions.len() as u32;
-                            let batch_messages: u32 = batch.sessions.iter().map(|s| s.messages.len() as u32).sum();
-
                             // The rows for a source describe its latest read only (R-3): a fixed file
                             // loses its skip notice, and a still-too-large one keeps a single notice.
                             seen.push(key.clone());
@@ -1067,9 +1071,22 @@ impl Importer {
                             };
 
                             if !reread && (outcome.applied || outcome.reason.as_deref() == Some("replay")) {
-                                total_sessions += batch_sessions;
-                                total_messages += batch_messages;
-                                agent_imported += batch_sessions;
+                                for session in &batch.sessions {
+                                    let id = &session.session.id;
+                                    let count = counted.get_mut(id).expect("listed session");
+                                    if let Some(previous) = count {
+                                        // The archive may have kept either copy or combined them.
+                                        total_messages -= *previous;
+                                        *previous = self.archive.session_message_count(id).map_err(|e| e.to_string())?;
+                                        total_messages += *previous;
+                                    } else {
+                                        total_sessions += 1;
+                                        agent_imported += 1;
+                                        let messages = session.messages.len() as u32;
+                                        total_messages += messages;
+                                        *count = Some(messages);
+                                    }
+                                }
                             }
                             // A source the adapter could not read still yields a Failed batch with a
                             // diagnostic; surface it so a corrupt file never looks like a clean import.
@@ -2133,6 +2150,38 @@ mod tests {
         // Large histories report about every 1/40th.
         assert!(!progress_due(false, 400, 9, (400, 0)));
         assert!(progress_due(false, 400, 10, (400, 0)));
+    }
+
+    #[test]
+    fn run_reporting_counts_one_session_and_its_messages_once_across_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let project = home.join(".claude/projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget {
+            adapter: orrery_adapters::get_builtin_adapter("claude-code").unwrap(),
+            data_dirs: vec![home.join(".claude")],
+        }];
+        let first = appended_user_record_with_uuid("first", "one");
+        let reply = appended_user_record_with_uuid("later", "two");
+        let both = format!("{first}\n{reply}\n");
+        for (a, b) in [(&first, &both), (&both, &first)] {
+            std::fs::write(project.join("a.jsonl"), a).unwrap();
+            std::fs::write(project.join("b.jsonl"), b).unwrap();
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let importer = Importer::new(archive.clone());
+            for _ in 0..2 {
+                let (result, events) = collect_reporting(&importer, &targets, None, &scoped_env(&home));
+                let summary = result.unwrap();
+                let stats = archive.stats().unwrap();
+                assert_eq!((stats.sessions, stats.messages), (1, 2));
+                assert_eq!((summary.sessions, summary.messages), (1, 2));
+                assert!(events.iter().all(|p| p.sessions_known <= 1 && p.sessions_imported <= p.sessions_known));
+                for event in events.iter().filter(|p| p.phase == "finished") {
+                    assert_eq!((event.sessions_known, event.sessions_imported), (1, 1));
+                }
+            }
+        }
     }
 
     #[test]

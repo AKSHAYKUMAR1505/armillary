@@ -931,6 +931,11 @@ impl Archive {
         }
         Ok(out)
     }
+    /// Count a shared session after import without decoding its messages.
+    pub fn session_message_count(&self, id: &str) -> Result<u32> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("SELECT count(*) FROM messages WHERE session_id=?1", params![id], |r| r.get(0))?)
+    }
     pub fn messages_page(&self, id: &str, limit: u32, offset: u32) -> Result<Page<Message>> {
         let limit = limit.clamp(1, 200);
         let conn = self.conn.lock().unwrap();
