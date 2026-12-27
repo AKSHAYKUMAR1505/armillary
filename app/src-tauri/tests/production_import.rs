@@ -1075,6 +1075,204 @@ fn kimi_keeps_the_order_of_several_tool_calls() {
     assert_eq!(calls, (0..12).map(|i| format!("c{i}")).collect::<Vec<_>>());
 }
 
+/// A session as Kimi Code 2 writes it: the log only grows, and state.json is a new file at every change.
+struct KimiSession {
+    folder: PathBuf,
+}
+impl KimiSession {
+    fn new(lab: &Lab) -> Self {
+        let folder = lab.home.join(".kimi-code/sessions/wd_app_0a1b2c3d4e5f/session_1");
+        fs::create_dir_all(folder.join("agents/main")).unwrap();
+        Self { folder }
+    }
+    fn log(&self) -> PathBuf {
+        self.folder.join("agents/main/wire.jsonl")
+    }
+    fn replace(path: &Path, text: &str) {
+        let new = path.with_extension("tmp");
+        fs::write(&new, text).unwrap();
+        fs::rename(&new, path).unwrap();
+    }
+    fn save_state(&self, updated: &serde_json::Value) {
+        let state = serde_json::json!({"id": "session_1", "version": 2, "cwd": "/work/app", "createdAt": 1_798_000_000_000_i64,
+            "updatedAt": updated, "agents": {}, "custom": {}, "title": "Sort the list"});
+        Self::replace(&self.folder.join("state.json"), &state.to_string());
+    }
+    /// Two turns. The first is cut off while a call runs, and the user goes on.
+    fn lines() -> Vec<String> {
+        let line = |at: i64, mut v: serde_json::Value| {
+            v["time"] = (1_798_000_000_000_i64 + at).into();
+            v.to_string() + "\n"
+        };
+        let message = |at, origin: &str, text: &str| {
+            line(at, serde_json::json!({"type": "context.append_message", "agentId": "main", "message": {"role": "user",
+                "content": [{"type": "text", "text": text}], "toolCalls": [], "origin": {"kind": origin}}}))
+        };
+        let step = |at, event: serde_json::Value| line(at, serde_json::json!({"type": "context.append_loop_event", "event": event}));
+        let usage = |at, n: u64| {
+            line(at, serde_json::json!({"type": "usage.record", "model": "coding",
+                "usage": {"inputOther": n, "output": 1, "inputCacheRead": 0, "inputCacheCreation": 0}}))
+        };
+        use serde_json::json;
+        vec![
+            line(0, json!({"type": "metadata", "protocol_version": "1.5"})),
+            message(1, "user", "sort quillfern"),
+            message(2, "injection", "todays date"),
+            step(3, json!({"type": "step.begin", "uuid": "s1"})),
+            usage(4, 100),
+            step(5, json!({"type": "content.part", "stepUuid": "s1", "part": {"type": "text", "text": "I look at it"}})),
+            step(6, json!({"type": "tool.call", "stepUuid": "s1", "toolCallId": "c1", "name": "Read", "args": {"path": "a"}})),
+            step(7, json!({"type": "tool.call", "stepUuid": "s1", "toolCallId": "c2", "name": "Bash", "args": {"command": "sort a"}})),
+            step(8, json!({"type": "tool.result", "toolCallId": "c1", "result": {"output": "b a"}})),
+            message(9, "user", "go on"),
+            step(10, json!({"type": "step.begin", "uuid": "s2"})),
+            usage(11, 200),
+            step(12, json!({"type": "tool.call", "stepUuid": "s2", "toolCallId": "c3", "name": "Bash", "args": {"command": "sort a"}})),
+            step(13, json!({"type": "tool.result", "toolCallId": "c3", "result": {"output": "no", "isError": true}})),
+            step(14, json!({"type": "step.end", "uuid": "s2"})),
+            step(15, json!({"type": "step.begin", "uuid": "s3"})),
+            step(16, json!({"type": "content.part", "stepUuid": "s3", "part": {"type": "text", "text": "zephyrwick"}})),
+            step(17, json!({"type": "step.end", "uuid": "s3"})),
+        ]
+    }
+}
+
+/// What the archive has of the one session: all of it but what depends on the times that the file was read.
+fn the_session(archive: &Archive) -> (String, Option<String>, u32, Option<u64>, Option<u64>, Vec<serde_json::Value>) {
+    let page = archive.sessions_query(&SessionFilter::default()).unwrap();
+    assert_eq!(page.items.len(), 1);
+    let s = &page.items[0];
+    let messages = archive.session_messages(&s.id).unwrap().into_iter()
+        .map(|m| serde_json::json!([m.seq, m.role, m.at, m.blocks]))
+        .collect();
+    (s.id.clone(), s.title.clone(), s.turns, s.usage.input_tokens, s.usage.output_tokens, messages)
+}
+
+#[test]
+fn a_kimi_session_that_runs_goes_on_at_every_import() {
+    let lines = KimiSession::lines();
+    // A backup or a repair by Kimi Code itself can also put a new log in the place of the old one.
+    for replaced in [false, true] {
+        let lab = Lab::empty("kimi-code-cli");
+        let kimi = KimiSession::new(&lab);
+        // The user has not written anything yet.
+        kimi.save_state(&1_798_000_000_000_i64.into());
+        assert_eq!(lab.import(), [""; 0]);
+        for n in 2..=lines.len() {
+            let text = lines[..n].concat();
+            // The last line can be half written.
+            for text in [&text[..text.len() - 9], &text[..]] {
+                if replaced {
+                    KimiSession::replace(&kimi.log(), text);
+                } else {
+                    fs::write(kimi.log(), text).unwrap();
+                }
+                kimi.save_state(&(1_798_000_000_000_i64 + n as i64).into());
+                for _ in 0..2 {
+                    assert_eq!(lab.import(), [""; 0], "{n} lines, replaced: {replaced}");
+                }
+            }
+        }
+        let grown = the_session(&lab.archive);
+        assert_eq!((grown.2, grown.3, grown.4, grown.5.len()), (2, Some(300), Some(2), 10));
+        let at_once = Archive::in_memory().map(Arc::new).unwrap();
+        let once = Lab { archive: at_once, ..lab };
+        assert_eq!(once.import(), [""; 0]);
+        assert_eq!(the_session(&once.archive), grown, "replaced: {replaced}");
+        assert_eq!(once.archive.search("quillfern", &Default::default()).unwrap().len(), 1);
+    }
+}
+
+/// Puts into an empty archive what 0.1.8 stored of the session: `messages` with their numbers, read from a
+/// state.json that is another file now.
+fn import_with_0_1_8(lab: &mut Lab, messages: impl Fn(&armillary_model::Message) -> Option<armillary_model::Message>, usage: bool) {
+    assert_eq!(lab.import(), [""; 0]);
+    let now = lab.archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0);
+    let read = lab.archive.session_messages(&now.id).unwrap();
+    let mut session = now;
+    session.provenance.adapter_version = "1.1.0".into();
+    session.provenance.file_identity = "an earlier state.json".into();
+    if !usage {
+        session.usage = Default::default();
+    }
+    let key = session.provenance.key();
+    let messages: Vec<_> = read.iter().filter_map(messages).enumerate()
+        .map(|(i, mut m)| {
+            m.seq = i as u32 + 1;
+            m.id = armillary_model::normalized_message_id(&session.id, None, &key, 1, m.seq);
+            m
+        })
+        .collect();
+    assert!(!messages.is_empty());
+    let source = session.provenance.clone();
+    let batch = armillary_model::ImportBatch {
+        source,
+        mode: armillary_model::ImportMode::Snapshot,
+        read_status: armillary_model::ReadStatus::Complete,
+        sessions: vec![armillary_model::NormalizedSession { session, messages }],
+        diagnostics: vec![],
+        live_updates: vec![],
+    };
+    let archive = Archive::in_memory().unwrap();
+    let agent = importer::builtin_adapters().into_iter().find(|a| a.id == lab.agent).unwrap();
+    archive.register_agent(&armillary_model::Agent {
+        id: agent.id, name: agent.name, vendor: agent.vendor, family: agent.family, kind: agent.kind,
+    }).unwrap();
+    assert!(archive.import_batch(&batch).unwrap().applied);
+    lab.archive = Arc::new(archive);
+}
+
+/// Kimi Code 0.24 to 0.41 had two engines for the same files. The older one saved the end of a session of the newer
+/// one as text, and then 0.1.8 did import it: the prompts, and Kimi Code's own notes as if they were prompts.
+#[test]
+fn a_kimi_session_that_0_1_8_read_in_part_becomes_whole() {
+    let mut lab = Lab::empty("kimi-code-cli");
+    let kimi = KimiSession::new(&lab);
+    let lines = KimiSession::lines();
+    fs::write(kimi.log(), lines.concat()).unwrap();
+    kimi.save_state(&"2026-12-23T04:26:40.000Z".into());
+    import_with_0_1_8(&mut lab, |m| {
+        let mut m = m.clone();
+        let prompt = m.role == "user" || m.role == "system";
+        m.role = "user".into();
+        m.at = None;
+        prompt.then_some(m)
+    }, false);
+    assert_eq!(the_session(&lab.archive).5.len(), 3, "control");
+
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        let now = the_session(&lab.archive);
+        assert_eq!((now.2, now.3, now.4, now.5.len()), (2, Some(300), Some(2), 10));
+        assert_eq!(lab.archive.search("quillfern", &Default::default()).unwrap().len(), 1);
+        assert_eq!(lab.archive.search("zephyrwick", &Default::default()).unwrap().len(), 1);
+    }
+    // And it goes on from there.
+    kimi.save_state(&1_798_000_100_000_i64.into());
+    let more = lines[1].replace("quillfern", "marrowbine");
+    fs::write(kimi.log(), lines.concat() + &more).unwrap();
+    assert_eq!(lab.import(), [""; 0]);
+    assert_eq!(the_session(&lab.archive).5.len(), 11);
+}
+
+#[test]
+fn what_0_1_8_imported_of_kimi_stays_as_it_is() {
+    let mut lab = Lab::staged("kimi-code-cli");
+    import_with_0_1_8(&mut lab, |m| Some(m.clone()), true);
+    let before = the_session(&lab.archive);
+    assert_eq!((before.3, before.4, before.5.len()), (Some(19105), Some(311), 5), "control");
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        assert_eq!(the_session(&lab.archive), before);
+    }
+    let log = history_file(&lab, "wire.jsonl");
+    let more = r#"{"type":"context.append_message","message":{"role":"user","content":"marrowbine"}}"#;
+    fs::write(&log, fs::read_to_string(&log).unwrap() + more + "\n").unwrap();
+    assert_eq!(lab.import(), [""; 0]);
+    let after = the_session(&lab.archive);
+    assert_eq!((&after.5[..5], after.5.len()), (&before.5[..], 6));
+}
+
 /// The clock of the computer is set right, and back, while a session runs.
 #[test]
 fn a_clock_that_goes_back_does_not_refuse_a_session() {

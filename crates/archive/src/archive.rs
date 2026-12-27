@@ -414,11 +414,12 @@ impl Archive {
             new_generation = p.generation > old.generation;
             newer_reading = !replay && !new_generation && p.adapter_version != old.adapter_version;
             let shorter = p.checkpoint.offset < old.checkpoint.offset || p.checkpoint.records < old.checkpoint.records;
-            // Another importer can count the same file differently. Its smaller numbers are no sign of a
-            // truncation when the reading still has every accepted message.
+            // Another importer can count the same file differently, or tell by another file that the source is
+            // still the same. This is no sign of a truncation or a rotation when the reading still has every
+            // accepted message.
             if !new_generation
-                && (p.file_identity != old.file_identity
-                    || (shorter && !(newer_reading && holds_accepted(tx, &key, p.generation, &batch.sessions)?)))
+                && (p.file_identity != old.file_identity || shorter)
+                && !(newer_reading && holds_accepted(tx, &key, p.generation, &batch.sessions)?)
             {
                 return invalid("rotation or truncation requires a new observed generation");
             }
@@ -1739,7 +1740,8 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
 }
 /// Whether a reading has every message that was accepted from this source in this generation: in the same
 /// session, in the same order, by the same role, with every block. A newer importer can add blocks and
-/// messages, and it numbers them anew, so ids and numbers do not count. What it says about the session takes
+/// messages, and it numbers them anew, so ids and numbers do not count. It can also find that a note of the program
+/// was taken for words of the user. What it says about the session takes
 /// the place of the accepted details, so no token total may be lower and nothing that `keep_earlier` keeps may be gone.
 fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
     for new in sessions {
@@ -1777,7 +1779,8 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
         let mut new = new.messages.iter();
         old.iter().all(|o| {
             let old = Accepted::new(o);
-            new.any(|n| n.role == o.role && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
+            let role = |n: &Message| n.role == o.role || (o.role == "user" && n.role == "system");
+            new.any(|n| role(n) && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
         })
     }))
 }

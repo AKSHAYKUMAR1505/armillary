@@ -981,15 +981,15 @@ impl Importer {
                                 } else {
                                     let shorter = batch.source.checkpoint.offset < old.checkpoint.offset
                                         || batch.source.checkpoint.records < old.checkpoint.records;
-                                    // A newer reader can count the same file differently. When its reading still has
-                                    // every accepted message and token, smaller numbers do not mean a truncated file.
-                                    let rotated_or_truncated = batch.source.file_identity != old.file_identity
-                                        || (shorter
-                                            && !(batch.source.adapter_version != old.adapter_version
-                                                && self
-                                                    .archive
-                                                    .reading_holds_accepted(&key, old.generation, &batch.sessions)
-                                                    .map_err(|e| e.to_string())?));
+                                    // A newer reader can count the same file differently, or go by another file of
+                                    // the source. When its reading still has every accepted message and token, that
+                                    // does not mean a truncated or replaced file.
+                                    let rotated_or_truncated = (batch.source.file_identity != old.file_identity || shorter)
+                                        && !(batch.source.adapter_version != old.adapter_version
+                                            && self
+                                                .archive
+                                                .reading_holds_accepted(&key, old.generation, &batch.sessions)
+                                                .map_err(|e| e.to_string())?);
 
                                     if rotated_or_truncated {
                                         batch.source.generation = old.generation + 1;

@@ -14,7 +14,7 @@
         },
         "source_id": "kimi-sessions",
         "adapter_id": "kimi-code-cli",
-        "adapter_version": "1.1.0",
+        "adapter_version": "1.2.0",
         "source_path": "sessions/wd_my-api_1a2b3c4d5e6f/ses_7f3d9ab4-51c2-4e8a-9b6d-2c1f0a9d8e73/state.json",
         "file_identity": "synthetic:sessions/wd_my-api_1a2b3c4d5e6f/ses_7f3d9ab4-51c2-4e8a-9b6d-2c1f0a9d8e73/state.json",
         "generation": 1,
