@@ -107,7 +107,7 @@ describe("Almanac view", () => {
       await loaded();
       const figures = screen.getByRole("group", { name: "Summary" });
       await waitFor(() => expect(within(figures).getByText("sessions loaded")).toBeInTheDocument());
-      expect(within(figures).getByText("20,000")).toBeInTheDocument();
+      expect(within(figures).getByText((20000).toLocaleString(), { collapseWhitespace: false })).toBeInTheDocument();
     }, 60_000);
   });
 
@@ -724,7 +724,7 @@ describe("Almanac view", () => {
       expect(rendered.length).toBeLessThan(100);
       expect(rendered.length).toBeGreaterThan(0);
       const figures = screen.getByRole("group", { name: "Summary" });
-      expect(within(figures).getByText("10,000")).toBeInTheDocument();
+      expect(within(figures).getByText((10000).toLocaleString(), { collapseWhitespace: false })).toBeInTheDocument();
     });
 
     it("computes a variable-height window with spacers that sum to the total height", () => {
