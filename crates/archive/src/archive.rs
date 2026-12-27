@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod import_room;
 mod search_refresh;
 pub use search_refresh::ImportGuard;
 
@@ -97,7 +96,6 @@ pub struct ImportOutcome {
 pub struct Archive {
     conn: Mutex<Connection>,
     imports: AtomicUsize,
-    room: Mutex<Option<import_room::ImportRoom>>,
 }
 impl Archive {
     pub fn in_memory() -> Result<Self> {
@@ -141,7 +139,6 @@ impl Archive {
         }
         let reopened = Self::open_file(path, false)?;
         *guard = reopened.conn.into_inner().unwrap_or_else(|e| e.into_inner());
-        self.forget_room();
         Ok(())
     }
     /// Delete archive and reset (R2-REV-3): close the database file, delete it with its -wal,
@@ -167,7 +164,6 @@ impl Archive {
         }
         let fresh = Self::open(path)?;
         *guard = fresh.conn.into_inner().unwrap_or_else(|e| e.into_inner());
-        self.forget_room();
         Ok(())
     }
     fn init(mut conn: Connection) -> Result<Self> {
@@ -236,7 +232,6 @@ impl Archive {
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
-            room: Mutex::new(None),
         })
     }
     pub fn schema_version(&self) -> Result<u32> {
@@ -277,12 +272,9 @@ impl Archive {
         Ok(out)
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
-        let messages = batch.sessions.iter().map(|n| n.messages.len()).sum();
-        self.with_room(messages, |conn| Self::import_into(conn, batch))
-    }
-    fn import_into(conn: &mut Connection, batch: &ImportBatch) -> Result<ImportOutcome> {
         let key = batch.source.key();
-        let tx = writing(conn)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = writing(&mut conn)?;
         // An older version can write while this archive is open. Act on its notes
         // before this batch replaces the checkpoint and removes the note.
         if older_writer_seen(&tx)? {
@@ -323,7 +315,7 @@ impl Archive {
                 tx.commit()?;
             } else {
                 drop(tx);
-                diagnostic(conn, &batch.source.adapter_id, &rejected)?;
+                diagnostic(&conn, &batch.source.adapter_id, &rejected)?;
             }
         } else {
             if ask_again {

@@ -9,6 +9,14 @@ use std::time::Duration;
 const PAGE: u32 = 128;
 const MAX_WRITES: usize = 8;
 const MAX_BYTES: usize = 64 * 1024;
+/// SQLite copies its log into the archive when a commit leaves this many pages in it.
+const LOG_PAGES: i64 = 1000;
+/// While an import runs: a page cache of 32 MB instead of 2, because message ids are spread over their whole index,
+/// and a log of 64 MB, because an import writes the same pages many times. Usually the copying is also what syncs
+/// the log, so with a longer one every commit has to be synced. SQLite does that inside the commit, no matter what
+/// another copy of the app writes. If a step fails the later ones are left out, and what is set then is safe too.
+const IMPORTING: &str = "PRAGMA cache_size=-32768; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=16000";
+const USUAL: &str = "PRAGMA wal_autocheckpoint=1000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2000";
 
 /// Includes time waiting for the archive connection, not just time inside SQLite.
 #[must_use]
@@ -16,16 +24,27 @@ pub struct ImportGuard(Arc<Archive>);
 
 impl Drop for ImportGuard {
     fn drop(&mut self) {
-        if self.0.imports.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.end_room();
-        }
+        self.0.imports.fetch_sub(1, Ordering::SeqCst);
+        self.0.set_room();
     }
 }
 
 impl Archive {
     pub fn prioritize_import(self: &Arc<Self>) -> ImportGuard {
         self.imports.fetch_add(1, Ordering::SeqCst);
+        self.set_room();
         ImportGuard(self.clone())
+    }
+
+    /// Sets what fits the number of imports. Without it an import is only slower.
+    fn set_room(&self) {
+        let Ok(conn) = self.conn.lock() else { return };
+        // Counted under the lock, so that the last guard to come or go decides.
+        if self.imports.load(Ordering::SeqCst) != 0 {
+            let _ = conn.execute_batch(IMPORTING);
+        } else if conn.execute_batch(USUAL).is_ok() && log_pages(&conn).is_ok_and(|(log, _)| log >= LOG_PAGES) {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+        }
     }
 
     /// Stop and join this worker before replacing the file. Unpark it on stop
@@ -123,6 +142,11 @@ enum Step {
 struct Page {
     last: i64,
     rows: Vec<(i64, Option<String>)>,
+}
+
+/// Pages in the log, and how many of them are in the archive.
+fn log_pages(db: &Connection) -> rusqlite::Result<(i64, i64)> {
+    db.query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| Ok((r.get(1)?, r.get(2)?)))
 }
 
 fn data_version(db: &Connection) -> rusqlite::Result<i64> {
@@ -303,6 +327,61 @@ fn prepare_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_longer_log_comes_only_with_a_sync_of_every_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let a = Arc::new(Archive::open(&path).unwrap());
+        let settings = || {
+            let conn = a.conn.lock().unwrap();
+            ["wal_autocheckpoint", "synchronous", "cache_size"]
+                .map(|name| conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)).unwrap())
+        };
+        // 2 is FULL and 1 is NORMAL, which leaves the sync to the copying of the log.
+        let (usual, importing) = ([LOG_PAGES, 1, -2000], [16000, 2, -32768]);
+        assert_eq!(settings(), usual);
+
+        let (first, second) = (a.prioritize_import(), a.prioritize_import());
+        let mut batch = crate::ImportBatch {
+            source: crate::SourceProvenance {
+                store: crate::StoreIdentity::new("test", "fixture://test", "p"),
+                source_id: "s".into(),
+                adapter_id: "test".into(),
+                adapter_version: "1".into(),
+                source_path: "a".into(),
+                file_identity: "f".into(),
+                generation: 1,
+                checkpoint: crate::Checkpoint { revision: 1, offset: 0, records: 0, digest: "0".repeat(64) },
+            },
+            mode: crate::ImportMode::Snapshot,
+            read_status: crate::ReadStatus::Complete,
+            sessions: vec![],
+            diagnostics: vec![],
+            live_updates: vec![],
+        };
+        a.import_batch(&batch).unwrap();
+        assert_eq!(settings(), importing);
+        batch.source.generation = 0;
+        a.import_batch(&batch).unwrap_err();
+        assert_eq!(settings(), importing, "after an error");
+        drop(first);
+        assert_eq!(settings(), importing, "another import still runs");
+
+        let log = || log_pages(&a.conn.lock().unwrap()).unwrap();
+        a.conn.lock().unwrap().execute_batch("CREATE TABLE filler AS SELECT zeroblob(6000000) AS x").unwrap();
+        assert!(log().0 > LOG_PAGES && log().1 == 0, "{:?}", log());
+        drop(second);
+        assert_eq!(settings(), usual);
+        assert_eq!(log().0, log().1, "the import leaves no long log");
+
+        // Deleting the archive opens another connection.
+        let import = a.prioritize_import();
+        a.reset_to_empty(&path).unwrap();
+        assert_eq!(settings(), usual);
+        drop(import);
+        assert_eq!(settings(), usual);
+    }
 
     #[test]
     fn consecutive_hits_read_one_payload_until_another_writer_commits() {
