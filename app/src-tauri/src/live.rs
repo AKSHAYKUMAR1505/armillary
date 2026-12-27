@@ -238,6 +238,7 @@ impl LiveDetector {
         let mut next_tracker = HashMap::new();
         let mut next_claims = HashMap::new();
         let mut seen_sessions = HashMap::new();
+        let mut stores = crate::importer::StoreFinder::default();
         // A process is evidence for at most one session across all agents.
         let mut claimed_pids: HashSet<u32> = HashSet::new();
 
@@ -269,6 +270,7 @@ impl LiveDetector {
                     &file_path,
                     &native_id,
                     Some(&self.config.history_roots),
+                    &mut stores,
                 );
                 let project_root = header_info.cwd;
 
@@ -721,8 +723,9 @@ fn contract_session_id(
     file_path: &Path,
     native_id: &str,
     history_roots: Option<&HashMap<String, PathBuf>>,
+    stores: &mut crate::importer::StoreFinder,
 ) -> String {
-    let store = crate::importer::resolve_store_for_file(&agent.agent_id, file_path, history_roots);
+    let store = stores.resolve(&agent.agent_id, file_path, history_roots);
     let is_path_fallback = native_id == file_path.to_string_lossy();
     let relative = file_path
         .strip_prefix(&store.canonical_root)
@@ -2218,7 +2221,7 @@ mod tests {
             .find(|a| a.agent_id == "claude-code")
             .unwrap()
             .clone();
-        contract_session_id(&agent, path, native_id, Some(&detector.config.history_roots))
+        contract_session_id(&agent, path, native_id, Some(&detector.config.history_roots), &mut Default::default())
     }
 
     fn ms(t: SystemTime) -> i64 {
@@ -2531,6 +2534,35 @@ mod tests {
         let list = detector.scan(ms(next));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].session_id, expected_session_id(&detector, &outer, "outer"));
+    }
+
+    #[test]
+    fn a_scan_of_many_transcripts_looks_for_the_agents_once() {
+        let home = crate::archive_api::testkit::tmp();
+        let projects = home.path().join(".claude/projects");
+        let mut detector = LiveDetector::new(LiveDetectorConfig::default(), Box::new(FakeProcessScanner::new(vec![])));
+        // Only the invented home, never the real one.
+        detector.known_agents.retain(|a| a.agent_id == "claude-code");
+        detector.known_agents[0].history_patterns = vec![projects.join("*/*.jsonl").to_string_lossy().into_owned()];
+        let now = SystemTime::now();
+        let mut expected = Vec::new();
+        for n in 0..30 {
+            let dir = projects.join(format!("p{}", n % 3));
+            fs::create_dir_all(&dir).unwrap();
+            // Old transcripts are read too, although only the recent ones are shown.
+            let age = Duration::from_secs(if n < 5 { 60 } else { 86_400 * n });
+            let id = format!("s{n}");
+            let file = write_claude_session(&dir, &format!("{id}.jsonl"), &id, "/proj", false, now - age);
+            if n < 5 {
+                expected.push(expected_session_id(&detector, &file, &id));
+            }
+        }
+        crate::importer::DISCOVERIES.with(|n| n.set(0));
+        let mut shown: Vec<_> = detector.scan(ms(now)).into_iter().map(|l| l.session_id).collect();
+        shown.sort();
+        expected.sort();
+        assert_eq!(shown, expected);
+        assert_eq!(crate::importer::DISCOVERIES.with(|n| n.get()), 1);
     }
 
     #[test]

@@ -32,6 +32,12 @@ pub const BUILTIN_ADAPTER_TOMLS: &[(&str, &str)] = &[
     ),
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread looked for the agents.
+    pub static DISCOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One adapter plus the machine data folders it should read.
 #[derive(Debug, Clone)]
 pub struct ImportTarget {
@@ -103,6 +109,8 @@ pub fn builtin_adapters() -> Vec<AdapterDef> {
 /// Find every built-in adapter that is installed on this machine, with its
 /// existing data folders. Reads only what adapter specs declare, never writes.
 pub fn discover_targets(env: &dyn Environment, fs: &dyn FileSystem) -> Vec<ImportTarget> {
+    #[cfg(test)]
+    DISCOVERIES.with(|n| n.set(n.get() + 1));
     let canonical = CanonicalHomeEnvironment { base: env };
     let env: &dyn Environment = &canonical;
     let mut targets = Vec::new();
@@ -305,94 +313,103 @@ fn infer_home_from_file_path(file: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the canonical store identity for a given session file belonging to an agent.
-/// Looks up the discovered canonical data folder for the agent (matching against `file_path`),
-/// falling back to custom roots or the containing directory, and calls `store_identity`.
-pub fn resolve_store_for_file(
-    agent_id: &str,
-    file_path: &Path,
-    custom_roots: Option<&HashMap<String, PathBuf>>,
-) -> armillary_model::StoreIdentity {
-    let adapter = builtin_adapters()
-        .into_iter()
-        .find(|a| a.id == agent_id)
-        .unwrap_or_else(|| {
-            orrery_adapters::AdapterDef {
-                id: agent_id.to_string(),
-                name: agent_id.to_string(),
-                vendor: "Unknown".into(),
-                family: "Other".into(),
-                kind: "cli".into(),
-                adapter_version: "1.0.0".into(),
-                store_namespace: None,
-                homepage: None,
-                docs_url: None,
-                coverage: None,
-                detection: Default::default(),
-                history_sources: vec![],
-            }
+/// Finds the stores of session files. One finder serves one pass over many files: reading the catalogue
+/// and looking for the agents takes far longer than a file, and the answer is the same within the pass.
+#[derive(Default)]
+pub struct StoreFinder {
+    adapters: HashMap<String, AdapterDef>,
+    /// The targets under each home, `None` for the home of this process.
+    targets: HashMap<Option<PathBuf>, Vec<ImportTarget>>,
+}
+
+impl StoreFinder {
+    /// Resolve the canonical store identity for a given session file belonging to an agent.
+    /// Looks up the discovered canonical data folder for the agent (matching against `file_path`),
+    /// falling back to custom roots or the containing directory, and calls `store_identity`.
+    pub fn resolve(
+        &mut self,
+        agent_id: &str,
+        file_path: &Path,
+        custom_roots: Option<&HashMap<String, PathBuf>>,
+    ) -> armillary_model::StoreIdentity {
+        let adapter: &AdapterDef = self.adapters.entry(agent_id.to_string()).or_insert_with(|| {
+            orrery_adapters::get_builtin_adapter(agent_id).unwrap_or_else(|| {
+                orrery_adapters::AdapterDef {
+                    id: agent_id.to_string(),
+                    name: agent_id.to_string(),
+                    vendor: "Unknown".into(),
+                    family: "Other".into(),
+                    kind: "cli".into(),
+                    adapter_version: "1.0.0".into(),
+                    store_namespace: None,
+                    homepage: None,
+                    docs_url: None,
+                    coverage: None,
+                    detection: Default::default(),
+                    history_sources: vec![],
+                }
+            })
         });
 
-    let canonical_file = file_path.canonicalize().unwrap_or_else(|_| file_path.to_path_buf());
+        let canonical_file = file_path.canonicalize().unwrap_or_else(|_| file_path.to_path_buf());
 
-    // 1. Check custom roots (e.g. from test config or explicit history roots)
-    if let Some(roots) = custom_roots {
-        if let Some(custom_root) = roots.get(agent_id) {
-            let can_custom = custom_root.canonicalize().unwrap_or_else(|_| custom_root.clone());
-            if canonical_file.starts_with(&can_custom) {
-                if agent_id == "claude-code"
-                    && can_custom.join("projects").exists()
-                    && canonical_file.starts_with(&can_custom.join("projects"))
-                {
-                    return store_identity(&adapter, &can_custom.join("projects"));
+        // 1. Check custom roots (e.g. from test config or explicit history roots)
+        if let Some(roots) = custom_roots {
+            if let Some(custom_root) = roots.get(agent_id) {
+                let can_custom = custom_root.canonicalize().unwrap_or_else(|_| custom_root.clone());
+                if canonical_file.starts_with(&can_custom) {
+                    if agent_id == "claude-code"
+                        && can_custom.join("projects").exists()
+                        && canonical_file.starts_with(&can_custom.join("projects"))
+                    {
+                        return store_identity(adapter, &can_custom.join("projects"));
+                    }
+                    if agent_id == "codex-cli"
+                        && can_custom.join("sessions").exists()
+                        && canonical_file.starts_with(&can_custom.join("sessions"))
+                    {
+                        return store_identity(adapter, &can_custom.join("sessions"));
+                    }
+                    return store_identity(adapter, &can_custom);
                 }
-                if agent_id == "codex-cli"
-                    && can_custom.join("sessions").exists()
-                    && canonical_file.starts_with(&can_custom.join("sessions"))
-                {
-                    return store_identity(&adapter, &can_custom.join("sessions"));
-                }
-                return store_identity(&adapter, &can_custom);
             }
         }
-    }
 
-    // 2. Discover targets using system environment and inferring home if file is in a temp/scoped home
-    let sys_env = orrery_adapters::env::SystemEnvironment;
-    let fs = orrery_adapters::env::SystemFileSystem;
-
-    let env_to_use: Box<dyn Environment> = if let Some(inferred_home) = infer_home_from_file_path(&canonical_file) {
-        Box::new(ScopedEnvironment { base: &sys_env, home: inferred_home })
-    } else {
-        Box::new(sys_env)
-    };
-
-    let targets = discover_targets(env_to_use.as_ref(), &fs);
-    if let Some(target) = targets.iter().find(|t| t.adapter.id == agent_id) {
-        for dir in &target.data_dirs {
-            let can_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            if canonical_file.starts_with(&can_dir) {
-                return store_identity(&adapter, &can_dir);
+        // 2. Discover targets using system environment and inferring home if file is in a temp/scoped home
+        let targets = self.targets.entry(infer_home_from_file_path(&canonical_file)).or_insert_with_key(|home| {
+            let sys_env = orrery_adapters::env::SystemEnvironment;
+            let fs = orrery_adapters::env::SystemFileSystem;
+            match home {
+                Some(home) => discover_targets(&ScopedEnvironment { base: &sys_env, home: home.clone() }, &fs),
+                None => discover_targets(&sys_env, &fs),
+            }
+        });
+        if let Some(target) = targets.iter().find(|t| t.adapter.id == agent_id) {
+            for dir in &target.data_dirs {
+                let can_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                if canonical_file.starts_with(&can_dir) {
+                    return store_identity(adapter, &can_dir);
+                }
             }
         }
-    }
 
-    // 3. Known relative folder heuristics for reference adapters (claude-code: projects, codex-cli: sessions)
-    let mut curr = canonical_file.parent();
-    while let Some(parent) = curr {
-        let name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if (agent_id == "claude-code" && name == "projects")
-            || (agent_id == "codex-cli" && name == "sessions")
-            || (agent_id == "antigravity-cli" && (name == "antigravity-cli" || name == ".gemini"))
-        {
-            return store_identity(&adapter, parent);
+        // 3. Known relative folder heuristics for reference adapters (claude-code: projects, codex-cli: sessions)
+        let mut curr = canonical_file.parent();
+        while let Some(parent) = curr {
+            let name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if (agent_id == "claude-code" && name == "projects")
+                || (agent_id == "codex-cli" && name == "sessions")
+                || (agent_id == "antigravity-cli" && (name == "antigravity-cli" || name == ".gemini"))
+            {
+                return store_identity(adapter, parent);
+            }
+            curr = parent.parent();
         }
-        curr = parent.parent();
-    }
 
-    // 4. Fallback to file's immediate parent directory
-    let fallback_dir = canonical_file.parent().unwrap_or(&canonical_file);
-    store_identity(&adapter, fallback_dir)
+        // 4. Fallback to file's immediate parent directory
+        let fallback_dir = canonical_file.parent().unwrap_or(&canonical_file);
+        store_identity(adapter, fallback_dir)
+    }
 }
 
 /// Whether an observed batch deserves a "progress" event. `last` is the (known, imported) pair
