@@ -975,3 +975,37 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
          UPDATE search_rows SET text_version=1;");
     check(); // A build that indexed JSON string arguments before decoding them.
 }
+
+/// An import gets a bigger cache and a longer log. What it stores is the same.
+#[test]
+fn an_import_with_more_room_stores_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = |guarded: bool| {
+        let path = dir.path().join(format!("{guarded}.db"));
+        let a = std::sync::Arc::new(Archive::open(&path).unwrap());
+        let guard = guarded.then(|| a.prioritize_import());
+        a.register_agent(&agent("test")).unwrap();
+        for profile in ["p", "q", "r"] {
+            a.import_batch(&batch(300, 1, profile)).unwrap();
+            a.import_batch(&batch(700, 2, profile)).unwrap();
+            let mut bad = batch(300, 3, profile);
+            bad.sessions[0].messages[5].id = "wrong".into();
+            assert!(a.import_batch(&bad).is_err());
+        }
+        assert_eq!(a.projects_of_agent("test").unwrap().len(), 1);
+        assert!(a.projects_of_agent("nobody").unwrap().is_empty());
+        drop(guard);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        ["sources", "sessions", "source_sessions", "messages", "search_rows", "search_index", "import_diagnostics", "read_again"].map(|table| {
+            let mut s = db.prepare(&format!("SELECT rowid,* FROM {table} ORDER BY rowid")).unwrap();
+            let n = s.column_count();
+            s.query_map([], |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>())
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        })
+    };
+    let (with, without) = (rows(true), rows(false));
+    assert!(with[3].len() == 2100 && with[5].len() >= 2100);
+    assert!(with == without);
+}

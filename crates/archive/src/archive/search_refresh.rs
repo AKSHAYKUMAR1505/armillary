@@ -16,7 +16,9 @@ pub struct ImportGuard(Arc<Archive>);
 
 impl Drop for ImportGuard {
     fn drop(&mut self) {
-        self.0.imports.fetch_sub(1, Ordering::SeqCst);
+        if self.0.imports.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.end_room();
+        }
     }
 }
 
