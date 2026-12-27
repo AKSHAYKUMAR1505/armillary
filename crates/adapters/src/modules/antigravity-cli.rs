@@ -40,7 +40,7 @@ pub fn process(
     // 1. history.jsonl: the first prompt of a conversation has its start and gives it its title
     let mut history: HashMap<String, HistoryEntry> = HashMap::new();
     if let Ok(history_bytes) = boundary.read(&root.join("history.jsonl")) {
-        for line in String::from_utf8_lossy(&history_bytes.bytes).lines() {
+        for line in String::from_utf8_lossy(crate::readers::without_utf8_bom(&history_bytes.bytes)).lines() {
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };

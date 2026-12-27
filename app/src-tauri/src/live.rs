@@ -763,6 +763,14 @@ struct CodexPayloadHeader {
     cwd: Option<String>,
 }
 
+fn history_reader(file: fs::File) -> BufReader<fs::File> {
+    let mut reader = BufReader::new(file);
+    if reader.fill_buf().is_ok_and(|bytes| bytes.starts_with(b"\xef\xbb\xbf")) {
+        reader.consume(3);
+    }
+    reader
+}
+
 fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
     if orrery_adapters::credentials::is_credential_file(file_path) {
         return SessionHeader::default();
@@ -773,7 +781,7 @@ fn parse_session_header(agent_id: &str, file_path: &Path) -> SessionHeader {
         None => return SessionHeader::default(),
     };
 
-    let reader = BufReader::new(file);
+    let reader = history_reader(file);
     let mut header = SessionHeader::default();
 
     for line in reader.lines().map_while(Result::ok).take(20) {
@@ -935,7 +943,8 @@ pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
     use std::io::Read;
     file.read_exact(&mut buf).ok()?;
 
-    let text = String::from_utf8_lossy(&buf);
+    let tail = if file_len == read_size { orrery_adapters::readers::without_utf8_bom(&buf) } else { &buf };
+    let text = String::from_utf8_lossy(tail);
     let mut lines = text
         .lines()
         .map(|l| l.trim())
@@ -944,7 +953,7 @@ pub fn read_last_non_empty_line(path: &Path) -> Option<String> {
 
     if file_len > read_size && lines.len() <= 1 {
         file.seek(SeekFrom::Start(0)).ok()?;
-        let reader = BufReader::new(file);
+        let reader = history_reader(file);
         let mut all_lines = Vec::new();
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
@@ -963,7 +972,7 @@ pub fn read_first_non_empty_line(path: &Path) -> Option<String> {
         return None;
     }
     let file = open_history_file(path)?;
-    let reader = BufReader::new(file);
+    let reader = history_reader(file);
     for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
@@ -1241,6 +1250,16 @@ mod tests {
         assert_eq!(list[0].state, LiveState::Done);
         assert!(list[0].process.is_none());
         assert_eq!(list[0].confidence, Confidence::Medium);
+    }
+
+    #[test]
+    fn a_utf8_bom_does_not_hide_the_live_session_or_its_wait() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let record = r#"{"type":"permission_prompt","sessionId":"s","cwd":"/app"}"#;
+        fs::write(&file, format!("\u{feff}{record}\r\n")).unwrap();
+        assert_eq!(parse_session_header("claude-code", &file).session_id.as_deref(), Some("s"));
+        assert!(is_waiting_record("claude-code", &file));
     }
 
     #[test]

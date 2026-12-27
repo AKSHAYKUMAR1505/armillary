@@ -105,7 +105,7 @@ pub fn process(
                 },
             };
 
-            if let Ok(state_doc) = serde_json::from_slice::<Value>(&source_bytes.bytes) {
+            if let Ok(state_doc) = crate::readers::json::parse_json(&source_bytes.bytes) {
                 let wire_content = match wire.map(|b| parse_jsonl(&b.bytes[..])).transpose() {
                     Ok(records) => records,
                     Err(e) => {

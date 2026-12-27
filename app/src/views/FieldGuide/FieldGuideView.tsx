@@ -209,12 +209,23 @@ function errorText(err: unknown): string {
 /** The diagnostics about history files that this view shows; their messages are plain words. */
 const FILE_NOTICES = ["limit", "damaged_line", "left_out", "conflict"];
 
-/** The file notices the archive has now, newest last, at most five; null when the core has no list. */
-async function keptNotices(): Promise<string[] | null> {
+/** Keep the newest notice of each kind in the short list, then fill it with recent files. */
+async function keptNotices() {
   const items = await importDiagnostics(null);
   if (!Array.isArray(items)) return null;
-  const texts = items.filter((d) => d && FILE_NOTICES.includes(d.code)).map((d) => d.message);
-  return [...new Set(texts)].slice(0, 5).reverse();
+  const notices = items.filter((d) => d && FILE_NOTICES.includes(d.code));
+  const texts = [...new Set(notices.map((d) => d.message))];
+  const selected = new Set<string>();
+  for (const code of FILE_NOTICES) {
+    const latest = notices.find((d) => d.code === code);
+    if (latest) selected.add(latest.message);
+  }
+  for (const text of texts) {
+    if (selected.size >= 5) break;
+    selected.add(text);
+  }
+  const all = texts.reverse();
+  return { all, brief: all.filter((text) => selected.has(text)) };
 }
 
 export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents }) => {
@@ -232,8 +243,8 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
   const [importFraction, setImportFraction] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  // File notices from the latest import, newest last, at most five.
-  const [fileNotices, setFileNotices] = useState<string[]>([]);
+  const [fileNotices, setFileNotices] = useState<{ all: string[]; brief: string[] }>({ all: [], brief: [] });
+  const [showAllNotices, setShowAllNotices] = useState(false);
   const noticeRequest = useRef(0);
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
@@ -578,7 +589,14 @@ export const FieldGuideView: React.FC<FieldGuideViewProps> = ({ initialAgents })
           </Mark>
         </p>
       )}
-      {fileNotices.map((note) => (
+      {fileNotices.all.length > fileNotices.brief.length && (
+        <div>
+          <Button size="sm" variant="ghost" aria-expanded={showAllNotices} onClick={() => setShowAllNotices(!showAllNotices)}>
+            {showAllNotices ? "Show fewer file notices" : `Show all ${fileNotices.all.length} file notices`}
+          </Button>
+        </div>
+      )}
+      {(showAllNotices ? fileNotices.all : fileNotices.brief).map((note) => (
         <p key={note} role="status" className="fg-notice">
           <Mark tone="gilt" shape="diamond">
             {note}

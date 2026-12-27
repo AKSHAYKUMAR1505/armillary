@@ -30,6 +30,7 @@ pub fn parse_batches(
     root: &Path,
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     let mut batches = Vec::new();
+    // The archive compares transcript copies of the same layout. Database summaries are redundant.
     let mut seen_ids = HashSet::new();
 
     // 1. Scan for session directories: sessions/<session-id>/
@@ -65,14 +66,17 @@ pub fn parse_batches(
                         path,
                         &messages_path,
                     ) {
-                        if seen_ids.insert(batch.sessions[0].session.id.clone()) {
-                            batches.push(batch);
-                        }
+                        seen_ids.insert(batch.sessions[0].session.id.clone());
+                        batches.push(batch);
                     }
                 }
             }
         }
     }
+
+    // Cline continues an old task as a session with the same id and rewritten messages.
+    // The task folder it leaves behind is not a second copy.
+    let continued_ids = seen_ids.clone();
 
     // 2. Scan for VS Code extension tasks: tasks/<taskId>/
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
@@ -97,7 +101,8 @@ pub fn parse_batches(
                 &api_path,
                 &meta_path,
             ) {
-                if seen_ids.insert(batch.sessions[0].session.id.clone()) {
+                if !continued_ids.contains(&batch.sessions[0].session.id) {
+                    seen_ids.insert(batch.sessions[0].session.id.clone());
                     batches.push(batch);
                 }
             }
@@ -133,7 +138,7 @@ pub fn parse_batches(
 
     batches.sort_by(|a, b| {
         let key = |x: &ImportBatch| x.sessions.first().map(|s| s.session.id.clone()).unwrap_or_else(|| x.source.key());
-        key(a).cmp(&key(b))
+        key(a).cmp(&key(b)).then_with(|| a.source.source_path.cmp(&b.source.source_path))
     });
     Ok(batches)
 }

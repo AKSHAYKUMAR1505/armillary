@@ -42,7 +42,8 @@ pub fn parse_jsonl(reader: impl Read) -> Result<Vec<Value>, ReaderError> {
         if !records.is_empty() && is_cut_off(&bytes) {
             break;
         }
-        let line = std::str::from_utf8(&bytes)
+        let line = if line_number == 0 { super::without_utf8_bom(&bytes) } else { &bytes };
+        let line = std::str::from_utf8(line)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
