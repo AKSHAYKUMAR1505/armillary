@@ -231,3 +231,16 @@ fn only_an_archived_session_is_over() {
     assert_eq!(read_with(json!({"archived": true, "archivedAt": 7})), ("completed".into(), Some(7), over.clone()));
     assert_eq!(read_with(json!({"archived": true})), ("completed".into(), None, over));
 }
+
+/// `{...parsed, createdAt, updatedAt, title, forkedFrom}` in the older engine: the id stays the one of the first session.
+#[test]
+fn a_fork_with_the_id_of_its_origin_goes_by_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = json!({"id": "session_a", "version": 2, "createdAt": 1, "updatedAt": 2});
+    let wire = [message(1, json!({"kind": "user"}), "go")];
+    write_session(dir.path(), "session_a", &state, &wire);
+    state["forkedFrom"] = "session_a".into();
+    write_session(dir.path(), "session_b", &state, &wire);
+    let ids: Vec<_> = read(dir.path()).into_iter().map(|b| b.sessions[0].session.native_id.clone().unwrap()).collect();
+    assert_eq!(ids, ["session_b", "session_a"], "the fork first, see drop_fork_under_another_id in the archive");
+}

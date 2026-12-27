@@ -29,6 +29,7 @@ use crate::model::{
 use super::{completion_from_native, shared::{extract_files_from_value, parse_timestamp_val}};
 use crate::readers::jsonl::{parse_jsonl, ReaderError};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -42,6 +43,7 @@ pub fn process(
     root: &Path,
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     let mut batches = Vec::new();
+    let mut forks = BTreeSet::new();
 
     for entry in WalkDir::new(root).follow_links(false).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
@@ -137,11 +139,18 @@ pub fn process(
                 }
             };
 
+            let own = state_doc.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+            let folder = folder.and_then(|name| name.to_str());
+            // The older engine copies state.json into a fork as it is, also the id of the session it came from.
+            let forked = state_doc.get("forkedFrom").is_some_and(|from| !from.is_null());
             // Without an id in it, only the log beside it says that the file is about a session.
-            let folder = folder.and_then(|name| name.to_str()).filter(|_| wire_content.is_some());
-            let Some(id) = state_doc.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).or(folder) else {
+            let id = if forked { folder.or(own) } else { own.or(folder.filter(|_| wire_content.is_some())) };
+            let Some(id) = id else {
                 continue;
             };
+            if forked {
+                forks.insert(relative);
+            }
             let session = parse_kimi_session(adapter, &provenance, id, &state_doc, wire_content.as_deref().unwrap_or(&[]));
             batches.push(ImportBatch {
                 source: provenance,
@@ -155,7 +164,9 @@ pub fn process(
     }
 
     if !batches.is_empty() {
-        batches.sort_by(|a, b| a.source.source_path.cmp(&b.source.source_path));
+        // Up to 0.1.8 a fork could be stored under the id of the session it came from. It gives that id up when it
+        // is imported, so it comes before that session.
+        batches.sort_by_cached_key(|b| (!forks.contains(&b.source.source_path), b.source.source_path.clone()));
         return Ok(batches);
     }
 

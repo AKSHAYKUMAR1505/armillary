@@ -1316,6 +1316,163 @@ fn what_0_1_8_imported_of_kimi_stays_but_for_the_end() {
     }
 }
 
+/// The parent and what Kimi Code's older engine wrote for its fork (writeForkedState): the parent's state.json with
+/// other times and a title, so with the parent's `id`, and a copy of the log.
+struct KimiFork {
+    lab: Lab,
+    parent: &'static str,
+    fork: &'static str,
+}
+impl KimiFork {
+    /// Session folders have random names, so either can be read first.
+    fn both_orders() -> impl Iterator<Item = Self> {
+        [("session_aaaaaaaa", "session_bbbbbbbb"), ("session_bbbbbbbb", "session_aaaaaaaa")].into_iter()
+            .map(|(parent, fork)| Self { lab: Lab::empty("kimi-code-cli"), parent, fork })
+    }
+    fn save(&self, name: &str, words: &[&str]) {
+        let dir = self.lab.home.join(".kimi-code/sessions/wd_app_0a1b2c3d4e5f").join(name);
+        fs::create_dir_all(dir.join("agents/main")).unwrap();
+        let mut state = serde_json::json!({"id": self.parent, "version": 2, "cwd": "/work/app", "createdAt": 1_798_000_000_000_i64,
+            "updatedAt": 1_798_000_000_009_i64, "title": "Parent"});
+        if name == self.fork {
+            state["createdAt"] = "2026-12-24T10:00:00.000Z".into();
+            state["updatedAt"] = "2026-12-24T10:00:00.000Z".into();
+            state["title"] = "Fork: Parent".into();
+            state["forkedFrom"] = self.parent.into();
+        }
+        KimiSession::replace(&dir.join("state.json"), &state.to_string());
+        // Prompts and replies in turn.
+        let line = |(i, text): (usize, &&str)| {
+            let at = 1_798_000_000_000_i64 + i as i64;
+            let part = serde_json::json!({"type": "text", "text": text});
+            let line = if i % 2 == 0 {
+                serde_json::json!({"type": "context.append_message", "time": at, "message": {"role": "user", "content": [part], "origin": {"kind": "user"}}})
+            } else {
+                serde_json::json!({"type": "context.append_loop_event", "time": at, "event": {"type": "content.part", "part": part}})
+            };
+            format!("{line}\n")
+        };
+        KimiSession::replace(&dir.join("agents/main/wire.jsonl"), &words.iter().enumerate().map(line).collect::<String>());
+    }
+    /// Id, title and words of each session.
+    fn sessions(&self) -> Vec<(String, String, Vec<String>)> {
+        let page = self.lab.archive.sessions_query(&SessionFilter::default()).unwrap();
+        let mut found: Vec<_> = page.items.into_iter()
+            .map(|s| {
+                let blocks = self.lab.archive.session_messages(&s.id).unwrap().into_iter().flat_map(|m| m.blocks);
+                let words = blocks.map(|b| match b {
+                    armillary_model::ContentBlock::Text { text } => text,
+                    other => panic!("{other:?}"),
+                });
+                (s.native_id.unwrap(), s.title.unwrap(), words.collect())
+            })
+            .collect();
+        found.sort_by_key(|s| s.0 == self.fork);
+        found
+    }
+    /// The parent and the fork, once each, now and at the next import, and nothing refused.
+    fn import_both(&self, parent: &[&str], fork: &[&str]) {
+        let expected = [(self.parent, "Parent", parent), (self.fork, "Fork: Parent", fork)]
+            .map(|(id, title, words)| (id.to_string(), title.to_string(), words.iter().map(|w| w.to_string()).collect::<Vec<_>>()));
+        for _ in 0..2 {
+            assert_eq!(self.lab.import(), [""; 0], "parent {}", self.parent);
+            assert_eq!(self.sessions(), expected, "parent {}", self.parent);
+        }
+        for word in ["alphaquestion", "onlyparent", "onlyfork"] {
+            let has = |words: &[&str]| usize::from(words.contains(&word));
+            assert_eq!(self.lab.archive.search(word, &Default::default()).unwrap().len(), has(parent) + has(fork), "{word}");
+        }
+    }
+    /// The archive of 0.1.8 with the sessions of these folders, each under the parent's id, in this order.
+    fn as_0_1_8_stored(&mut self, folders: &[&str]) {
+        self.lab.import();
+        let page = self.lab.archive.sessions_query(&SessionFilter::default()).unwrap();
+        let batches: Vec<_> = folders.iter()
+            .map(|name| {
+                let mut s = page.items.iter().find(|s| s.native_id.as_deref() == Some(name)).unwrap().clone();
+                let mut batch = as_0_1_8_read_it(&self.lab.archive, s.clone(), prompts_of_0_1_8, false);
+                let id = armillary_model::stable_session_id(&s.provenance.store.id, self.parent);
+                s = batch.sessions[0].session.clone();
+                s.id.clone_from(&id);
+                s.native_id = Some(self.parent.into());
+                batch.sessions[0].session = s;
+                for m in &mut batch.sessions[0].messages {
+                    m.session_id.clone_from(&id);
+                    m.id = armillary_model::normalized_message_id(&id, None, &batch.source.key(), 1, m.seq);
+                }
+                batch
+            })
+            .collect();
+        self.lab.archive = archive_of_0_1_8(&self.lab, &batches);
+        assert_eq!(self.sessions().len(), 1, "control");
+    }
+}
+
+const BEFORE: [&str; 2] = ["alphaquestion", "alphaanswer"];
+const PARENT: [&str; 4] = ["alphaquestion", "alphaanswer", "onlyparent", "parentreply"];
+const FORK: [&str; 4] = ["alphaquestion", "alphaanswer", "onlyfork", "forkreply"];
+
+#[test]
+fn a_kimi_fork_and_its_parent_are_two_sessions() {
+    for (parent, fork) in [(&PARENT[..], &FORK[..]), (&BEFORE, &FORK), (&PARENT, &BEFORE), (&BEFORE, &BEFORE)] {
+        for imported_before in [true, false] {
+            for k in KimiFork::both_orders() {
+                k.save(k.parent, &BEFORE);
+                if imported_before {
+                    assert_eq!(k.lab.import(), [""; 0]);
+                }
+                k.save(k.fork, fork);
+                k.save(k.parent, parent);
+                k.import_both(parent, fork);
+            }
+        }
+    }
+}
+
+/// 0.1.8 refused the parent and stored the fork, under the parent's id.
+#[test]
+fn a_kimi_fork_that_0_1_8_stored_as_its_parent_gets_its_own_id() {
+    let grown = ["alphaquestion", "alphaanswer", "onlyfork", "forkreply", "more", "morereply"];
+    for now in [&FORK[..], &grown] {
+        for mut k in KimiFork::both_orders() {
+            k.save(k.parent, &PARENT);
+            k.save(k.fork, &FORK);
+            k.as_0_1_8_stored(&[k.fork]);
+            k.save(k.fork, now);
+            k.import_both(&PARENT, now);
+        }
+    }
+    // Both had their times as text. The fork had more of the session, so it took the parent's place.
+    for mut k in KimiFork::both_orders() {
+        k.save(k.parent, &BEFORE);
+        k.save(k.fork, &FORK);
+        k.as_0_1_8_stored(&[k.parent, k.fork]);
+        k.save(k.parent, &PARENT);
+        k.import_both(&PARENT, &FORK);
+    }
+}
+
+/// The fork's log does not have every stored word any more. Nothing is taken away then: the old copy stays under the
+/// parent's id, and the parent is named as refused.
+#[test]
+fn a_kimi_fork_with_words_that_are_stored_nowhere_else_stays() {
+    for mut k in KimiFork::both_orders() {
+        k.save(k.parent, &PARENT);
+        k.save(k.fork, &FORK);
+        k.as_0_1_8_stored(&[k.fork]);
+        k.save(k.fork, &BEFORE);
+        for _ in 0..2 {
+            let told = k.lab.import();
+            let parent = format!("/{}/state.json", k.parent);
+            assert!(!told.is_empty() && told.iter().any(|t| t.starts_with("conflict: ") && t.ends_with(&parent)), "{told:?}");
+            assert_eq!(k.sessions(), [
+                (k.parent.to_string(), "Fork: Parent".to_string(), vec!["alphaquestion".to_string(), "onlyfork".to_string()]),
+                (k.fork.to_string(), "Fork: Parent".to_string(), BEFORE.map(str::to_string).to_vec()),
+            ]);
+        }
+    }
+}
+
 /// The clock of the computer is set right, and back, while a session runs.
 #[test]
 fn a_clock_that_goes_back_does_not_refuse_a_session() {
