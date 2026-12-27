@@ -419,6 +419,7 @@ impl Archive {
         // or copied. The file that has more of the session is the one it is kept from.
         let mut held_elsewhere = HashMap::new();
         let mut moved_here = BTreeSet::new();
+        let mut save_previous = BTreeSet::new();
         let mut restore = HashMap::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
@@ -431,6 +432,10 @@ impl Archive {
                     }
                     Some(OtherFile::HasAll { cleaned }) => {
                         held_elsewhere.insert(normalized.session.id.clone(), cleaned);
+                    }
+                    Some(OtherFile::Fork) => {
+                        save_previous.insert(normalized.session.id.clone());
+                        moved_here.insert(normalized.session.id.clone());
                     }
                     Some(OtherFile::HasLess) => {
                         moved_here.insert(normalized.session.id.clone());
@@ -525,7 +530,9 @@ impl Archive {
                 let previous: Session = serde_json::from_str(&previous)?;
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
-                if moved_here.contains(&session.id) {
+                if save_previous.contains(&session.id) {
+                    save_fork(tx, previous)?;
+                } else if moved_here.contains(&session.id) {
                     // This file has every message. The rows come back below under its ids. Tokens that only the
                     // other file counted stay with the session.
                     let earlier = EarlierUsage::missing_from(&previous, &session);
@@ -1738,6 +1745,8 @@ enum OtherFile {
     /// With the messages whose picture data the new reading leaves out, as they are without it.
     HasAll { cleaned: Vec<Message> },
     HasLess,
+    /// A better placed transcript disagrees with an archived branch.
+    Fork,
     /// A known backup can supply only the part beyond the owner's messages.
     Restore { common: usize },
     Conflict(u32),
@@ -1774,6 +1783,18 @@ fn against_other_file(
     }
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
+        // Only a complete new reading in the agent's normal location can
+        // displace an archived fork. Do not repurpose a combined history.
+        if !replay && normalized.session.transcript_priority() > stored.transcript_priority()
+            && tx.prepare_cached(
+                "SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key=?2
+                 AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1
+                     AND (source_key<>?2 OR source_generation<>?3 OR restored=1))",
+            )?.exists(params![stored.id, stored.provenance.key(), stored.provenance.generation])?
+            && stored_session(tx, &copy_id(&stored))?.is_none()
+        {
+            return Ok(Some(OtherFile::Fork));
+        }
         // Recovered rows only fill gaps. A copy that goes on in another way there is
         // compared with what the owner itself has, as if nothing had been recovered.
         if recovering || !tx.prepare_cached(
@@ -1808,6 +1829,34 @@ fn against_other_file(
     }
     Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
 }
+fn copy_id(session: &Session) -> String {
+    normalized_session_id(&session.provenance.store.id, None, &session.provenance.source_path)
+}
+
+/// Keep the old branch as a document identified by its original file. Its
+/// counts stay with it. The caller rebuilds the native session and its search
+/// index in the same transaction, without inheriting this branch's metadata.
+fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
+    let key = copy.provenance.key();
+    let original = copy.id.clone();
+    copy.id = copy_id(&copy);
+    copy.native_id = None;
+    copy.title = Some(format!("Saved copy of {}", copy.title.as_deref().unwrap_or(&copy.provenance.source_path)));
+    write_session(tx, &copy)?;
+    tx.execute("UPDATE source_sessions SET session_id=?1 WHERE source_key=?2 AND session_id=?3",
+        params![copy.id, key, original])?;
+    tx.execute("UPDATE earlier_usage SET session_id=?1 WHERE session_id=?2", params![copy.id, original])?;
+    let mut messages = load_messages(tx, &original)?;
+    for m in &mut messages {
+        let old = m.id.clone();
+        m.session_id.clone_from(&copy.id);
+        m.id = normalized_message_id(&copy.id, m.native_id.as_deref(), &key, copy.provenance.generation, m.seq);
+        tx.execute("UPDATE messages SET id=?1,session_id=?2,payload=?3 WHERE id=?4",
+            params![m.id, copy.id, serde_json::to_string(m)?, old])?;
+    }
+    index_session(tx, &copy, &messages)
+}
+
 /// Only the final assistant text may grow. A second tool call, a changed
 /// prompt or a different reply must still go through the conflict check.
 fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession) -> bool {

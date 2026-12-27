@@ -102,3 +102,57 @@ fn empty_session_does_not_hide_a_task() {
         continue_task(Some(empty));
     }
 }
+
+#[test]
+fn an_archived_fork_stays_searchable_when_the_live_task_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("archive.sqlite");
+    let backup = "tasks-backup/s/api_conversation_history.json";
+    write(root, backup, &OLD.replace("part", "alternate"));
+    let original = read(root, "cline").remove(0);
+    let id = &original.sessions[0].session.id;
+    scan(&Archive::open(&db).unwrap(), root, "cline");
+    write(root, TASK, &OLD.replace("part", "current"));
+
+    for _ in 0..2 {
+        let a = Archive::open(&db).unwrap();
+        scan(&a, root, "cline");
+        assert_eq!(a.get_session(id).unwrap().unwrap().provenance.source_path, TASK);
+        assert_eq!(hits(&a, "current"), 1);
+        let saved = a.search("alternate", &Default::default()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_ne!(&saved[0].session_id, id);
+        let copy = a.get_session(&saved[0].session_id).unwrap().unwrap();
+        assert!(copy.title.unwrap().contains("Saved copy"));
+        assert_eq!(a.session_messages(&copy.id).unwrap().len(), 2);
+        assert_eq!(a.stats().unwrap().sessions, 2);
+        assert_eq!(a.schema_version().unwrap(), 5);
+    }
+}
+
+#[test]
+fn failure_to_index_the_live_branch_rolls_back_the_saved_copy_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("archive.sqlite");
+    let backup = "tasks-backup/s/api_conversation_history.json";
+    write(root, backup, OLD);
+    let a = Archive::open(&db).unwrap();
+    scan(&a, root, "cline");
+    let before = a.stats().unwrap();
+    write(root, TASK, &OLD.replace("part", "current"));
+    let live = read(root, "cline").remove(0);
+    let id = &live.sessions[0].session.id;
+    let stored = a.session_messages(id).unwrap();
+    rusqlite::Connection::open(&db).unwrap().execute_batch(&format!(
+        "CREATE TRIGGER no_live_index BEFORE INSERT ON search_rows WHEN NEW.session_id='{id}'
+         BEGIN SELECT RAISE(ABORT,'no space'); END;"
+    )).unwrap();
+    assert!(matches!(a.import_batch(&live), Err(ArchiveError::Sqlite(_))));
+    assert_eq!(a.stats().unwrap(), before);
+    assert_eq!(a.source_checkpoint(&live.source.key()).unwrap(), None);
+    assert_eq!(a.session_messages(id).unwrap(), stored);
+    assert_eq!(hits(&a, "part"), 1);
+    assert_eq!(hits(&a, "current"), 0);
+}
