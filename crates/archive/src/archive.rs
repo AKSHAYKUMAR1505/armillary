@@ -170,6 +170,7 @@ impl Archive {
         conn.pragma_update(None, "foreign_keys", true)?;
         use_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(search_refresh::LOG_FILE)?;
         conn.set_prepared_statement_cache_capacity(KEPT_STATEMENTS);
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > schema::LATEST_VERSION {
