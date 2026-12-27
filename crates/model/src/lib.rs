@@ -467,6 +467,47 @@ pub struct Session {
     pub parent_id: Option<String>,
     pub native_parent_id: Option<String>,
 }
+
+impl Session {
+    /// For agents that scan an entire directory, prefer the usual transcript
+    /// location over a backup. Cline can continue an extension task in sessions.
+    pub fn transcript_priority(&self) -> u8 {
+        let Some(id) = self.native_id.as_deref() else { return 0 };
+        let path = &self.provenance.source_path;
+        // macOS opens a folder by any letter case, and a copied one can come back with another.
+        let mut parts = path.split('/').enumerate().map(|(at, part)| match at {
+            0 if part.eq_ignore_ascii_case("sessions") => "sessions",
+            0 if part.eq_ignore_ascii_case("tasks") => "tasks",
+            _ => part,
+        });
+        let (first, second, third) = (parts.next(), parts.next(), parts.next());
+        if parts.next().is_some() {
+            return 0;
+        }
+        match (self.provenance.adapter_id.as_str(), first, second, third) {
+            ("cline", Some("sessions"), Some(folder), Some(_)) if folder == id => 2,
+            ("cline" | "roo-code" | "kilo-code", Some("tasks"), Some(folder), Some(_))
+                if folder == id => 1,
+            ("continue", Some("sessions"), Some(file), None) | ("continue", Some(file), None, None)
+                if file.strip_suffix(".json") == Some(id) => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// Whether a Cline session goes on where a task ended, as far as the shorter of the two goes. Cline gives the
+/// messages new IDs and times then, so only the words count. Only the final assistant text of the task may
+/// have grown: a second tool call, a changed prompt or a different reply is another conversation.
+pub fn session_continues_task(task: &[Message], session: &[Message]) -> bool {
+    task.iter().zip(session).enumerate().all(|(i, (a, b))| {
+        let finished = i + 1 == task.len()
+            && a.role == "assistant"
+            && matches!((&a.blocks[..], &b.blocks[..]),
+                ([ContentBlock::Text { text: start }], [ContentBlock::Text { text }]) if text.starts_with(start));
+        a.seq == b.seq && a.role == b.role && (a.blocks == b.blocks || finished)
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedSession {

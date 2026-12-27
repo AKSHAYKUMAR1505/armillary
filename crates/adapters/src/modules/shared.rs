@@ -397,6 +397,24 @@ pub fn failed_part_batch(
     }
 }
 
+/// Try the normal location first. Among equally placed copies try the
+/// longest transcript, with the relative path breaking a tie.
+pub(super) fn sort_transcripts(batches: &mut [ImportBatch]) {
+    use std::cmp::Reverse;
+    fn order(b: &ImportBatch) -> (Option<&str>, bool, Reverse<u8>, Reverse<usize>, &str) {
+        let first = b.sessions.first();
+        let count = first.map_or(0, |n| n.messages.len());
+        (
+            first.map(|n| n.session.id.as_str()),
+            count == 0,
+            Reverse(first.map_or(0, |n| n.session.transcript_priority())),
+            Reverse(count),
+            &b.source.source_path,
+        )
+    }
+    batches.sort_by(|a, b| order(a).cmp(&order(b)));
+}
+
 /// Wraps a NormalizedSession in a snapshot ImportBatch.
 pub fn make_batch(session: NormalizedSession) -> ImportBatch {
     ImportBatch {

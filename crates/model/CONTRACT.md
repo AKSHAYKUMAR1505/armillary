@@ -164,7 +164,7 @@ not one of those: it goes on, and messages without a native ID take their new ID
 still lack counts that are records of their own; those stay counted.
 Append and rotation preserve earlier known optional metadata and completion evidence.
 
-Two readings may put a session in the place of another one, and neither may lose content:
+An import may replace a session only when it preserves the earlier content.
 - A newer importer version reads a file again. A session it no longer finds is dropped when
   it came from the same bytes, or had no native ID and the file now names its only session.
   Both only when no other source has the session and one session of the batch holds every
@@ -172,6 +172,16 @@ Two readings may put a session in the place of another one, and neither may lose
 - Another file of the same store has every message of a session, in place, and more. The
   session moves to that file. Usage events that only the earlier file had stay counted; when
   another importer version read them, only those at a time the new file has no count for.
+- Cline can give a task new message IDs and times when it continues it in a session. Compare
+  roles and blocks at each position. The final assistant reply may gain text at its end.
+- When two transcripts of Cline, Roo Code, Kilo Code or Continue disagree, both stay. The folder
+  order in SPEC.md says which one is the session. The other one is a saved copy under its source
+  path ID with no native session ID. Its messages take IDs under that session and its usage stays
+  with it. An archived session makes room only with a single source and generation of messages, no
+  restored rows and a free path ID. Otherwise it stays and the better placed file is the saved copy.
+- When a reading of such a session leaves words out, the other sources of the session are read again.
+  If such a reading is refused, the source is read again at every import until it can come in.
+
 When neither file has all of the other and no two messages want the same place, the session
 has the messages and the usage events of both, by the same rule.
 A refused batch drops nothing.
