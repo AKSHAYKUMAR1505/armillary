@@ -531,6 +531,8 @@ pub(crate) static CANCEL_TEST_LOCK: cancel_test_lock::Lock = cancel_test_lock::L
 #[cfg(test)]
 thread_local! {
     static HOLDING_CANCEL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The files that importers on this thread have asked to read.
+    static FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -607,8 +609,11 @@ impl Importer {
     /// Run `f` (an adapter's reads) with this importer's stop installed for every file read.
     fn reading<R>(&self, f: impl FnOnce() -> R) -> R {
         let epoch = self.epoch;
-        let stop: std::rc::Rc<dyn Fn() -> bool> =
-            std::rc::Rc::new(move || IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch);
+        let stop: std::rc::Rc<dyn Fn() -> bool> = std::rc::Rc::new(move || {
+            #[cfg(test)]
+            FILE_READS.with(|n| n.set(n.get() + 1));
+            IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch
+        });
         orrery_adapters::boundary::with_read_stop(stop, f)
     }
 
@@ -920,8 +925,9 @@ impl Importer {
                     if reread && retry.is_none() {
                         let mut noted = HashMap::new();
                         for key in &seen[first_seen..] {
-                            // A failed read keeps its request for the next scan. Do not
-                            // reopen the file or report the same error twice in this one.
+                            // A failed read and a refused file keep their request for the next
+                            // scan. Do not read the store again for them or report the same
+                            // error twice in this one, even if a later file changed the case.
                             if !incomplete.contains(key) && self.archive.needs_reading(key).map_err(|e| e.to_string())? {
                                 if let Some(p) = self.archive.source_checkpoint(key).map_err(|e| e.to_string())? {
                                     noted.insert(key.clone(), p);
@@ -1085,6 +1091,7 @@ impl Importer {
                                 // The archive kept what it had and stored the reason. The other sessions of the
                                 // agent still come in; only a fault of the archive itself ends the run.
                                 Err(ArchiveError::Invalid(reason)) => {
+                                    incomplete.insert(key.clone());
                                     observe(progress_for(agent_known, agent_imported, conflict()?.or(Some(reason))));
                                     continue;
                                 }
@@ -1114,6 +1121,7 @@ impl Importer {
                             let read_error = if batch.read_status == ReadStatus::Failed {
                                 batch.diagnostics.first().map(|d| d.message.clone())
                             } else if outcome.reason.as_deref() == Some("conflicting_sequence") {
+                                incomplete.insert(key.clone());
                                 conflict()?
                             } else {
                                 None
@@ -3715,6 +3723,63 @@ mod skip_notices {
                 run(&archive, &targets);
                 assert_eq!(notices(&archive), [""; 0], "{live}");
             }
+        }
+    }
+
+    #[test]
+    fn a_refused_file_does_not_have_the_store_read_twice() {
+        // Refused by position in the tasks and by message ID in the sessions.
+        for live in ["tasks", "sessions"] {
+            let home = crate::archive_api::testkit::tmp();
+            let (root, targets) = cline_store(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let reads = |archive: &Arc<Archive>| {
+                FILE_READS.with(|n| n.set(0));
+                run(archive, &targets);
+                FILE_READS.with(|n| n.get())
+            };
+            let backup = format!("{live}-backup");
+            for (folder, text) in [(live, "aa xx yy"), (&backup, "aa bb cc"), (&backup, "aa xx"), (live, "aa ww zz")] {
+                conversation(&root, folder, &words(text));
+                run(&archive, &targets);
+            }
+            let once = reads(&Arc::new(Archive::in_memory().unwrap()));
+            assert!(once > 0);
+            for scan in 1..=3 {
+                assert_eq!(reads(&archive), once, "{live}, scan {scan}");
+                assert_eq!(notices(&archive).len(), 1, "{live}, scan {scan}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_file_that_a_later_file_makes_room_for_comes_in_at_the_next_scan() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let (early, late) = (project.join("a.jsonl"), project.join("b.jsonl"));
+        let record = |word| appended_user_record_with_uuid(word, word);
+        let shared = record("shared");
+        let both = format!("{shared}\n{}\n{}\n", record("different"), record("later"));
+        std::fs::write(&late, &both).unwrap();
+        run(&archive, &targets);
+        std::fs::write(&early, &both).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+
+        // The first file goes another way, and the second, read after it, gives up what was against that.
+        std::fs::write(&early, format!("{shared}\n{}\n{}\n", record("original"), record("onward"))).unwrap();
+        let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(both.len()));
+        std::fs::write(&late, format!("{shared}\n{metadata}\n{metadata}\n")).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Not updated, conflicting messages in projects/app/a.jsonl"]);
+        assert_eq!(missing(&archive, &words("shared original onward")), ["original", "onward"]);
+        for _ in 0..2 {
+            assert!(run(&archive, &targets).0.is_empty());
+            assert_eq!(notices(&archive), [""; 0]);
+            assert_eq!(missing(&archive, &words("shared original onward")), [""; 0]);
         }
     }
 
