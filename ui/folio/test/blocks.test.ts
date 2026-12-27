@@ -73,8 +73,8 @@ describe("buildBlocks", () => {
     const longUrlPrompt = `Look at ${longUrl}`;
     const singleWordPrompt = `token_${"x".repeat(114)}`;
     const messages = [
-      { id: "m-1", session_id: "s-1", role: "user" as const, seq: 1, at: 1000, text: longUrlPrompt },
-      { id: "m-2", session_id: "s-1", role: "user" as const, seq: 2, at: 2000, text: singleWordPrompt },
+      { session_id: "s-1", role: "user" as const, seq: 1, at: 1000, text: longUrlPrompt },
+      { session_id: "s-1", role: "user" as const, seq: 2, at: 2000, text: singleWordPrompt },
     ];
 
     const { blocks, toc } = buildBlocks(messages, []);
@@ -91,7 +91,7 @@ describe("buildBlocks", () => {
 
   it("cuts at the right place after tabs, double spaces and emoji", () => {
     const heading = (text: string) => {
-      const { blocks } = buildBlocks([{ id: "m-1", session_id: "s-1", role: "user" as const, seq: 1, at: 1000, text }], []);
+      const { blocks } = buildBlocks([{ session_id: "s-1", role: "user" as const, seq: 1, at: 1000, text }], []);
       return [blocks[0].title, blocks[0].bodyText];
     };
     const long = "x".repeat(90);
