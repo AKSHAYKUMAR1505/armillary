@@ -1188,10 +1188,30 @@ fn a_kimi_session_that_runs_goes_on_at_every_import() {
 fn import_with_0_1_8(lab: &mut Lab, messages: impl Fn(&armillary_model::Message) -> Option<armillary_model::Message>, usage: bool) {
     assert_eq!(lab.import(), [""; 0]);
     let now = lab.archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0);
-    let read = lab.archive.session_messages(&now.id).unwrap();
-    let mut session = now;
+    let batch = as_0_1_8_read_it(&lab.archive, now, messages, usage);
+    lab.archive = archive_of_0_1_8(lab, &[batch]);
+}
+
+/// What 0.1.8 made of a session that `archive` has from this version. It took the last change for the end.
+fn as_0_1_8_read_it(
+    archive: &Archive,
+    mut session: armillary_model::Session,
+    messages: impl Fn(&armillary_model::Message) -> Option<armillary_model::Message>,
+    usage: bool,
+) -> armillary_model::ImportBatch {
+    let read = archive.session_messages(&session.id).unwrap();
     session.provenance.adapter_version = "1.1.0".into();
     session.provenance.file_identity = "an earlier state.json".into();
+    session.provenance.generation = 1;
+    session.provenance.checkpoint.revision = 1;
+    session.ended_at = Some(session.started_at.unwrap() + 100_000);
+    session.status = "done".into();
+    session.completion = Some(armillary_model::Evidence {
+        kind: "native_completion".into(),
+        detail: "session state updatedAt".into(),
+        native_event_id: None,
+        at: session.ended_at,
+    });
     if !usage {
         session.usage = Default::default();
     }
@@ -1204,22 +1224,44 @@ fn import_with_0_1_8(lab: &mut Lab, messages: impl Fn(&armillary_model::Message)
         })
         .collect();
     assert!(!messages.is_empty());
-    let source = session.provenance.clone();
-    let batch = armillary_model::ImportBatch {
-        source,
+    armillary_model::ImportBatch {
+        source: session.provenance.clone(),
         mode: armillary_model::ImportMode::Snapshot,
         read_status: armillary_model::ReadStatus::Complete,
         sessions: vec![armillary_model::NormalizedSession { session, messages }],
         diagnostics: vec![],
         live_updates: vec![],
-    };
+    }
+}
+
+fn archive_of_0_1_8(lab: &Lab, batches: &[armillary_model::ImportBatch]) -> Arc<Archive> {
     let archive = Archive::in_memory().unwrap();
     let agent = importer::builtin_adapters().into_iter().find(|a| a.id == lab.agent).unwrap();
     archive.register_agent(&armillary_model::Agent {
         id: agent.id, name: agent.name, vendor: agent.vendor, family: agent.family, kind: agent.kind,
     }).unwrap();
-    assert!(archive.import_batch(&batch).unwrap().applied);
-    lab.archive = Arc::new(archive);
+    for batch in batches {
+        assert!(archive.import_batch(batch).unwrap().applied);
+    }
+    Arc::new(archive)
+}
+
+/// All that 0.1.8 found in the files of the newer engine: the prompts, and Kimi Code's own notes as prompts.
+fn prompts_of_0_1_8(m: &armillary_model::Message) -> Option<armillary_model::Message> {
+    let mut m = m.clone();
+    let prompt = m.role == "user" || m.role == "system";
+    m.role = "user".into();
+    m.at = None;
+    prompt.then_some(m)
+}
+
+/// The only session's status and end.
+fn end_of(lab: &Lab) -> (String, Option<i64>, bool) {
+    let s = lab.archive.sessions_query(&SessionFilter::default()).unwrap().items.remove(0);
+    (s.status, s.ended_at, s.completion.is_some())
+}
+fn no_end() -> (String, Option<i64>, bool) {
+    ("unknown".into(), None, false)
 }
 
 /// Kimi Code 0.24 to 0.41 had two engines for the same files. The older one saved the end of a session of the newer
@@ -1231,19 +1273,14 @@ fn a_kimi_session_that_0_1_8_read_in_part_becomes_whole() {
     let lines = KimiSession::lines();
     fs::write(kimi.log(), lines.concat()).unwrap();
     kimi.save_state(&"2026-12-23T04:26:40.000Z".into());
-    import_with_0_1_8(&mut lab, |m| {
-        let mut m = m.clone();
-        let prompt = m.role == "user" || m.role == "system";
-        m.role = "user".into();
-        m.at = None;
-        prompt.then_some(m)
-    }, false);
-    assert_eq!(the_session(&lab.archive).5.len(), 3, "control");
+    import_with_0_1_8(&mut lab, prompts_of_0_1_8, false);
+    assert_eq!((the_session(&lab.archive).5.len(), end_of(&lab).0), (3, "done".into()), "control");
 
     for _ in 0..2 {
         assert_eq!(lab.import(), [""; 0]);
         let now = the_session(&lab.archive);
         assert_eq!((now.2, now.3, now.4, now.5.len()), (2, Some(300), Some(2), 10));
+        assert_eq!(end_of(&lab), no_end());
         assert_eq!(lab.archive.search("quillfern", &Default::default()).unwrap().len(), 1);
         assert_eq!(lab.archive.search("zephyrwick", &Default::default()).unwrap().len(), 1);
     }
@@ -1252,25 +1289,31 @@ fn a_kimi_session_that_0_1_8_read_in_part_becomes_whole() {
     let more = lines[1].replace("quillfern", "marrowbine");
     fs::write(kimi.log(), lines.concat() + &more).unwrap();
     assert_eq!(lab.import(), [""; 0]);
-    assert_eq!(the_session(&lab.archive).5.len(), 11);
+    assert_eq!((the_session(&lab.archive).5.len(), end_of(&lab)), (11, no_end()));
 }
 
 #[test]
-fn what_0_1_8_imported_of_kimi_stays_as_it_is() {
+fn what_0_1_8_imported_of_kimi_stays_but_for_the_end() {
     let mut lab = Lab::staged("kimi-code-cli");
     import_with_0_1_8(&mut lab, |m| Some(m.clone()), true);
     let before = the_session(&lab.archive);
     assert_eq!((before.3, before.4, before.5.len()), (Some(19105), Some(311), 5), "control");
     for _ in 0..2 {
         assert_eq!(lab.import(), [""; 0]);
-        assert_eq!(the_session(&lab.archive), before);
+        assert_eq!((the_session(&lab.archive), end_of(&lab)), (before.clone(), no_end()));
     }
     let log = history_file(&lab, "wire.jsonl");
     let more = r#"{"type":"context.append_message","message":{"role":"user","content":"marrowbine"}}"#;
     fs::write(&log, fs::read_to_string(&log).unwrap() + more + "\n").unwrap();
     assert_eq!(lab.import(), [""; 0]);
     let after = the_session(&lab.archive);
-    assert_eq!((&after.5[..5], after.5.len()), (&before.5[..], 6));
+    assert_eq!((&after.5[..5], after.5.len(), end_of(&lab)), (&before.5[..], 6, no_end()));
+    // A new log file in the place of the old one, which is how an earlier end is carried over.
+    KimiSession::replace(&log, &(fs::read_to_string(&log).unwrap() + more + "\n"));
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        assert_eq!((the_session(&lab.archive).5.len(), end_of(&lab)), (7, no_end()));
+    }
 }
 
 /// The clock of the computer is set right, and back, while a session runs.

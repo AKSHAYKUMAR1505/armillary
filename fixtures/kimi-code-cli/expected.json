@@ -28,15 +28,10 @@
       "project_root": "/Users/developer/code/my-api",
       "title": "Add rate limiter middleware",
       "started_at": 1791792724221,
-      "ended_at": 1791798453108,
+      "ended_at": null,
       "model": "kimi-k2-0711-preview",
-      "status": "done",
-      "completion": {
-        "kind": "native_completion",
-        "detail": "session state updatedAt",
-        "native_event_id": null,
-        "at": 1791798453108
-      },
+      "status": "unknown",
+      "completion": null,
       "turns": 2,
       "usage": {
         "semantics": "cumulative",

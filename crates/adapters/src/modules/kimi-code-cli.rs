@@ -9,7 +9,8 @@
 // packages/testkit/corpus):
 // - state.json. From 0.24 with `id`, `version` 2, `cwd` and times in milliseconds. The older engine, the only one up
 //   to 0.23 and still there up to 0.41, has times as text, `workDir` or no folder at all, and no `id`: the session is
-//   the name of its folder. Both engines used the same files, so a session can have an `id` and an end as text.
+//   the name of its folder. Both engines used the same files, so a session can have an `id` and times as text.
+//   `updatedAt` is the time of the last change of anything in it, also while the session runs.
 // - agents/main/wire.jsonl, a log that only grows. What the user wrote is `context.append_message`. A reply is a row
 //   of `context.append_loop_event` since the first versions: step.begin, content.part, tool.call, tool.result,
 //   step.end. `turn.prompt` and `turn.steer` only repeat a message.
@@ -22,10 +23,10 @@ use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
 use crate::model::{
     normalized_message_id, normalized_session_id, normalized_usage_id, stable_id, Checkpoint, ContentBlock,
-    Evidence, ImportBatch, ImportMode, Message, NormalizedSession, ReadStatus, Session,
+    ImportBatch, ImportMode, Message, NormalizedSession, ReadStatus, Session,
     SourceProvenance, Usage, UsageObservation, UsageSemantics,
 };
-use super::shared::{extract_files_from_value, parse_timestamp_val};
+use super::{completion_from_native, shared::{extract_files_from_value, parse_timestamp_val}};
 use crate::readers::jsonl::{parse_jsonl, ReaderError};
 use serde_json::Value;
 use std::path::Path;
@@ -208,7 +209,11 @@ fn parse_kimi_session(
     let mut project_root = text(state, "cwd").or_else(|| text(state, "workDir"));
     let title = text(state, "title").or_else(|| text(state, "customTitle"));
     let started_at = state.get("createdAt").and_then(parse_timestamp_val);
-    let ended_at = state.get("updatedAt").and_then(parse_timestamp_val);
+    let updated_at = state.get("updatedAt").and_then(parse_timestamp_val);
+    // To archive a session is the only way to say that it is over. That a turn ended is not.
+    let archived = state.get("archived").and_then(Value::as_bool) == Some(true);
+    let status = if archived { "completed" } else { "unknown" };
+    let ended_at = state.get("archivedAt").filter(|_| archived).and_then(parse_timestamp_val);
 
     let named_model = state
         .pointer("/agentStates/main/model")
@@ -259,7 +264,7 @@ fn parse_kimi_session(
                 model = model.or_else(|| text(message, "model"));
                 if let Some(u) = message.get("usage") {
                     let count = |key| u.get(key).and_then(Value::as_u64);
-                    count_tokens(UsageSemantics::Cumulative, count("input_tokens"), count("output_tokens"), ended_at);
+                    count_tokens(UsageSemantics::Cumulative, count("input_tokens"), count("output_tokens"), updated_at);
                 }
                 let role = message.get("role").and_then(Value::as_str).unwrap_or("user");
                 if role == "tool" {
@@ -361,13 +366,6 @@ fn parse_kimi_session(
 
     let usage = Usage::from_observations(observations).unwrap_or_default();
 
-    let completion = ended_at.map(|at| Evidence {
-        kind: "native_completion".into(),
-        detail: "session state updatedAt".into(),
-        native_event_id: None,
-        at: Some(at),
-    });
-
     NormalizedSession {
         session: Session {
             id: session_id,
@@ -380,8 +378,8 @@ fn parse_kimi_session(
             started_at,
             ended_at,
             model: named_model.or(model).or(model_alias),
-            status: if completion.is_some() { "done" } else { "unknown" }.into(),
-            completion,
+            status: status.into(),
+            completion: completion_from_native(status, ended_at, "session archived in Kimi Code"),
             turns,
             usage,
             parent_id: None,

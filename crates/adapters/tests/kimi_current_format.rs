@@ -109,8 +109,8 @@ fn a_session_of_the_current_version_is_read_whole() {
     let s = &session.session;
     assert_eq!(s.native_id.as_deref(), Some(id));
     assert_eq!((s.project_root.as_deref(), s.title.as_deref()), (Some("/work/app"), Some("Fix the parser")));
-    assert_eq!((s.started_at, s.ended_at), (Some(1_798_000_000_000), Some(1_798_000_060_000)));
-    assert_eq!((s.status.as_str(), s.completion.is_some(), s.turns), ("done", true, 1));
+    assert_eq!((s.started_at, s.ended_at), (Some(1_798_000_000_000), None), "updatedAt changes while it runs");
+    assert_eq!((s.status.as_str(), s.completion.is_some(), s.turns), ("unknown", false, 1));
     assert_eq!(s.model.as_deref(), Some("kimi-k3"), "the model that answered, before its name in the settings");
     assert_eq!(s.usage.semantics, UsageSemantics::Delta);
     assert_eq!((s.usage.input_tokens, s.usage.output_tokens), (Some(2170), Some(27)));
@@ -123,7 +123,7 @@ fn a_session_without_a_title_or_a_message_is_read() {
     let state = json!({"id": "session_new", "version": 2, "cwd": "/work/app", "createdAt": 5, "updatedAt": 5});
     write_session(dir.path(), "session_new", &state, &[json!({"type": "metadata", "protocol_version": "1.5", "created_at": 5})]);
     let session = only(read(dir.path()));
-    assert_eq!((session.session.title, session.session.ended_at, session.messages.len()), (None, Some(5), 0));
+    assert_eq!((session.session.title, session.session.ended_at, session.messages.len()), (None, None, 0));
 }
 
 /// Up to 0.23, and with the older engine up to 0.41: times as text, and no id but the name of the folder.
@@ -148,7 +148,7 @@ fn a_session_of_the_older_engine_is_read() {
     let s = &session.session;
     assert_eq!((s.native_id.as_deref(), s.project_root.as_deref()), (Some(id), Some("/work/old")));
     assert_eq!((s.model.as_deref(), s.title.as_deref()), (Some("kimi-for-coding"), Some("Say hello")));
-    assert_eq!((s.started_at, s.ended_at), (Some(1_782_896_400_000), Some(1_782_896_700_000)));
+    assert_eq!((s.started_at, s.ended_at), (Some(1_782_896_400_000), None));
 }
 
 /// `kimi migrate` writes the history of the earlier Kimi CLI: whole messages without a time, in protocol 1.0. The
@@ -211,4 +211,23 @@ fn more_of_the_log_only_adds_messages() {
         let part = only(read(dir.path())).messages;
         assert_eq!(part[..], whole[..part.len()], "after {n} lines");
     }
+}
+
+/// The user archives a session to say that it is over, and can bring it back.
+#[test]
+fn only_an_archived_session_is_over() {
+    let read_with = |more: Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = json!({"id": "s", "version": 2, "createdAt": 1, "updatedAt": 9, "lastTurnReason": "completed"});
+        state.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        write_session(dir.path(), "s", &state, &[message(1, json!({"kind": "user"}), "go")]);
+        let s = only(read(dir.path())).session;
+        (s.status, s.ended_at, s.completion.map(|c| c.detail))
+    };
+    let running = ("unknown".to_string(), None, None);
+    assert_eq!(read_with(json!({})), running);
+    assert_eq!(read_with(json!({"archived": false, "archivedAt": 7})), running);
+    let over = Some("session archived in Kimi Code".to_string());
+    assert_eq!(read_with(json!({"archived": true, "archivedAt": 7})), ("completed".into(), Some(7), over.clone()));
+    assert_eq!(read_with(json!({"archived": true})), ("completed".into(), None, over));
 }

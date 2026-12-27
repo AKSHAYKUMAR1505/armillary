@@ -270,7 +270,7 @@ fn test_r2_kimi_synthetic_store() {
     assert_eq!(sess.session.project_root.as_deref(), Some("/home/user/project"));
     assert_eq!(sess.session.title.as_deref(), Some("Add caching layer"));
     assert_eq!(sess.session.started_at, Some(1791792000000));
-    assert_eq!(sess.session.ended_at, Some(1791793800000));
+    assert_eq!(sess.session.ended_at, None, "updatedAt is not an end");
     assert_eq!(sess.session.model.as_deref(), Some("kimi-k2"));
     assert_eq!(sess.session.usage.input_tokens, Some(1200));
     assert_eq!(sess.session.usage.output_tokens, Some(150));

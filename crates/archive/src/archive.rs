@@ -570,7 +570,7 @@ impl Archive {
                 .optional()?;
             let mut replaced = None;
             if let Some(previous) = previous {
-                let previous: Session = serde_json::from_str(&previous)?;
+                let previous = without_guessed_end(serde_json::from_str(&previous)?);
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
                 if save_previous.contains(&session.id) {
@@ -1749,7 +1749,7 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             .one("SELECT payload FROM sessions WHERE id=?1", params![new.session.id], |r| r.get(0))
             .optional()?;
         let Some(old) = old else { continue };
-        let (old, new) = (serde_json::from_str::<Session>(&old)?, &new.session);
+        let (old, new) = (without_guessed_end(serde_json::from_str(&old)?), &new.session);
         if new.usage.input_tokens < old.usage.input_tokens
             || new.usage.output_tokens < old.usage.output_tokens
             || (old.title.is_some() && new.title.is_none())
@@ -1783,6 +1783,18 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             new.any(|n| role(n) && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
         })
     }))
+}
+/// Up to 0.1.8 the time of the last change of a Kimi Code session was stored as its end. It is not one, so nothing
+/// has to keep it.
+fn without_guessed_end(mut session: Session) -> Session {
+    if session.agent_id == "kimi-code-cli"
+        && session.completion.as_ref().is_some_and(|c| c.detail == "session state updatedAt")
+    {
+        session.completion = None;
+        session.ended_at = None;
+        session.status = "unknown".into();
+    }
+    session
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
 /// of its event as the name. Any tool call says at least as much.
