@@ -1767,6 +1767,11 @@ fn against_other_file(
     )?.exists(params![stored.provenance.key()])?;
     let mut real = tx.prepare("SELECT payload FROM messages WHERE session_id=?1 AND restored=0 ORDER BY seq")?;
     let mut accepted = if recovering { decode_rows(&mut real, params![stored.id])? } else { load_messages(tx, &stored.id)? };
+    // Cline gives the old task's messages IDs and times when it continues
+    // them as a session. Compare the words before treating that as a fork.
+    if !replay && cline_continuation(&stored, &accepted, normalized) {
+        return Ok(Some(OtherFile::HasLess));
+    }
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
         // Recovered rows only fill gaps. A copy that goes on in another way there is
@@ -1803,6 +1808,30 @@ fn against_other_file(
     }
     Ok(Some(if more { OtherFile::HasLess } else { OtherFile::HasAll { cleaned } }))
 }
+/// Only the final assistant text may grow. A second tool call, a changed
+/// prompt or a different reply must still go through the conflict check.
+fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession) -> bool {
+    if new.session.provenance.adapter_id != "cline"
+        || new.session.transcript_priority() != 2
+        || stored.transcript_priority() == 2
+        || new.messages.len() < old.len()
+    {
+        return false;
+    }
+    let file = stored.provenance.source_path.rsplit('/').next();
+    if !matches!(file, Some("task_metadata.json" | "api_conversation_history.json" | "ui_messages.json")) {
+        return false;
+    }
+    old.iter().zip(&new.messages).enumerate().all(|(i, (a, b))| {
+        a.seq == b.seq && a.role == b.role && (a.blocks == b.blocks || (
+            i + 1 == old.len() && a.role == "assistant"
+                && matches!((&a.blocks[..], &b.blocks[..]),
+                    ([ContentBlock::Text { text: start }], [ContentBlock::Text { text }])
+                        if text.starts_with(start))
+        ))
+    })
+}
+
 /// Compares the messages up to the end of the shorter list. Gives the accepted ones whose picture data the
 /// new reading leaves out, as they are without it, or the place of the first one that differs.
 fn same_start(accepted: &[Message], now: &[Message]) -> std::result::Result<Vec<Message>, usize> {

@@ -29,7 +29,13 @@ fn hits(a: &Archive, word: &str) -> usize {
 }
 
 const TASK: &str = "tasks/s/api_conversation_history.json";
+const MANIFEST: &str = "sessions/s/s.json";
+const MESSAGES: &str = "sessions/s/s.messages.json";
 const OLD: &str = r#"[{"role":"user","content":"question"},{"role":"assistant","content":"part"}]"#;
+const CONTINUED: &str = r#"{"messages":[
+    {"id":"q","role":"user","content":"question","ts":1791800000000},
+    {"id":"a","role":"assistant","content":"part finished"},
+    {"id":"b","role":"user","content":"followup"}]}"#;
 
 #[test]
 fn live_task_precedes_a_divergent_backup() {
@@ -54,4 +60,38 @@ fn live_task_precedes_a_divergent_backup() {
                 d.code == "conflict" && d.message.contains("-backup/")));
         }
     }
+}
+
+fn continue_task(first: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let a = Archive::in_memory().unwrap();
+    write(root, TASK, OLD);
+    if let Some(text) = first {
+        write(root, MANIFEST, r#"{"session_id":"s"}"#);
+        write(root, MESSAGES, text);
+    }
+    scan(&a, root, "cline");
+    assert_eq!(hits(&a, "part"), 1);
+    write(root, MANIFEST, r#"{"session_id":"s"}"#);
+    write(root, MESSAGES, CONTINUED);
+    for _ in 0..2 {
+        scan(&a, root, "cline");
+        assert_eq!(hits(&a, "followup"), 1);
+        assert_eq!(hits(&a, "finished"), 1);
+        assert_eq!(hits(&a, "question"), 1);
+        assert_eq!(a.stats().unwrap().messages, 3);
+        let id = &read(root, "cline")[0].sessions[0].session.id;
+        assert_eq!(a.get_session(id).unwrap().unwrap().provenance.source_path, MANIFEST);
+    }
+}
+
+#[test]
+fn previously_imported_task_can_continue_as_a_session() {
+    continue_task(None);
+}
+
+#[test]
+fn interrupted_session_can_continue_after_repair() {
+    continue_task(Some(r#"{"messages":["#));
 }
