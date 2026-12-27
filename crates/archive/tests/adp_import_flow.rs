@@ -77,6 +77,55 @@ fn aider_history_that_grows_imports_as_a_new_revision_of_the_same_source() {
 }
 
 #[test]
+fn a_short_backup_cannot_hide_the_rest_of_an_extension_session() {
+    let mut missing = Vec::new();
+    for id in ["continue", "cline", "roo-code", "kilo-code", "cline-cli"] {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = if id == "cline-cli" { "cline" } else { id };
+        let write = |folder: &str, long: bool| {
+            let base = dir.path().join(folder);
+            let mut messages = vec![serde_json::json!({"role":"user", "content":"firstprompt"})];
+            if long {
+                messages.push(serde_json::json!({"role":"assistant", "content":"lastreply"}));
+            }
+            let (path, body) = match id {
+                "continue" => {
+                    let history = messages.iter().map(|m| serde_json::json!({"message":m})).collect::<Vec<_>>();
+                    ("sessions/s.json", serde_json::json!({"sessionId":"s", "history":history}))
+                }
+                "cline-cli" => {
+                    fs::create_dir_all(base.join("sessions/s")).unwrap();
+                    fs::write(base.join("sessions/s/s.json"), r#"{"session_id":"s"}"#).unwrap();
+                    ("sessions/s/s.messages.json", serde_json::json!({"messages":messages}))
+                }
+                _ => ("tasks/s/api_conversation_history.json", serde_json::json!(messages)),
+            };
+            let path = base.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body.to_string()).unwrap();
+        };
+        // Exercise both directory orders without assuming how the filesystem enumerates them.
+        for long_first in [false, true] {
+            write("one", long_first);
+            write("two", !long_first);
+            let a = Archive::in_memory().unwrap();
+            a.register_agent(&agent(adapter)).unwrap();
+            for _ in 0..2 {
+                import_all(&a, adapter, dir.path());
+                assert_eq!(a.stats().unwrap().sessions, 1, "{id}");
+                assert_eq!(a.search("firstprompt", &Default::default()).unwrap().len(), 1, "{id}");
+                if a.search("lastreply", &Default::default()).unwrap().len() != 1 {
+                    missing.push(id);
+                    break;
+                }
+                assert_eq!(a.stats().unwrap().messages, 2, "{id}");
+            }
+        }
+    }
+    assert!(missing.is_empty(), "missing the reply in {missing:?}");
+}
+
+#[test]
 fn cline_family_tool_results_without_ids_import() {
     let mut failures = Vec::new();
     for (id, cli) in [

@@ -30,6 +30,7 @@ pub fn parse_batches(
     root: &Path,
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     let mut batches = Vec::new();
+    // Only the database summaries are redundant. Let the archive compare transcript copies.
     let mut seen_ids = HashSet::new();
 
     // 1. Scan for session directories: sessions/<session-id>/
@@ -65,9 +66,8 @@ pub fn parse_batches(
                         path,
                         &messages_path,
                     ) {
-                        if seen_ids.insert(batch.sessions[0].session.id.clone()) {
-                            batches.push(batch);
-                        }
+                        seen_ids.insert(batch.sessions[0].session.id.clone());
+                        batches.push(batch);
                     }
                 }
             }
@@ -97,9 +97,8 @@ pub fn parse_batches(
                 &api_path,
                 &meta_path,
             ) {
-                if seen_ids.insert(batch.sessions[0].session.id.clone()) {
-                    batches.push(batch);
-                }
+                seen_ids.insert(batch.sessions[0].session.id.clone());
+                batches.push(batch);
             }
         }
     }
@@ -133,7 +132,7 @@ pub fn parse_batches(
 
     batches.sort_by(|a, b| {
         let key = |x: &ImportBatch| x.sessions.first().map(|s| s.session.id.clone()).unwrap_or_else(|| x.source.key());
-        key(a).cmp(&key(b))
+        key(a).cmp(&key(b)).then_with(|| a.source.source_path.cmp(&b.source.source_path))
     });
     Ok(batches)
 }

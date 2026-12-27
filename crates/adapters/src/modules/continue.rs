@@ -15,7 +15,6 @@ use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
 use crate::model::{ContentBlock, ImportBatch, Message};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -27,7 +26,6 @@ pub fn parse_batches(
     root: &Path,
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     let mut batches = Vec::new();
-    let mut seen_ids = HashSet::new();
 
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
@@ -43,13 +41,15 @@ pub fn parse_batches(
         if let Some(batch) =
             parse_continue_session_file(adapter, source, context, boundary, root, path)
         {
-            if seen_ids.insert(batch.sessions[0].session.id.clone()) {
-                batches.push(batch);
-            }
+            batches.push(batch);
         }
     }
 
-    batches.sort_by(|a, b| a.sessions[0].session.id.cmp(&b.sessions[0].session.id));
+    // The archive compares copies of the same session. Directory order must not pick the winner.
+    batches.sort_by(|a, b| {
+        a.sessions[0].session.id.cmp(&b.sessions[0].session.id)
+            .then_with(|| a.source.source_path.cmp(&b.source.source_path))
+    });
     Ok(batches)
 }
 
