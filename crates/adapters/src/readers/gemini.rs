@@ -34,13 +34,20 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
     let mut gone = vec![false; rows.len()];
     let mut live: Vec<Turn> = Vec::new();
     let mut places = HashMap::new();
+    // Turns that left the conversation (a checkpoint did not restate them, or a rewind took them
+    // back), remembered with their rows. A message that returns takes its row back instead of
+    // receiving another one beside the old, so it stands in one place only.
+    let mut absent: HashMap<String, Turn> = HashMap::new();
     let mut last_patch = 0;
     let mut checkpointed = false;
     let mut i = 0;
     while i < rows.len() {
         if let Some(id) = rows[i]["$rewindTo"].as_str() {
             if let Some(&at) = places.get(id) {
-                live.drain(at..).flat_map(|t| t.records).for_each(|r| gone[r] = true);
+                for turn in live.drain(at..) {
+                    turn.records.iter().for_each(|r| gone[*r] = true);
+                    absent.insert(turn.id.clone(), turn);
+                }
                 places = places_of(&live);
             }
         } else if rows[i]["$patch"].is_object() {
@@ -61,9 +68,6 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
             };
             checkpointed = true;
             let msgs: Vec<Value> = messages.into_iter().filter(|m| m["id"].is_string()).collect();
-            // What each checkpoint message says, so a restated turn whose words did not change
-            // needs no row of its own: the turn already has one. Only a changed turn has its last
-            // row rewritten in place, and only a turn named for the first time gets a new row.
             // JavaScript Map semantics: a repeated id keeps its first position and its last value.
             let mut checkpoint: Vec<(String, Said, Option<bool>, Value)> = Vec::with_capacity(msgs.len());
             let mut checkpoint_places: HashMap<String, usize> = HashMap::new();
@@ -82,6 +86,9 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                     checkpoint.push(entry);
                 }
             }
+            // What the checkpoint does not restate leaves the conversation; its id and rows stay
+            // remembered, so a later entry or record that names it again takes them back instead of
+            // standing beside them.
             let restated: HashSet<&str> = checkpoint.iter().map(|(id, _, _, _)| id.as_str()).collect();
             let mut kept = HashMap::with_capacity(live.len());
             for turn in live.drain(..) {
@@ -89,50 +96,55 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                     kept.insert(turn.id.clone(), turn);
                 } else {
                     turn.records.iter().for_each(|r| gone[*r] = true);
+                    absent.insert(turn.id.clone(), turn);
                 }
             }
             // The writer rebuilds its message map in the checkpoint's order, and what follows (a
-            // rewind above all) goes by that order, so live takes it too.
+            // rewind above all) goes by that order, so live takes it too. An entry is the whole
+            // stored message, the way the writer's loader keeps it (chatRecordingService.ts stores
+            // the checkpoint object itself): it replaces the rows the id has with every field, also
+            // the ones a comparison of words would not look at, and a key the entry does not have
+            // clears the old value. A returning id takes its rows back out of taken back. Only an
+            // id with no row left gets a new one, so the number of rows follows the number of real
+            // messages, not the size of the checkpoints.
             let mut ordered: Vec<Turn> = Vec::with_capacity(checkpoint.len());
             let mut fresh: Vec<Value> = Vec::new();
             let mut fresh_at: Vec<usize> = Vec::new();
             for (id, ck_said, by, m) in checkpoint {
-                if let Some(mut turn) = kept.remove(&id) {
-                    let changed = turn.said.words != ck_said.words
-                        || turn.said.calls != ck_said.calls
-                        || turn.said.nothing != ck_said.nothing
-                        || turn.by != by;
-                    if changed {
-                        // The checkpoint restates the turn with different words: rewrite its last
-                        // row in place, the way last_version_wins reads the later record anyway.
-                        if let Some(&last) = turn.records.last() {
-                            for key in ["content", "toolCalls", "type", "timestamp", "tokens", "thoughts", "model"] {
-                                if let Some(v) = m.get(key) {
-                                    rows[last][key] = v.clone();
-                                }
-                            }
+                match kept.remove(&id).or_else(|| absent.remove(&id)) {
+                    Some(mut turn) if !turn.records.is_empty() => {
+                        let first = turn.records[0];
+                        gone[first] = false;
+                        rows[first] = m;
+                        for &r in &turn.records[1..] {
+                            gone[r] = false;
+                            let entry = rows[first].clone();
+                            rows[r] = entry;
                         }
                         turn.said = ck_said;
                         turn.by = by;
+                        ordered.push(turn);
                     }
-                    ordered.push(turn);
-                } else {
-                    let at = ordered.len();
-                    ordered.push(Turn {
-                        id,
-                        records: vec![],
-                        since: 0,
-                        by,
-                        said: ck_said,
-                    });
-                    fresh.push(m);
-                    fresh_at.push(at);
+                    Some(mut turn) => {
+                        // Compression moved its rows to the copies; the entry gets a row of its own.
+                        turn.said = ck_said;
+                        turn.by = by;
+                        turn.since = 0;
+                        fresh_at.push(ordered.len());
+                        ordered.push(turn);
+                        fresh.push(m);
+                    }
+                    None => {
+                        fresh_at.push(ordered.len());
+                        ordered.push(Turn { id, records: vec![], since: 0, by, said: ck_said });
+                        fresh.push(m);
+                    }
                 }
             }
             live = ordered;
-            // Only turns the checkpoint names for the first time get a row of their own, spliced
-            // where the checkpoint stands. Restated turns keep the rows they already had, so the
-            // number of rows follows the number of real messages, not the size of the checkpoint.
+            // Only an id with no row left gets a row of its own, spliced where the checkpoint
+            // stands. Restated and returning ids keep the rows they already had, so the number of
+            // rows follows the number of real messages, not the size of the checkpoints.
             if !fresh.is_empty() {
                 let at = i + 1;
                 gone.splice(at..at, vec![false; fresh.len()]);
@@ -154,6 +166,19 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
             if let Some(&at) = places.get(id) {
                 live[at].records.push(i);
                 live[at].said = said;
+            } else if let Some(mut turn) = absent.remove(id) {
+                // The message returns after an absence. The writer's loader takes it as a new
+                // insertion at the end, so this row is its row now; the rows it had are superseded
+                // and must not stand beside it as taken back.
+                for r in turn.records.drain(..) {
+                    rows[r] = Value::Null;
+                }
+                turn.records = vec![i];
+                turn.since = i;
+                turn.by = by;
+                turn.said = said;
+                places.insert(id.to_owned(), live.len());
+                live.push(turn);
             } else {
                 places.insert(id.to_owned(), live.len());
                 live.push(Turn { id: id.to_owned(), records: vec![i], since: i, by, said });

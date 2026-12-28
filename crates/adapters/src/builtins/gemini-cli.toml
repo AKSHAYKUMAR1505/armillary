@@ -15,8 +15,10 @@ docs_url = "https://geminicli.com/docs/"
 # Still "unverified" as a whole (session cwd/model and the user message shape have not been checked
 # against real files); 0.2.0 only corrects the tool call fields below (RV-ADP). 0.5.0 reads the legacy
 # $set.messages full-history checkpoints that Gemini CLI v0.44.0 to v0.63.0 wrote. 0.6.0 keeps their
-# entry order and does not expand every restated message into another row.
-adapter_version = "0.6.0-unverified"
+# entry order and does not expand every restated message into another row. 0.7.0 replaces a restated
+# message with the checkpoint entry whole and takes a returning message's row back out of taken back,
+# so a message stands in one place with the fields the writer's loader keeps.
+adapter_version = "0.7.0-unverified"
 
 [detection]
 binaries = ["gemini"]
