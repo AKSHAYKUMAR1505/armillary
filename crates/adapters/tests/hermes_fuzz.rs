@@ -3,7 +3,7 @@
 
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::get_builtin_adapter;
-use orrery_adapters::model::{ContentBlock, NormalizedSession};
+use orrery_adapters::model::{taken_back_id, ContentBlock, NormalizedSession};
 use std::fmt::Write as _;
 
 /// A small deterministic generator (xorshift64).
@@ -59,12 +59,16 @@ enum Layout {
     Mid,
     /// Has tool_call_id, active and compacted (current).
     Current,
+    /// Has tool_call_id and compacted but no active.
+    CompactedOnly,
 }
 
-/// Build one random database and the list of what each message should become.
-fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
+/// Build one random database and the lists of what the conversation and the taken back session
+/// should hold.
+fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>, Vec<Expected>) {
     let mut sql = String::new();
     let mut expected = Vec::new();
+    let mut expected_back = Vec::new();
 
     let _ = write!(
         sql,
@@ -80,12 +84,16 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
         Layout::Current => {
             let _ = write!(sql, "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0);\n");
         }
+        Layout::CompactedOnly => {
+            let _ = write!(sql, "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL, compacted INTEGER NOT NULL DEFAULT 0);\n");
+        }
     }
     let _ = write!(sql, "INSERT INTO sessions VALUES ('s', 1000.0, NULL, 'm', '/w', 't', 0, 0, NULL);\n");
 
     let message_count = 1 + rng.below(30);
     let mut call_counter = 0u64;
     let mut open_calls: Vec<String> = Vec::new();
+    let mut open_calls_back: Vec<String> = Vec::new();
     // Row ids are assigned by AUTOINCREMENT in insertion order. We track the id of each row
     // so the expected order can follow id even when timestamps go back.
     let mut row_id = 0i64;
@@ -98,19 +106,30 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
         } else {
             1000.0 + row_id as f64
         };
-        // Whether this row is taken back (only in the current layout).
+        // Whether this row is taken back (only in the current layout, which has active).
         let taken_back = layout == Layout::Current && rng.chance(1, 4);
-        let compacted = layout == Layout::Current && !taken_back && rng.chance(1, 8);
-        let active = if taken_back { 0 } else { 1 };
-        let ac_values = if layout == Layout::Current {
-            format!(", {active}, {}", if compacted { 1 } else { 0 })
-        } else {
-            String::new()
+        let compacted = match layout {
+            Layout::Current => !taken_back && rng.chance(1, 8),
+            Layout::CompactedOnly => rng.chance(1, 8),
+            _ => false,
         };
-        let ac_cols = if layout == Layout::Current {
-            ", active, compacted"
+        let active = if taken_back { 0 } else { 1 };
+        let ac_values = match layout {
+            Layout::Current => format!(", {active}, {}", if compacted { 1 } else { 0 }),
+            Layout::CompactedOnly => format!(", {}", if compacted { 1 } else { 0 }),
+            _ => String::new(),
+        };
+        let ac_cols = match layout {
+            Layout::Current => ", active, compacted",
+            Layout::CompactedOnly => ", compacted",
+            _ => "",
+        };
+
+        // The list this message goes into: the conversation, or the taken back session.
+        let (target, open) = if taken_back {
+            (&mut expected_back, &mut open_calls_back)
         } else {
-            ""
+            (&mut expected, &mut open_calls)
         };
 
         let kind = rng.below(10);
@@ -120,12 +139,10 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
                 let t = text(rng);
                 let esc = t.replace('\'', "''");
                 let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp{ac_cols}) VALUES ('s', 'user', '{esc}', {ts}{ac_values});\n");
-                if !taken_back {
-                    if t.is_empty() {
-                        expected.push(Expected::Empty);
-                    } else {
-                        expected.push(Expected::Text(t));
-                    }
+                if t.is_empty() {
+                    target.push(Expected::Empty);
+                } else {
+                    target.push(Expected::Text(t));
                 }
             }
             // Assistant text message.
@@ -133,12 +150,10 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
                 let t = text(rng);
                 let esc = t.replace('\'', "''");
                 let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp{ac_cols}) VALUES ('s', 'assistant', '{esc}', {ts}{ac_values});\n");
-                if !taken_back {
-                    if t.is_empty() {
-                        expected.push(Expected::Empty);
-                    } else {
-                        expected.push(Expected::Text(t));
-                    }
+                if t.is_empty() {
+                    target.push(Expected::Empty);
+                } else {
+                    target.push(Expected::Text(t));
                 }
             }
             // Assistant message with a tool call.
@@ -148,8 +163,13 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
                 let name = if rng.chance(1, 2) { "read" } else { "bash" };
                 let input = format!("{{\"path\":\"{}\"}}", text(rng));
                 // Sometimes use the OpenAI function shape, sometimes the flat shape.
+                // Sometimes the arguments are not valid JSON; they stay as text.
                 let tc_json = if rng.chance(1, 2) {
-                    format!("[{{\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{}\"}}}}]", input.replace('\\', "\\\\").replace('"', "\\\""))
+                    if rng.chance(1, 10) {
+                        format!("[{{\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"not json\"}}}}]")
+                    } else {
+                        format!("[{{\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{}\"}}}}]", input.replace('\\', "\\\\").replace('"', "\\\""))
+                    }
                 } else {
                     format!("[{{\"id\":\"{call_id}\",\"name\":\"{name}\",\"args\":{input}}}]")
                 };
@@ -161,36 +181,30 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
                 } else {
                     let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, timestamp{ac_cols}) VALUES ('s', 'assistant', '{esc}', NULL, '{tc_esc}', {ts}{ac_values});\n");
                 }
-                if !taken_back {
-                    if !t.is_empty() {
-                        expected.push(Expected::Text(t));
-                    }
-                    expected.push(Expected::Call(call_id.clone(), name.to_string()));
-                    // The call may get its answer later, or never.
-                    if rng.chance(3, 4) {
-                        open_calls.push(call_id);
-                    }
+                if !t.is_empty() {
+                    target.push(Expected::Text(t));
+                }
+                target.push(Expected::Call(call_id.clone(), name.to_string()));
+                // The call may get its answer later, or never.
+                if rng.chance(3, 4) {
+                    open.push(call_id);
                 }
             }
             // Tool result message.
             7..=8 => {
                 let t = text(rng);
                 let esc = t.replace('\'', "''");
-                if layout != Layout::Old && !open_calls.is_empty() && rng.chance(4, 5) {
-                    // Answer one of the open calls.
-                    let idx = rng.below(open_calls.len() as u64) as usize;
-                    let call_id = open_calls.remove(idx);
+                if layout != Layout::Old && !open.is_empty() && rng.chance(4, 5) {
+                    // Answer one of the open calls in the same session.
+                    let idx = rng.below(open.len() as u64) as usize;
+                    let call_id = open.remove(idx);
                     let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'tool', '{esc}', '{call_id}', {ts}{ac_values});\n");
-                    if !taken_back {
-                        expected.push(Expected::Result(call_id, t));
-                    }
+                    target.push(Expected::Result(call_id, t));
                 } else if layout != Layout::Old && rng.chance(1, 3) {
                     // A result without a matching call (orphaned).
                     let orphan = format!("orphan_{}", rng.below(1000));
                     let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'tool', '{esc}', '{orphan}', {ts}{ac_values});\n");
-                    if !taken_back {
-                        expected.push(Expected::Result(orphan, t));
-                    }
+                    target.push(Expected::Result(orphan, t));
                 } else {
                     // A tool message without a call id: stays text.
                     if layout == Layout::Old {
@@ -198,12 +212,10 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
                     } else {
                         let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'tool', '{esc}', NULL, {ts}{ac_values});\n");
                     }
-                    if !taken_back {
-                        if t.is_empty() {
-                            expected.push(Expected::Empty);
-                        } else {
-                            expected.push(Expected::Text(t));
-                        }
+                    if t.is_empty() {
+                        target.push(Expected::Empty);
+                    } else {
+                        target.push(Expected::Text(t));
                     }
                 }
             }
@@ -214,13 +226,11 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
                 } else {
                     let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'assistant', '', NULL, {ts}{ac_values});\n");
                 }
-                if !taken_back {
-                    expected.push(Expected::Empty);
-                }
+                target.push(Expected::Empty);
             }
         }
     }
-    (sql, expected)
+    (sql, expected, expected_back)
 }
 
 /// Flatten the reader output into the same shape as the generator's list.
@@ -263,13 +273,14 @@ fn four_thousand_seeded_histories_match_the_generators_list() {
     let mut rng = Rng(0xDEADBEEFCAFEF00D);
     let mut checked = 0usize;
     for i in 0..4000 {
-        // Cycle through the three layouts.
-        let layout = match i % 3 {
+        // Cycle through the four layouts.
+        let layout = match i % 4 {
             0 => Layout::Old,
             1 => Layout::Mid,
-            _ => Layout::Current,
+            2 => Layout::Current,
+            _ => Layout::CompactedOnly,
         };
-        let (sql, expected) = build(&mut rng, layout);
+        let (sql, expected, expected_back) = build(&mut rng, layout);
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("state.db");
         rusqlite::Connection::open(&path)
@@ -281,9 +292,35 @@ fn four_thousand_seeded_histories_match_the_generators_list() {
             home.path(),
         )
         .unwrap();
-        assert_eq!(sessions.len(), 1, "history {i}: expected one session");
-        let got = flatten(&sessions[0]);
-        assert_eq!(got, expected, "history {i} (layout={layout:?})");
+
+        let conversation = sessions
+            .iter()
+            .find(|s| s.session.native_parent_id.is_none())
+            .unwrap_or_else(|| panic!("history {i}: no conversation session"));
+        let got = flatten(conversation);
+        assert_eq!(got, expected, "history {i} conversation (layout={layout:?})");
+
+        if expected_back.is_empty() {
+            assert_eq!(sessions.len(), 1, "history {i}: expected one session (layout={layout:?})");
+        } else {
+            assert_eq!(sessions.len(), 2, "history {i}: expected two sessions (layout={layout:?})");
+            let back = sessions
+                .iter()
+                .find(|s| s.session.native_parent_id.is_some())
+                .unwrap_or_else(|| panic!("history {i}: no taken back session"));
+            assert_eq!(
+                back.session.native_id.as_deref(),
+                Some(taken_back_id("s").as_str()),
+                "history {i}: taken back native id"
+            );
+            assert_eq!(
+                back.session.native_parent_id.as_deref(),
+                Some("s"),
+                "history {i}: taken back parent"
+            );
+            let got_back = flatten(back);
+            assert_eq!(got_back, expected_back, "history {i} taken back (layout={layout:?})");
+        }
         checked += 1;
     }
     assert_eq!(checked, 4000);

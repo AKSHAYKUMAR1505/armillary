@@ -4,7 +4,7 @@
 
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::get_builtin_adapter;
-use orrery_adapters::model::{ContentBlock, NormalizedSession};
+use orrery_adapters::model::{taken_back_id, ContentBlock, NormalizedSession};
 
 fn read(sql: &str) -> Vec<NormalizedSession> {
     let home = tempfile::tempdir().unwrap();
@@ -83,6 +83,33 @@ const SCHEMA_OLD: &str = r#"
         tool_calls TEXT,
         tool_name TEXT,
         timestamp REAL NOT NULL
+    );
+"#;
+
+/// A schema with the compacted column but no active column. Without active there is no way to
+/// tell what was taken back, so every row reads in the conversation.
+const SCHEMA_COMPACTED_ONLY: &str = r#"
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        model TEXT,
+        cwd TEXT,
+        title TEXT,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        status TEXT
+    );
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        role TEXT NOT NULL,
+        content TEXT,
+        tool_call_id TEXT,
+        tool_calls TEXT,
+        tool_name TEXT,
+        timestamp REAL NOT NULL,
+        compacted INTEGER NOT NULL DEFAULT 0
     );
 "#;
 
@@ -174,11 +201,36 @@ fn a_tool_call_in_the_openai_function_shape_is_read() {
     assert_eq!(call, Some(&serde_json::json!({"path": "a.txt"})));
 }
 
-/// Rows that were taken back (active = 0 and not compacted) are not part of the conversation.
-/// Hermes rewind soft-deletes with active = 0 (_store/messages.py:1811-1817) and display reads
-/// use the active or compacted set (_store/messages_sql.py:53).
+/// Arguments that are not valid JSON stay as the text they are, not null. A model can send
+/// arguments that are not JSON (a partial stream, a hand-written call); the archive must not
+/// lose them.
 #[test]
-fn taken_back_rows_are_not_in_the_conversation() {
+fn arguments_that_are_not_json_stay_as_text() {
+    let sessions = read(&format!(
+        r#"{SCHEMA}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp) VALUES
+            ('s1', 'user', 'Read the file', NULL, NULL, NULL, 1001.0),
+            ('s1', 'assistant', NULL, NULL,
+             '[{{"id":"c1","type":"function","function":{{"name":"read_file","arguments":"not json at all"}}}}]', NULL, 1002.0),
+            ('s1', 'tool', 'file contents here', 'c1', NULL, 'read_file', 1003.0);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    let call = sessions[0].messages[1].blocks.iter().find_map(|b| match b {
+        ContentBlock::ToolCall { input, .. } => Some(input),
+        _ => None,
+    });
+    assert_eq!(call, Some(&serde_json::Value::String("not json at all".into())));
+}
+
+/// Rows that were taken back (active = 0 and not compacted) are not part of the conversation.
+/// They are kept in a session of their own beside it, as the engine does for Qwen and Gemini
+/// (normalize_apart in crates/adapters/src/engine.rs). Hermes rewind soft-deletes with active = 0
+/// (_store/messages.py:1811-1817) and display reads use the active or compacted set
+/// (_store/messages_sql.py:53).
+#[test]
+fn taken_back_rows_are_kept_in_a_session_of_their_own() {
     let sessions = read(&format!(
         r#"{SCHEMA}
         INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
@@ -191,9 +243,12 @@ fn taken_back_rows_are_not_in_the_conversation() {
             ('s1', 'assistant', 'second answer', 1006.0, 1, 0);
         "#
     ));
-    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions.len(), 2);
+
+    // The conversation has the live rows only.
+    let conversation = sessions.iter().find(|s| s.session.native_parent_id.is_none()).unwrap();
     assert_eq!(
-        blocks(&sessions[0]),
+        blocks(conversation),
         [
             "text:first question",
             "text:first answer",
@@ -201,6 +256,41 @@ fn taken_back_rows_are_not_in_the_conversation() {
             "text:second answer",
         ]
     );
+
+    // The taken back session has the taken back rows, named after its first user line.
+    let back = sessions.iter().find(|s| s.session.native_parent_id.is_some()).unwrap();
+    assert_eq!(
+        blocks(back),
+        [
+            "text:taken back question",
+            "text:taken back answer",
+        ]
+    );
+    assert_eq!(back.session.native_id.as_deref(), Some(taken_back_id("s1").as_str()));
+    assert_eq!(back.session.native_parent_id.as_deref(), Some("s1"));
+    assert_eq!(back.session.title.as_deref(), Some("Taken back: taken back question"));
+    assert_eq!(back.session.parent_id, Some(conversation.session.id.clone()));
+
+    // The taken back messages keep their native ids (the row ids), so the archive can match
+    // them against what the conversation already holds.
+    let back_native_ids: Vec<_> = back.messages.iter().map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(back_native_ids, [Some("3"), Some("4")]);
+}
+
+/// A taken back session without a user line is called "Taken back turns", as the engine does.
+#[test]
+fn a_taken_back_session_without_a_user_line_is_called_taken_back_turns() {
+    let sessions = read(&format!(
+        r#"{SCHEMA}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted) VALUES
+            ('s1', 'user', 'question', 1001.0, 1, 0),
+            ('s1', 'assistant', 'taken back answer only', 1002.0, 0, 0);
+        "#
+    ));
+    assert_eq!(sessions.len(), 2);
+    let back = sessions.iter().find(|s| s.session.native_parent_id.is_some()).unwrap();
+    assert_eq!(back.session.title.as_deref(), Some("Taken back turns"));
 }
 
 /// A compacted row (active = 0 but compacted = 1) stays in the conversation. It is part of the
@@ -223,6 +313,33 @@ fn a_compacted_row_stays_in_the_conversation() {
             "text:question",
             "text:summary of earlier turns",
             "text:answer",
+        ]
+    );
+}
+
+/// A database with the compacted column but no active column reads every row in the conversation.
+/// Without active there is no way to tell what was taken back; filtering on compacted alone
+/// would hide nearly all rows.
+#[test]
+fn a_database_with_compacted_but_no_active_reads_every_row() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_COMPACTED_ONLY}
+        INSERT INTO sessions VALUES ('s1', 1000.0, NULL, NULL, '/work', NULL, 0, 0, NULL);
+        INSERT INTO messages (session_id, role, content, timestamp, compacted) VALUES
+            ('s1', 'user', 'hello', 1001.0, 0),
+            ('s1', 'assistant', 'reading', 1002.0, 0),
+            ('s1', 'tool', 'the output', 1003.0, 0),
+            ('s1', 'assistant', 'summary', 1004.0, 1);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:hello",
+            "text:reading",
+            "text:the output",
+            "text:summary",
         ]
     );
 }

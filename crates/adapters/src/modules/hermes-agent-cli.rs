@@ -8,8 +8,8 @@
 
 use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::model::{
-    normalized_message_id, normalized_session_id, ContentBlock, Message, NormalizedSession,
-    Session, SourceProvenance, Usage, UsageObservation, UsageSemantics,
+    normalized_message_id, normalized_session_id, taken_back_id, ContentBlock, Message,
+    NormalizedSession, Session, SourceProvenance, Usage, UsageObservation, UsageSemantics,
 };
 use crate::modules::{extract_files_from_value, table_columns, table_exists};
 use crate::readers::jsonl::ReaderError;
@@ -135,7 +135,8 @@ pub fn read_from_snapshot(
         let started_at = started_f64.and_then(real_to_ms);
         let ended_at = ended_f64.and_then(real_to_ms);
 
-        let mut messages = Vec::new();
+        let mut conversation_messages: Vec<Message> = Vec::new();
+        let mut taken_back_messages: Vec<Message> = Vec::new();
 
         if has_messages {
             let msg_cols = table_columns(conn, "messages");
@@ -148,28 +149,20 @@ pub fn read_from_snapshot(
             let has_active = msg_cols.contains("active");
             let has_compacted = msg_cols.contains("compacted");
 
-            // Rows that were taken back (a rewind, a regenerate) have active = 0 and are not
-            // compacted. Hermes itself does not show them (persistence/sqlite/_store/messages_sql.py:53
-            // reads the active or compacted set, _store/messages.py:1811-1817 sets active = 0 on
-            // rewind). Older databases have no such columns and read as before.
-            let filter = match (has_active, has_compacted) {
-                (true, true) => " AND (COALESCE(active, 1) != 0 OR COALESCE(compacted, 0) != 0)",
-                (true, false) => " AND COALESCE(active, 1) != 0",
-                (false, true) => " AND COALESCE(compacted, 0) != 0",
-                (false, false) => "",
-            };
-
             // Hermes reads conversation rows by id: its timestamps are not monotonic
             // (persistence/sqlite/conversation/_store/messages.py:1466-1473).
+            // All rows are read; which are taken back is decided below from the active and
+            // compacted columns, so that they can be kept in a session of their own.
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1{} ORDER BY id ASC",
+                "SELECT id, {}, {}, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY id ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content { "content" } else { "NULL" },
                 if has_tool_name { "tool_name" } else { "NULL" },
                 if has_tool_calls { "tool_calls" } else { "NULL" },
                 if has_tool_call_id { "tool_call_id" } else { "NULL" },
                 if has_ts { "timestamp" } else { "NULL" },
-                filter
+                if has_active { "active" } else { "NULL" },
+                if has_compacted { "compacted" } else { "NULL" },
             );
 
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
@@ -181,10 +174,12 @@ pub fn read_from_snapshot(
                     let tool_calls_raw: Option<String> = m_row.get(4).ok();
                     let tool_call_id: Option<String> = m_row.get(5).ok();
                     let ts: Option<f64> = m_row.get(6).ok();
-                    Ok((id, role, content, tool_name, tool_calls_raw, tool_call_id, ts))
+                    let active: Option<i64> = m_row.get(7).ok();
+                    let compacted: Option<i64> = m_row.get(8).ok();
+                    Ok((id, role, content, tool_name, tool_calls_raw, tool_call_id, ts, active, compacted))
                 }) {
                     for m_res in m_rows.flatten() {
-                        let (id, role_opt, content_opt, tool_name_opt, tool_calls_raw, tool_call_id_opt, ts_f64) =
+                        let (id, role_opt, content_opt, tool_name_opt, tool_calls_raw, tool_call_id_opt, ts_f64, active, compacted) =
                             m_res;
                         let role = role_opt.unwrap_or_else(|| "user".to_string());
                         let at = ts_f64.and_then(real_to_ms);
@@ -234,10 +229,14 @@ pub fn read_from_snapshot(
                                         .unwrap_or("unknown")
                                         .to_string();
 
+                                    // Arguments that are not valid JSON stay as the text they are, not null.
                                     let input_val = function
                                         .and_then(|f| f.get("arguments"))
                                         .and_then(|v| v.as_str())
-                                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                        .map(|s| {
+                                            serde_json::from_str::<Value>(s)
+                                                .unwrap_or_else(|_| Value::String(s.to_string()))
+                                        })
                                         .or_else(|| tc.get("args").cloned())
                                         .or_else(|| tc.get("input").cloned())
                                         .unwrap_or(Value::Null);
@@ -273,8 +272,28 @@ pub fn read_from_snapshot(
                             });
                         }
 
-                        let seq = (messages.len() + 1) as u32;
+                        // Rows that were taken back (a rewind, a regenerate) have active = 0 and are not
+                        // compacted. Hermes itself does not show them in the conversation
+                        // (persistence/sqlite/_store/messages_sql.py:53 reads the active or compacted set,
+                        // _store/messages.py:1811-1817 sets active = 0 on rewind). They are kept in a
+                        // session of their own beside the conversation. A database with compacted but no
+                        // active column reads every row in the conversation: without active there is no
+                        // way to tell what was taken back.
+                        let is_taken_back = match (has_active, has_compacted) {
+                            (true, true) => {
+                                active.unwrap_or(1) == 0 && compacted.unwrap_or(0) == 0
+                            }
+                            (true, false) => active.unwrap_or(1) == 0,
+                            (false, _) => false,
+                        };
+
                         let native_msg_id = id.to_string();
+                        let target = if is_taken_back {
+                            &mut taken_back_messages
+                        } else {
+                            &mut conversation_messages
+                        };
+                        let seq = (target.len() + 1) as u32;
                         let m_id = normalized_message_id(
                             &session_id,
                             Some(&native_msg_id),
@@ -283,7 +302,7 @@ pub fn read_from_snapshot(
                             seq,
                         );
 
-                        messages.push(Message {
+                        target.push(Message {
                             id: m_id,
                             session_id: session_id.clone(),
                             native_id: Some(native_msg_id),
@@ -297,7 +316,11 @@ pub fn read_from_snapshot(
             }
         }
 
-        let turns = messages
+        let status = native_status.unwrap_or_else(|| "unknown".to_string());
+
+        // The conversation session keeps the session-level tokens; they are cumulative for the
+        // whole session and cannot be split per message.
+        let conv_turns = conversation_messages
             .iter()
             .filter(|m| {
                 m.role == "user"
@@ -319,29 +342,111 @@ pub fn read_from_snapshot(
         }
         let usage = Usage::from_observations(observations).unwrap_or_default();
 
-        let status = native_status.unwrap_or_else(|| "unknown".to_string());
-
-        sessions.push(NormalizedSession {
+        let conversation = NormalizedSession {
             session: Session {
-                id: session_id,
+                id: session_id.clone(),
                 agent_id: adapter.id.clone(),
                 installation_id: None,
-                native_id: Some(raw_id),
+                native_id: Some(raw_id.clone()),
                 provenance: provenance.clone(),
-                project_root: cwd,
-                title,
+                project_root: cwd.clone(),
+                title: title.clone(),
                 started_at,
                 ended_at,
-                model,
+                model: model.clone(),
                 status: status.clone(),
                 completion: super::completion_from_native(&status, ended_at, "sessions.ended_at"),
-                turns,
+                turns: conv_turns,
                 usage,
                 parent_id: None,
                 native_parent_id: None,
             },
-            messages,
-        });
+            messages: conversation_messages,
+        };
+
+        sessions.push(conversation);
+
+        // The turns that were taken back go in a session of their own beside the conversation,
+        // as the engine does for Qwen and Gemini (normalize_apart in crates/adapters/src/engine.rs).
+        // The archive moves them there from the conversation on the next import
+        // (set_taken_back_apart in crates/archive/src/archive.rs), so nothing already stored is
+        // lost. Tokens stay with the conversation: Hermes stores them cumulatively per session.
+        if !taken_back_messages.is_empty() {
+            let back_native_id = taken_back_id(&raw_id);
+            let back_session_id = normalized_session_id(
+                &provenance.store.id,
+                Some(&back_native_id),
+                &provenance.source_path,
+            );
+
+            // Renumber and re-identify the messages for the taken-back session. The native_id
+            // (the row id) stays the same, so the archive can match them against what the
+            // conversation already holds.
+            let mut back_messages = taken_back_messages;
+            for (i, m) in back_messages.iter_mut().enumerate() {
+                m.seq = (i + 1) as u32;
+                m.session_id = back_session_id.clone();
+                m.id = normalized_message_id(
+                    &back_session_id,
+                    m.native_id.as_deref(),
+                    &provenance.key(),
+                    provenance.generation,
+                    m.seq,
+                );
+            }
+
+            let back_turns = back_messages
+                .iter()
+                .filter(|m| {
+                    m.role == "user"
+                        && m.blocks.iter().any(|b| {
+                            matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
+                        })
+                })
+                .count() as u32;
+
+            // The title names the first user line, as the engine does ("Taken back: ..." after
+            // its first user line, or "Taken back turns").
+            let asked = back_messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .flat_map(|m| &m.blocks)
+                .find_map(|b| match b {
+                    ContentBlock::Text { text } => {
+                        text.lines().map(str::trim).find(|line| !line.is_empty())
+                    }
+                    _ => None,
+                });
+            let back_title = Some(match asked {
+                Some(line) if line.chars().count() > 60 => {
+                    format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())
+                }
+                Some(line) => format!("Taken back: {line}"),
+                None => "Taken back turns".into(),
+            });
+
+            sessions.push(NormalizedSession {
+                session: Session {
+                    id: back_session_id.clone(),
+                    agent_id: adapter.id.clone(),
+                    installation_id: None,
+                    native_id: Some(back_native_id),
+                    provenance: provenance.clone(),
+                    project_root: cwd,
+                    title: back_title,
+                    started_at,
+                    ended_at,
+                    model,
+                    status: status.clone(),
+                    completion: super::completion_from_native(&status, ended_at, "sessions.ended_at"),
+                    turns: back_turns,
+                    usage: Usage::default(),
+                    parent_id: Some(session_id.clone()),
+                    native_parent_id: Some(raw_id.clone()),
+                },
+                messages: back_messages,
+            });
+        }
     }
 
     Ok(sessions)
