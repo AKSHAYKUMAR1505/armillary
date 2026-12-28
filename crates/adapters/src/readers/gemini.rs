@@ -5,14 +5,27 @@ use std::collections::{HashMap, HashSet};
 
 /// What chatCompressionService.ts puts after the summary and before the messages that it keeps.
 const SUMMARY_TAKEN: &str = "Got it. Thanks for the additional context!";
+/// What it can write in a copy for a reply that had only thoughts (historyHardening.ts), and for a picture.
+const NO_REPLY: &str = "[The previous response was interrupted before it completed.]";
+const NO_PICTURE: &str = "[Binary content omitted from previous turn to conserve memory]";
 
 /// A message that Gemini CLI still works with. A changed one has several records.
 struct Turn {
     id: String,
     records: Vec<usize>,
+    /// The record that had this id first.
+    since: usize,
     /// By the user or the model, or none for a note of the program, which is never part of a turn.
     by: Option<bool>,
+    said: Said,
+}
+#[derive(Default)]
+struct Said {
     words: String,
+    /// The ids of the tools that were called or that answered.
+    calls: Vec<String>,
+    /// Whether it says nothing, or has only thoughts. The copies leave such a turn out.
+    nothing: bool,
 }
 
 /// Names the parent of a subagent's chat, and tells which records were taken back.
@@ -21,6 +34,7 @@ pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
     let mut gone = vec![false; rows.len()];
     let mut live: Vec<Turn> = Vec::new();
     let mut places = HashMap::new();
+    let mut last_patch = 0;
     for i in 0..rows.len() {
         if let Some(id) = rows[i]["$rewindTo"].as_str() {
             if let Some(&at) = places.get(id) {
@@ -29,22 +43,23 @@ pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
             }
         } else if rows[i]["$patch"].is_object() {
             let patch = rows[i]["$patch"].take();
-            if apply(&patch, rows, &mut live, &places, &mut gone) {
+            if apply(&patch, rows, &mut live, &places, last_patch, &mut gone) {
                 places = places_of(&live);
             }
+            last_patch = i;
         } else if let Some(id) = rows[i]["id"].as_str() {
             let by = match rows[i]["type"].as_str() {
                 Some("user") => Some(true),
                 Some("gemini") => Some(false),
                 _ => None,
             };
-            let words = words(&rows[i]["content"]);
+            let said = said(&rows[i]["content"], &rows[i]["toolCalls"]);
             if let Some(&at) = places.get(id) {
                 live[at].records.push(i);
-                live[at].words = words;
+                live[at].said = said;
             } else {
                 places.insert(id.to_owned(), live.len());
-                live.push(Turn { id: id.to_owned(), records: vec![i], by, words });
+                live.push(Turn { id: id.to_owned(), records: vec![i], since: i, by, said });
             }
         }
     }
@@ -65,17 +80,50 @@ fn places_of(live: &[Turn]) -> HashMap<String, usize> {
     live.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect()
 }
 
-fn words(content: &Value) -> String {
-    let part = |p: &Value| match p {
-        Value::String(text) => text.clone(),
-        p if p["thought"] == true => String::new(),
-        p => p["text"].as_str().unwrap_or_default().to_owned(),
-    };
-    let text = match content {
-        Value::Array(parts) => parts.iter().map(part).collect(),
-        one => part(one),
-    };
-    text.trim().to_owned()
+fn said(content: &Value, tools: &Value) -> Said {
+    let one = std::slice::from_ref(content);
+    let parts = content.as_array().map_or(one, Vec::as_slice);
+    let mut said = Said { nothing: true, ..Said::default() };
+    for part in parts.iter().filter(|p| p["thought"] != true) {
+        let words = part.as_str().or_else(|| part["text"].as_str()).unwrap_or_default();
+        if words != NO_PICTURE && words != NO_REPLY {
+            said.words.push_str(words);
+        }
+        said.nothing &= part.is_null() || words == NO_REPLY || (words.is_empty() && (part.is_string() || part["text"].is_string()));
+        let call = ["functionCall", "functionResponse"].iter().find_map(|kind| part[kind]["id"].as_str());
+        said.calls.extend(call.map(str::to_owned));
+    }
+    if let Some(tools) = tools.as_array().filter(|t| !t.is_empty()) {
+        said.calls = tools.iter().filter_map(|t| t["id"].as_str().map(str::to_owned)).collect();
+        said.nothing = false;
+    }
+    said.words = said.words.trim().to_owned();
+    said
+}
+
+/// The words to compare. Gemini CLI saves a reply without invisible characters and HTML comments, but copies it
+/// with them (geminiChat.ts). Joined turns can have other spaces between them.
+fn bare(by: Option<bool>, words: &str) -> String {
+    let mut words = words.to_owned();
+    if by == Some(false) {
+        words.retain(|c| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'));
+        // What is left around a comment can be one too. A reply has no hundred of them inside each other.
+        for _ in 0..100 {
+            let mut rest = words.as_str();
+            let mut kept = String::with_capacity(rest.len());
+            while let Some((before, after)) = rest.split_once("<!--").and_then(|(b, a)| Some((b, a.split_once("-->")?.1))) {
+                kept.push_str(before);
+                rest = after;
+            }
+            if rest.len() == words.len() {
+                break;
+            }
+            kept.push_str(rest);
+            words = kept;
+        }
+    }
+    words.retain(|c| !c.is_whitespace());
+    words
 }
 
 /// A patch says how the messages for the model differ from the file now. It takes back the last turns if nothing
@@ -86,6 +134,7 @@ fn apply(
     rows: &mut [Value],
     live: &mut Vec<Turn>,
     places: &HashMap<String, usize>,
+    last_patch: usize,
     gone: &mut [bool],
 ) -> bool {
     let ids = |list: &Value| -> Vec<String> {
@@ -96,9 +145,14 @@ fn apply(
     for update in std::iter::once(patch).chain(patch["updates"].as_array().into_iter().flatten()) {
         let turn = update["id"].as_str().and_then(|id| places.get(id)).map(|at| &mut live[*at]);
         if let (Some(turn), Some(content)) = (turn, update.get("content")) {
-            let now = words(content);
-            summarized |= !now.contains(&turn.words) && !turn.words.contains(&now);
-            turn.words = now;
+            let mut now = said(content, &Value::Null);
+            let (a, b) = (bare(turn.by, &turn.said.words), bare(turn.by, &now.words));
+            summarized |= !a.contains(&b) && !b.contains(&a);
+            if now.calls.is_empty() && !turn.said.calls.is_empty() {
+                now.calls = std::mem::take(&mut turn.said.calls);
+                now.nothing = false;
+            }
+            turn.said = now;
         }
     }
     let removed: HashSet<_> = ids(&patch["removeIds"]).into_iter().filter(|id| places.contains_key(id)).collect();
@@ -109,13 +163,13 @@ fn apply(
     let out = |t: &Turn| removed.contains(&t.id);
     // A prompt that looks like a command is only skipped when a chat is resumed (isIgnoredUserContent).
     let skipped = |t: &Turn| {
-        t.by == Some(true) && ["/", "?", "<session_context>", "<hook_context>"].iter().any(|s| t.words.starts_with(s))
+        t.by == Some(true) && ["/", "?", "<session_context>", "<hook_context>"].iter().any(|s| t.said.words.starts_with(s))
     };
     if let Some(first) = live.iter().position(|t| t.by.is_some() && out(t) && !skipped(t)) {
         if !summarized && live[first..].iter().all(|t| t.by.is_none() || out(t)) {
             live[first..].iter().filter(|t| out(t)).flat_map(|t| &t.records).for_each(|r| gone[*r] = true);
         } else {
-            drop_copies(rows, live, &removed);
+            drop_copies(rows, live, &removed, last_patch);
         }
     }
     live.retain(|t| !removed.contains(&t.id));
@@ -124,24 +178,54 @@ fn apply(
     true
 }
 
-/// After a summary the last messages are written once more under new ids. The first record of each is the one to
-/// keep, and it goes by the new id from here on.
-fn drop_copies(rows: &mut [Value], live: &mut [Turn], removed: &HashSet<String>) {
-    let (old, new): (Vec<_>, Vec<_>) =
-        (0..live.len()).filter(|i| live[*i].by.is_some()).partition(|i| removed.contains(&live[*i].id));
-    let Some(taken) = new.iter().rposition(|i| live[*i].words == SUMMARY_TAKEN) else { return };
-    let copies = &new[taken + 1..];
+/// After a summary the last messages are written once more under new ids, all since the last patch. The first
+/// record of each is the one to keep, and it goes by the new id from here on. Nothing is left out unless the copies
+/// are the end of the chat, turn by turn.
+fn drop_copies(rows: &mut [Value], live: &mut [Turn], removed: &HashSet<String>, last_patch: usize) {
+    let new = |t: &Turn| t.since > last_patch && !removed.contains(&t.id);
+    let Some(taken) = live.iter().position(|t| new(t) && t.said.words == SUMMARY_TAKEN) else { return };
+    let old = joined(live, (0..taken).filter(|i| removed.contains(&live[*i].id)));
+    let copies = joined(live, (taken + 1..live.len()).filter(|i| new(&live[*i])));
     let Some(old) = old.len().checked_sub(copies.len()).map(|start| &old[start..]) else { return };
-    let same = |(a, b): (&usize, &usize)| {
-        a < b && live[*a].by == live[*b].by && live[*a].words == live[*b].words
-    };
-    if !old.iter().zip(copies).all(same) {
+    if !old.iter().zip(&copies).all(|(a, b)| (a.by, &a.words, &a.calls) == (b.by, &b.words, &b.calls)) {
         return;
     }
-    for (old, copy) in old.iter().zip(copies) {
-        let first = std::mem::take(&mut live[*old].records);
-        for record in std::mem::replace(&mut live[*copy].records, first) {
-            rows[record] = Value::Null;
+    for (old, copy) in old.iter().zip(&copies) {
+        // One copy can stand for several turns. It goes by the first of them then.
+        let one_each = old.turns.len() == copy.turns.len();
+        let mut first: Vec<Vec<usize>> = vec![vec![]; copy.turns.len()];
+        for (n, turn) in old.turns.iter().enumerate() {
+            first[if one_each { n } else { 0 }].append(&mut live[*turn].records);
+        }
+        for (turn, first) in copy.turns.iter().zip(first) {
+            for record in std::mem::replace(&mut live[*turn].records, first) {
+                rows[record] = Value::Null;
+            }
         }
     }
+}
+
+/// Turns of one side in a row.
+struct Joined {
+    by: Option<bool>,
+    words: String,
+    calls: Vec<String>,
+    turns: Vec<usize>,
+}
+/// The turns as the copies have them: Gemini CLI makes one of those that follow each other from the same side, such
+/// as what the editor shows and the prompt (coalesceConsecutiveRoles in geminiChat.ts).
+fn joined(live: &[Turn], which: impl Iterator<Item = usize>) -> Vec<Joined> {
+    let mut all: Vec<Joined> = Vec::new();
+    for i in which.filter(|i| live[*i].by.is_some()) {
+        let Turn { by, said, .. } = &live[i];
+        match all.last_mut() {
+            Some(last) if said.nothing || last.by == *by => {
+                last.words += &bare(*by, &said.words);
+                last.calls.extend_from_slice(&said.calls);
+                last.turns.push(i);
+            }
+            _ => all.push(Joined { by: *by, words: bare(*by, &said.words), calls: said.calls.clone(), turns: vec![i] }),
+        }
+    }
+    all
 }

@@ -63,6 +63,25 @@ fn an_archive_of_an_earlier_version_takes_the_new_reading() {
     }
 }
 
+#[test]
+fn an_archive_with_the_copies_of_a_compressed_chat_keeps_one_of_each() {
+    let from = |id: &str, kind: &str, parts: Value| json!({"id": id, "timestamp": "2026-12-01T12:01:00.000Z", "type": kind, "content": parts});
+    let mut lines = chat()[..3].to_vec();
+    lines.extend([
+        from("e3", "user", json!([{"text": "Editor"}])), chat()[3].clone(), chat()[4].clone(),
+        from("c1", "user", json!([{"text": "Summary"}])),
+        from("c2", "gemini", json!([{"text": "Got it. Thanks for the additional context!"}])),
+        from("c3", "user", json!([{"text": "Editor"}, {"text": "Cobalt"}])),
+        from("c4", "gemini", json!([{"text": "Denim <!-- blue -->"}])),
+        json!({"$patch": {"removeIds": ["m1", "m2", "e3", "m3", "m4"]}}),
+    ]);
+    let lab = Lab::new("gemini-cli");
+    lab.write(CHAT, &lines);
+    lab.import_as_before("0.3.0-unverified");
+    let words = ["Amber", "Bronze", "Editor", "Cobalt", "Denim", "Summary", "Got it. Thanks for the additional context!"];
+    assert_eq!(lab.import(), [told("s", None, None, &words, 6)]);
+}
+
 /// Gemini CLI once copied the chats of a project to a folder with a new name.
 #[test]
 fn an_older_copy_in_another_project_folder_does_not_bring_them_back() {

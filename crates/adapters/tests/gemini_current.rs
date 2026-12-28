@@ -111,6 +111,77 @@ fn a_compressed_chat_keeps_its_turns_once() {
     assert_eq!(back, ["Two", "Second", "Three", "Third"]);
 }
 
+fn compressed(copies: &[Value], removed: &[&str]) -> Vec<Value> {
+    let mut lines = vec![
+        from_history("c1", "user", json!([{"text": "<state_snapshot>"}])),
+        from_history("c2", "gemini", json!([{"text": "Got it. Thanks for the additional context!"}])),
+    ];
+    lines.extend_from_slice(copies);
+    lines.push(json!({"$patch": {"removeIds": removed}}));
+    lines
+}
+
+/// geminiChat.ts saves a reply without HTML comments and invisible characters. The history, which is copied, has them.
+#[test]
+fn a_reply_with_a_comment_or_an_emoji_is_there_once() {
+    let raw = "Use \u{200b}this:\n<!-- <!-- a --> page -->\n<b>\u{1f469}\u{200d}\u{1f4bb}</b> ";
+    let saved = "Use this:\n page -->\n<b>\u{1f469}\u{1f4bb}</b>";
+    let start = [user("u1", "One"), reply("a1", "First"), user("u2", "Two"), reply("a2", saved)];
+    let copies = [from_history("c3", "user", json!([{"text": "Two"}])), from_history("c4", "gemini", json!([{"text": raw}]))];
+    let lines = [&start[..], &compressed(&copies, &["u1", "a1", "u2", "a2"])].concat();
+    let whole = ["One", "First", "Two", saved, "<state_snapshot>", "Got it. Thanks for the additional context!"];
+    assert_eq!(read(&lines), (whole.map(str::to_owned).to_vec(), vec![]));
+    // The next sync writes the reply over the saved one. That is no summary, so a cancel in it still counts.
+    let sync = json!({"$patch": {"updates": [{"id": "a2", "content": [{"text": raw}]}], "removeIds": ["u3"]}});
+    let read = read(&[&start[..], &[user("u3", "Wait"), sync]].concat());
+    assert_eq!(read, (["One", "First", "Two", saved].map(str::to_owned).to_vec(), vec!["Wait".into()]));
+}
+
+/// coalesceConsecutiveRoles makes one copy of what the editor shows and the prompt, stripThoughts leaves out a turn
+/// that has only thoughts, and a history that ends with one gets a note in its place.
+#[test]
+fn turns_of_one_side_in_a_row_are_there_once() {
+    let answer = json!([{"functionResponse": {"id": "t1", "name": "ls", "response": {"output": "sky"}}}]);
+    let mut called = reply("a2", "");
+    called["toolCalls"] = json!([{"id": "t1", "name": "ls", "args": {}, "status": "success", "timestamp": TIME, "result": answer}]);
+    let lines = [
+        &[user("u1", "One"), reply("a1", "First"), user("e2", "The editor shows a.rs"), user("u2", "Two"), called,
+          from_history("r2", "user", answer.clone()), reply("a3", "")][..],
+        &compressed(&[
+            from_history("c3", "user", json!([{"text": "The editor shows a.rs"}, {"text": "Two"}])),
+            from_history("c4", "gemini", json!([{"functionCall": {"id": "t1", "name": "ls", "args": {}}}])),
+            from_history("c5", "user", answer.clone()),
+            from_history("c6", "gemini", json!([{"text": "[The previous response was interrupted before it completed.]"}])),
+        ], &["u1", "a1", "e2", "u2", "a2", "r2", "a3"]),
+    ].concat();
+    let start = ["One", "First"].map(str::to_owned);
+    let turn = ["The editor shows a.rs", "Two"].map(str::to_owned);
+    let summary = ["<state_snapshot>", "Got it. Thanks for the additional context!"].map(str::to_owned);
+    assert_eq!(read(&lines), ([&start[..], &turn, &summary].concat(), vec![]));
+    let back = read(&[&lines[..], &[json!({"$rewindTo": "c3"})]].concat());
+    assert_eq!(back, ([&start[..], &summary].concat(), turn.to_vec()));
+}
+
+/// Words that were said again are no copies: only what came with the summary is.
+#[test]
+fn only_what_came_with_the_summary_is_a_copy() {
+    let same = |a: &str, b: &str| [from_history(a, "user", json!([{"text": "Two"}])), from_history(b, "gemini", json!([{"text": "Second"}]))];
+    let lines = [
+        &[user("u1", "One"), reply("a1", "First"), user("u2", "Two"), reply("a2", "Second")][..],
+        &compressed(&same("c3", "c4"), &["u1", "a1", "u2", "a2"]),
+        &[user("u5", "Two"), reply("a5", "Second"), json!({"$patch": {"removeIds": ["c3", "c4"]}})],
+    ].concat();
+    let whole = ["One", "First", "Two", "Second", "<state_snapshot>", "Got it. Thanks for the additional context!", "Two", "Second"];
+    assert_eq!(read(&lines), (whole.map(str::to_owned).to_vec(), vec![]));
+    // Another tool was called, so the turns are not the same.
+    let call = |id: &str| json!([{"functionCall": {"id": id, "name": "ls", "args": {}}}]);
+    let lines = [
+        &[user("u1", "One"), reply("a1", "First"), user("u2", "Two"), from_history("a2", "gemini", call("t1"))][..],
+        &compressed(&[from_history("c3", "user", json!([{"text": "Two"}])), from_history("c4", "gemini", call("t2"))], &["u1", "a1", "u2", "a2"]),
+    ].concat();
+    assert_eq!(read(&lines).0.iter().filter(|w| *w == "Two").count(), 2);
+}
+
 /// local-executor.ts gives the compressed history the ids of the first messages.
 #[test]
 fn a_compressed_subagent_chat_keeps_its_words() {
