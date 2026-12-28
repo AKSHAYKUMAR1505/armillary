@@ -424,10 +424,8 @@ fn json_words(json: &str) -> String {
             rest.find(|c: char| c.is_ascii_whitespace() || "]},".contains(c)).unwrap_or(rest.len())
         };
         let (word, after) = rest.split_at(len);
-        words.push(match serde_json::from_str::<String>(word) {
-            Ok(text) if is_string => text,
-            _ => word.to_string(),
-        });
+        let text = if is_string { serde_json::from_str(word).ok() } else { None };
+        words.push(text.unwrap_or_else(|| word.to_string()));
         rest = after;
     }
     words.join(" ")
