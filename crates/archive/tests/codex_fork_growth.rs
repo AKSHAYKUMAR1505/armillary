@@ -123,7 +123,7 @@ impl ForkFiles {
         ordinal = boundary_end + 1;
         let parent_path = dir.join(rollout_name(PARENT));
         let child_path = dir.join(rollout_name(FORK));
-        let mut f = Self {
+        let f = Self {
             _temp: temp,
             root,
             adapter,

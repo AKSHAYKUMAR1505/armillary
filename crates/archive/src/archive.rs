@@ -375,7 +375,7 @@ impl Archive {
         validate_batch(batch)?;
         let dated = with_task_times(tx, batch)?;
         // A growing fork child read without its parent is merged with what is stored, see the guard below.
-        let mut merged_batch: Option<ImportBatch> = None;
+        let merged_batch: ImportBatch;
         let mut fork_merged: BTreeSet<String> = BTreeSet::new();
         let mut batch = dated.as_ref().unwrap_or(batch);
         let prior: Option<(String, bool)> = tx
@@ -408,8 +408,8 @@ impl Archive {
                 match merge {
                     ForkMerge::Merged(merged, sessions) => {
                         fork_merged = sessions;
-                        merged_batch = Some(merged);
-                        batch = merged_batch.as_ref().expect("just set");
+                        merged_batch = merged;
+                        batch = &merged_batch;
                     }
                     ForkMerge::Refused(reason) => return Ok(shorter_fork(reason)),
                 }
@@ -464,8 +464,8 @@ impl Archive {
             match merge {
                 ForkMerge::Merged(merged, sessions) => {
                     fork_merged = sessions;
-                    merged_batch = Some(merged);
-                    batch = merged_batch.as_ref().expect("just set");
+                    merged_batch = merged;
+                    batch = &merged_batch;
                 }
                 ForkMerge::Refused(reason) => return Ok(shorter_fork(reason)),
             }
