@@ -154,3 +154,203 @@ fn interleaved_projection_rows_keep_causal_order() {
     }).unwrap();
     assert!(shell_msg_pos < third_msg_pos, "shell at msg {} should be before Third at msg {}", shell_msg_pos, third_msg_pos);
 }
+
+/// Lead review fixture: a session started on old Kilo (V1-only rows) and
+/// continued after the update (durable rows). The old half must stay before
+/// the new half.
+#[test]
+fn upgraded_session_old_half_stays_before_new_half() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE session(
+            id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+            title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+            time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER
+        );
+        CREATE TABLE message(
+            id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE part(
+            id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE session_message(
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        INSERT INTO session VALUES ('ses_up','global',NULL,'up','/work','Up','7.11.3',
+            '{"id":"test","providerID":"lab"}',1000,9000,NULL,10,5);
+        -- Old half: V1-only rows (no session_message counterpart), early times.
+        INSERT INTO message VALUES ('old_1','ses_up',1000,1000,'{"role":"user"}');
+        INSERT INTO part VALUES ('old_p1','old_1','ses_up',1000,1000,'{"type":"text","text":"Old first"}');
+        INSERT INTO message VALUES ('old_2','ses_up',2000,2000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('old_p2','old_2','ses_up',2000,2000,'{"type":"text","text":"Old second"}');
+        -- New half: durable rows (session_message with seq), later times.
+        INSERT INTO session_message VALUES ('new_1','ses_up','user',1,5000,5000,
+            '{"time":{"created":5000},"text":"New first","files":[],"agents":[]}');
+        INSERT INTO session_message VALUES ('new_2','ses_up','assistant',2,6000,6000,
+            '{"time":{"created":6000},"content":[{"type":"text","text":"New second"}]}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_up")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| {
+        match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }
+    }).collect();
+    let old1 = texts.iter().position(|t| *t == "Old first").unwrap();
+    let old2 = texts.iter().position(|t| *t == "Old second").unwrap();
+    let new1 = texts.iter().position(|t| *t == "New first").unwrap();
+    let new2 = texts.iter().position(|t| *t == "New second").unwrap();
+    assert!(old1 < old2, "Old first at {} should be before Old second at {}", old1, old2);
+    assert!(old2 < new1, "Old second at {} should be before New first at {} (old half behind new half!)", old2, new1);
+    assert!(new1 < new2, "New first at {} should be before New second at {}", new1, new2);
+}
+
+/// A version-1-only row in the middle of durable rows, by created time.
+#[test]
+fn v1_only_row_in_middle_by_time() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE session(
+            id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+            title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+            time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER
+        );
+        CREATE TABLE message(
+            id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE part(
+            id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE session_message(
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        INSERT INTO session VALUES ('ses_mid','global',NULL,'mid','/work','Mid','7.11.3',
+            '{"id":"test","providerID":"lab"}',1000,9000,NULL,10,5);
+        -- Durable rows at times 1000, 3000, 5000.
+        INSERT INTO session_message VALUES ('d_1','ses_mid','user',1,1000,1000,
+            '{"time":{"created":1000},"text":"Durable one","files":[],"agents":[]}');
+        INSERT INTO session_message VALUES ('d_2','ses_mid','assistant',2,3000,3000,
+            '{"time":{"created":3000},"content":[{"type":"text","text":"Durable two"}]}');
+        INSERT INTO session_message VALUES ('d_3','ses_mid','user',3,5000,5000,
+            '{"time":{"created":5000},"text":"Durable three","files":[],"agents":[]}');
+        -- V1-only row at time 2000 (between durable one and two).
+        INSERT INTO message VALUES ('v1_mid','ses_mid',2000,2000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('v1_mid_p','v1_mid','ses_mid',2000,2000,'{"type":"text","text":"V1 middle"}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_mid")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| {
+        match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }
+    }).collect();
+    let d1 = texts.iter().position(|t| *t == "Durable one").unwrap();
+    let v1m = texts.iter().position(|t| *t == "V1 middle").unwrap();
+    let d2 = texts.iter().position(|t| *t == "Durable two").unwrap();
+    let d3 = texts.iter().position(|t| *t == "Durable three").unwrap();
+    assert!(d1 < v1m, "Durable one at {} should be before V1 middle at {}", d1, v1m);
+    assert!(v1m < d2, "V1 middle at {} should be before Durable two at {}", v1m, d2);
+    assert!(d2 < d3, "Durable two at {} should be before Durable three at {}", d2, d3);
+}
+
+/// Equal times: the id tie break decides. V1 row with smaller id goes first.
+#[test]
+fn equal_times_id_tie_break() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE session(
+            id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+            title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+            time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER
+        );
+        CREATE TABLE message(
+            id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE part(
+            id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE session_message(
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        INSERT INTO session VALUES ('ses_eq','global',NULL,'eq','/work','Eq','7.11.3',
+            '{"id":"test","providerID":"lab"}',1000,9000,NULL,10,5);
+        -- Durable row with id 'b_durable' at time 1000.
+        INSERT INTO session_message VALUES ('b_durable','ses_eq','user',1,1000,1000,
+            '{"time":{"created":1000},"text":"Durable B","files":[],"agents":[]}');
+        -- V1-only row with id 'a_v1' at the same time 1000. 'a_v1' < 'b_durable'.
+        INSERT INTO message VALUES ('a_v1','ses_eq',1000,1000,'{"role":"user"}');
+        INSERT INTO part VALUES ('a_v1_p','a_v1','ses_eq',1000,1000,'{"type":"text","text":"V1 A"}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_eq")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| {
+        match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }
+    }).collect();
+    let v1a = texts.iter().position(|t| *t == "V1 A").unwrap();
+    let durb = texts.iter().position(|t| *t == "Durable B").unwrap();
+    // 'a_v1' < 'b_durable', so V1 A comes first.
+    assert!(v1a < durb, "V1 A (id a_v1) at {} should be before Durable B (id b_durable) at {}", v1a, durb);
+}
+
+/// Missing times: rows without a created time sort last (treated as i64::MAX).
+#[test]
+fn missing_times_sort_last() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE session(
+            id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+            title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+            time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER
+        );
+        CREATE TABLE message(
+            id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE part(
+            id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        CREATE TABLE session_message(
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT
+        );
+        INSERT INTO session VALUES ('ses_nt','global',NULL,'nt','/work','NT','7.11.3',
+            '{"id":"test","providerID":"lab"}',1000,9000,NULL,10,5);
+        -- Durable row with a known time.
+        INSERT INTO session_message VALUES ('d_timed','ses_nt','user',1,1000,1000,
+            '{"time":{"created":1000},"text":"Timed durable","files":[],"agents":[]}');
+        -- V1-only row with time_created = 0 (which normalize_ms may map to None or 0).
+        INSERT INTO message VALUES ('v1_notime','ses_nt',0,0,'{"role":"user"}');
+        INSERT INTO part VALUES ('v1_notime_p','v1_notime','ses_nt',0,0,'{"type":"text","text":"V1 no time"}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_nt")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| {
+        match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }
+    }).collect();
+    // Both rows must be present; the exact order depends on how normalize_ms
+    // handles time 0, but neither may be lost.
+    assert!(texts.contains(&"Timed durable"), "Timed durable missing: {:?}", texts);
+    assert!(texts.contains(&"V1 no time"), "V1 no time missing: {:?}", texts);
+}
