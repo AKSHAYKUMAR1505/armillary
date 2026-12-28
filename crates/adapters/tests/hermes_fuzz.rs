@@ -649,17 +649,16 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
         rows[i].content.len() + rows[i].calls.iter().map(|c| c.name.len() + c.input.replace('"', "??").len()).sum::<usize>()
     };
     let most = |group: &[usize], shown: usize| -> usize {
-        let mut best = shown;
-        for &i in group.iter().filter(|&&i| rows[i].active == 0) {
-            if said(i) != said(best) && (size(i) > size(best) || (size(i) == size(best) && i < best)) {
-                best = i;
+        if group.iter().all(|&i| said(i) == said(shown)) {
+            return shown;
+        }
+        let mut best: Option<usize> = None;
+        for &i in group.iter().filter(|&&i| i == shown || rows[i].active == 0) {
+            if best.is_none_or(|b| size(i) > size(b)) {
+                best = Some(i);
             }
         }
-        // Of equal copies that are longer than the shown one, the first.
-        if best != shown {
-            best = *group.iter().find(|&&i| rows[i].active == 0 && said(i) == said(best)).unwrap();
-        }
-        best
+        best.unwrap()
     };
 
     // Union-find: rows that share the display key, or a message_uid with equal content, are
