@@ -401,6 +401,36 @@ fn tool_input_text(input: &Value) -> String {
     tool_text(input)
 }
 
+/// A continued Cline task can hold a tool result that was a list of content parts as that list's
+/// JSON text (legacy-task-handling.ts:32). Index the decoded list, not the JSON text: in the text
+/// a line break is the two characters \n, and Search would read the first word of the next line
+/// as part of one longer word. Only a list is decoded, the shape the migration writes and the only
+/// one a join can pair with a list; an object or any other string keeps its text as it is. Above
+/// either limit the text is indexed as it is, exactly as before, so no word is found less than
+/// before. The structure limit keeps a hostile text from decoding into far more memory than its
+/// own size; it also counts structure characters inside strings, which only ever sends a text back
+/// to the way it was indexed before. serde_json rejects nesting beyond its depth limit, so deep
+/// text falls back the same way.
+const TOOL_RESULT_JSON_BYTES: usize = 16 * 1024 * 1024;
+const TOOL_RESULT_JSON_STRUCTURE: usize = 1_000_000;
+
+fn tool_result_text(output: &Value) -> String {
+    if let Value::String(text) = output {
+        if text.len() <= TOOL_RESULT_JSON_BYTES && text.trim_start().starts_with('[') {
+            let structure = text
+                .bytes()
+                .filter(|&b| matches!(b, b'{' | b'}' | b'[' | b']' | b',' | b':'))
+                .count();
+            if structure <= TOOL_RESULT_JSON_STRUCTURE {
+                if let Ok(decoded @ Value::Array(_)) = serde_json::from_str(text) {
+                    return tool_text(&decoded);
+                }
+            }
+        }
+    }
+    tool_text(output)
+}
+
 impl ContentBlock {
     pub fn search_text(&self) -> String {
         match self {
@@ -409,7 +439,7 @@ impl ContentBlock {
             Self::ToolCall {
                 name, input, files, ..
             } => format!("{} {} {}", name, tool_input_text(input), files.join(" ")),
-            Self::ToolResult { output, .. } => tool_text(output),
+            Self::ToolResult { output, .. } => tool_result_text(output),
             Self::Edit {
                 path,
                 before,

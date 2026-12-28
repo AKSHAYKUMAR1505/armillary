@@ -174,12 +174,15 @@ An import may replace a session only when it preserves the earlier content.
   another importer version read them, only those at a time the new file has no count for.
 - Cline can give a task new message IDs and times when it continues it in a session of the
   same store. Compare blocks with their roles in order, putting tool blocks before the joined
-  text of each message. A result list can become the same list encoded as JSON text. The final
-  assistant reply may grow, or the last user text may gain Cline's exact resume warning after
-  a newline. Keep the session if it has the entire task, even across message boundaries.
-  Keep earlier task times and the higher cumulative token counts. A saved copy of that task
-  can go only when its source and original identity are certain and the session keeps all
-  its words and counts. Each repair updates the document and search index atomically.
+  text of each message. A result list can become the same list encoded as JSON text, and Search
+  indexes that text as the list it encodes, within a bounded size; above the limit it indexes the
+  text as it is. The final assistant reply may grow, or the last user text may gain Cline's exact
+  resume warning after a newline. Keep the session if it has the entire task, even across message
+  boundaries. Keep earlier task times and the higher cumulative token counts. A saved copy of that
+  task can go only when its source and original identity are certain, where a saved usage record
+  that names another ID refuses it and with no record the folder ID and the word proof decide, and
+  the session keeps all its words and counts. Each repair updates the document and search index
+  atomically.
 - When two transcripts of Cline, Roo Code, Kilo Code or Continue disagree, both stay. The folder
   order in SPEC.md says which one is the session. The other one is a saved copy under its source
   path ID with no native session ID. Its messages take IDs under that session and its usage stays

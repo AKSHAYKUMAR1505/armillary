@@ -2247,10 +2247,14 @@ fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
     }
     let id = stable_session_id(&copy.provenance.store.id, folder);
     // task_metadata.json can override the folder's id. A saved copy has no native id any more,
-    // but the reader named its count with the original one. Without that evidence leave it alone.
-    // When the API or UI file was primary, the reader always used the folder name.
-    if path.ends_with("/task_metadata.json") && !matches!(&copy.usage.observations[..],
-        [o] if o.event_id == stable_id("usage-summary", &[&id]) && o.semantics == UsageSemantics::Cumulative)
+    // but the reader named its count with the original one. A saved count that names another id
+    // refuses the join. The file Cline really writes has no task id and no counts, so without any
+    // record the folder id and the word proof below are enough. When the API or UI file was
+    // primary, the reader always used the folder name.
+    if path.ends_with("/task_metadata.json")
+        && !copy.usage.observations.is_empty()
+        && !matches!(&copy.usage.observations[..],
+            [o] if o.event_id == stable_id("usage-summary", &[&id]) && o.semantics == UsageSemantics::Cumulative)
     {
         return Ok(false);
     }

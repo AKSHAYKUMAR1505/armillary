@@ -220,13 +220,35 @@ fn convs() -> Vec<Conv> {
     ]
 }
 
-fn write_task(root: &Path, c: &Conv) {
-    write(root, &format!("tasks/{}/task_metadata.json", c.id), &format!(
+/// task_metadata.json as the tests have always written it: a writer that puts the task id and the
+/// token counts into the file, which the reader picks up when they are present.
+fn invented_task_metadata(c: &Conv) -> String {
+    format!(
         r#"{{"taskId":"{}","task":"{}","workspace":"/workspace/proj","timestamp":1791800000000,"tokensIn":120,"tokensOut":30}}"#,
         c.id, c.words[0]
-    ));
+    )
+}
+
+/// task_metadata.json as Cline itself writes it (v3.89.2 disk.ts getTaskMetadata): context
+/// tracking fields only. No task id and no counts at the top level, so the reader takes the
+/// folder's id and saves no count, even though model_usage holds numbers of its own.
+fn real_task_metadata(_c: &Conv) -> String {
+    serde_json::json!({
+        "files_in_context": ["main.ts", "src/lib.rs"],
+        "model_usage": {"claude-sonnet-4": {"totalTokensIn": 120, "totalTokensOut": 30}},
+        "environment_history": [{"ts": FIRST, "text": "<environment_details>main.ts is open</environment_details>"}]
+    })
+    .to_string()
+}
+
+fn write_task_with_meta(root: &Path, c: &Conv, meta: &str) {
+    write(root, &format!("tasks/{}/task_metadata.json", c.id), meta);
     write(root, &format!("tasks/{}/api_conversation_history.json", c.id), c.task_api);
     write(root, &format!("tasks/{}/ui_messages.json", c.id), c.task_ui);
+}
+
+fn write_task(root: &Path, c: &Conv) {
+    write_task_with_meta(root, c, &invented_task_metadata(c));
 }
 
 fn write_session(root: &Path, c: &Conv) {
@@ -661,7 +683,11 @@ const FIRST: i64 = 1_791_800_000_000;
 const RESUMED: i64 = FIRST + 100_000;
 
 fn continued(root: &Path, c: &Conv, counts: Option<(u64, u64)>) {
-    write_task(root, c);
+    continued_with(root, c, counts, &invented_task_metadata(c));
+}
+
+fn continued_with(root: &Path, c: &Conv, counts: Option<(u64, u64)>, meta: &str) {
+    write_task_with_meta(root, c, meta);
     let times: Vec<_> = (0..4).map(|i| serde_json::json!({"ts": FIRST + i * 1000})).collect();
     write(root, &format!("tasks/{}/ui_messages.json", c.id), &serde_json::to_string(&times).unwrap());
     let mut body: serde_json::Value = serde_json::from_str(&c.session_messages).unwrap();
@@ -691,6 +717,19 @@ fn saved_copy(mut b: ImportBatch) -> ImportBatch {
         m.id = normalized_message_id(&s.id, m.native_id.as_deref(), &b.source.key(), b.source.generation, m.seq);
     }
     b
+}
+
+/// The same task as read from another data folder: the store moves, and every id derived from it
+/// moves with it, so the copy is consistent within its own store. Message ids are re-derived by
+/// `saved_copy` under the copy's own id and key.
+fn restamp_to_other_store(b: &mut ImportBatch) {
+    b.source.store = StoreIdentity::new("cline", "fixture://cline-other-mac", "synthetic");
+    let n = &mut b.sessions[0];
+    n.session.provenance = b.source.clone();
+    n.session.id = normalized_session_id(&b.source.store.id, n.session.native_id.as_deref(), &b.source.source_path);
+    for o in &mut n.session.usage.observations {
+        o.event_id = stable_id("usage-summary", &[&n.session.id]);
+    }
 }
 
 fn doubled(db: &Path, root: &Path) {
@@ -766,6 +805,102 @@ fn old_copies_heal_without_an_import_and_stay_healed() {
     }
 }
 
+/// The metadata file Cline really writes has no task id and no token counts, only context
+/// tracking fields, so the reader saves no count for the task. The repair must not wait for a
+/// record that never exists: with no record the folder id and the word proof are enough. Heals
+/// with the files present and with them gone, and a later start and a later import change
+/// nothing. On the old source the guard wanted exactly one saved count, so nothing ever healed.
+#[test]
+fn real_task_metadata_heals_and_stays_healed() {
+    let all = convs();
+    let shapes: [(&str, fn(&Conv) -> String); 2] = [
+        ("real", real_task_metadata),
+        ("title-only", |c| format!(r#"{{"task":"{}"}}"#, c.words[0])),
+    ];
+    for (label, make_meta) in shapes {
+        for gone in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("archive.db");
+            let root = dir.path().join("cline");
+            for c in &all {
+                continued_with(&root, c, Some((10, 5)), &make_meta(c));
+            }
+            doubled(&db, &root);
+            if gone {
+                fs::remove_dir_all(&root).unwrap();
+            }
+            let a = Archive::open(&db).unwrap();
+            assert_eq!((a.stats().unwrap().sessions, a.stats().unwrap().messages), (8, 49), "{label} gone={gone}");
+            a.refresh_search(|| false).unwrap();
+            assert_eq!(a.stats().unwrap().messages, 33, "{label} gone={gone}");
+            check_one_document(&a, "healed", &all);
+            // The task had no counts of its own; the session's counts and the task's times stay.
+            for c in &all {
+                check_details(&a, c, (10, 5));
+            }
+            let stats = a.stats().unwrap();
+            drop(a);
+            let a = Archive::open(&db).unwrap();
+            for _ in 0..2 {
+                if !gone {
+                    scan(&a, &root, "cline");
+                }
+                a.refresh_search(|| false).unwrap();
+                assert_eq!(a.stats().unwrap(), stats, "{label} gone={gone}");
+                check_one_document(&a, "again", &all);
+                assert!(a.recent_diagnostics(10).unwrap().is_empty(), "{label} gone={gone}");
+            }
+        }
+    }
+}
+
+/// Two saved copies of one task, as when two versions each kept the task under a different one of
+/// its files: the metadata file and the API file. A copy whose words the session has goes; a copy
+/// that went another way stays. No word is lost, and what stays is whole.
+#[test]
+fn two_saved_copies_of_one_task_are_joined_or_kept_without_loss() {
+    let c = convs().remove(0);
+    for divergent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archive.db");
+        let root = dir.path().join("cline");
+        let second = dir.path().join("cline-second");
+        continued(&root, &c, Some((10, 5)));
+        // The same task under its API file only, as a reader without the metadata file sees it.
+        let api = if divergent { c.task_api.replace("broken", "different") } else { c.task_api.to_string() };
+        write(&second, "tasks/conv-a/api_conversation_history.json", &api);
+        let times: Vec<_> = (0..4).map(|i| serde_json::json!({"ts": FIRST + i * 1000})).collect();
+        write(&second, "tasks/conv-a/ui_messages.json", &serde_json::to_string(&times).unwrap());
+        let a = Archive::open(&db).unwrap();
+        a.register_agent(&agent("cline")).unwrap();
+        for b in read(&root, "cline").into_iter().chain(read(&second, "cline")) {
+            let b = if b.source.source_path.starts_with("tasks/") { saved_copy(b) } else { b };
+            assert!(a.import_batch(&b).unwrap().applied, "divergent={divergent}");
+        }
+        assert_eq!(a.stats().unwrap().sessions, 3, "divergent={divergent}");
+        a.refresh_search(|| false).unwrap();
+        if divergent {
+            // The copy that went another way stays; the matching one is gone.
+            assert_eq!(a.stats().unwrap().sessions, 2, "divergent={divergent}");
+            assert_eq!(hits(&a, "different"), 1, "divergent={divergent}");
+            assert_eq!(hits(&a, "broken"), 1, "divergent={divergent}");
+            for w in c.words {
+                assert!(hits(&a, w) >= 1, "divergent={divergent} word {w} lost");
+            }
+        } else {
+            assert_eq!(a.stats().unwrap().sessions, 1, "divergent={divergent}");
+            check_one_document(&a, "joined", std::slice::from_ref(&c));
+            check_details(&a, &c, (120, 30));
+        }
+        // A later start changes nothing.
+        let stats = a.stats().unwrap();
+        drop(a);
+        let a = Archive::open(&db).unwrap();
+        a.refresh_search(|| false).unwrap();
+        assert_eq!(a.stats().unwrap(), stats, "divergent={divergent}");
+    }
+}
+
 #[test]
 fn task_times_and_running_totals_survive_in_either_order() {
     let c = convs().remove(0);
@@ -804,20 +939,20 @@ fn task_times_and_running_totals_survive_in_either_order() {
 #[test]
 fn uncertain_saved_copies_stay_even_when_the_titles_match() {
     let c = convs().remove(0);
-    for case in ["word", "other", "overridden", "unknown", "backup", "roo-code", "counts"] {
+    for case in ["word", "other", "overridden", "backup", "roo-code", "counts", "realword", "twostores"] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("archive.db");
         let root = dir.path().join("cline");
-        continued(&root, &c, Some(if case == "counts" { (200, 5) } else { (10, 5) }));
-        let meta = "tasks/conv-a/task_metadata.json";
+        let meta = if case == "realword" { real_task_metadata(&c) } else { invented_task_metadata(&c) };
+        continued_with(&root, &c, Some(if case == "counts" { (200, 5) } else { (10, 5) }), &meta);
+        let meta_path = "tasks/conv-a/task_metadata.json";
         match case {
-            "word" => write(&root, "tasks/conv-a/api_conversation_history.json", &c.task_api.replace("broken", "different")),
+            "word" | "realword" => write(&root, "tasks/conv-a/api_conversation_history.json", &c.task_api.replace("broken", "different")),
             "other" => {
-                write(&root, meta, r#"{"taskId":"other","task":"alfaone","tokensIn":120}"#);
+                write(&root, meta_path, r#"{"taskId":"other","task":"alfaone","tokensIn":120}"#);
                 fs::rename(root.join("tasks/conv-a"), root.join("tasks/other")).unwrap();
             }
-            "overridden" => write(&root, meta, r#"{"taskId":"other","task":"alfaone","tokensIn":120}"#),
-            "unknown" => write(&root, meta, r#"{"task":"alfaone"}"#),
+            "overridden" => write(&root, meta_path, r#"{"taskId":"other","task":"alfaone","tokensIn":120}"#),
             _ => {}
         }
         let a = Archive::open(&db).unwrap();
@@ -832,6 +967,9 @@ fn uncertain_saved_copies_stay_even_when_the_titles_match() {
                     b.source.adapter_id = case.into();
                     b.sessions[0].session.agent_id = case.into();
                 }
+                if case == "twostores" {
+                    restamp_to_other_store(&mut b);
+                }
                 b.sessions[0].session.provenance = b.source.clone();
                 b = saved_copy(b);
             }
@@ -841,8 +979,84 @@ fn uncertain_saved_copies_stay_even_when_the_titles_match() {
         a.refresh_search(|| false).unwrap();
         assert_eq!(a.sessions_query(&Default::default()).unwrap(), before, "{case}");
         assert_eq!(hits(&a, "alfaone"), 2, "{case}");
-        assert_eq!(hits(&a, "different"), usize::from(case == "word"));
+        assert_eq!(hits(&a, "different"), usize::from(matches!(case, "word" | "realword")), "{case}");
     }
+}
+
+/// A tool result with a picture and several lines of text. The old task wrote the list; the
+/// continuation writes the list as its JSON text, where a line break is the two characters \n.
+/// Search must find the first word of every line once the task is joined into the session, on a
+/// fresh import and on the repair of an archive an older version doubled. On the old source the
+/// joined session indexed the JSON text and read the word after \n as part of one longer word.
+#[test]
+fn picture_result_with_several_lines_is_found_once_joined() {
+    let c = Conv {
+        id: "conv-p",
+        words: &["pickone", "picktwo", "pickthree", "pickfour", "pickfive", "picksix", "pickseven", "pickeight", "picknine"],
+        new_words: &["pickeight", "picknine"],
+        task_api: r#"[
+ {"role":"user","content":[{"type":"text","text":"pickone fix the bug in main.ts"}],"ts":1791800000000},
+ {"role":"assistant","content":[{"type":"text","text":"picktwo I will read the file."},{"type":"tool_use","id":"toolu_p1","name":"read_file","input":{"path":"shot.png"}}],"ts":1791800001000},
+ {"role":"user","content":[
+   {"type":"tool_result","tool_use_id":"toolu_p1","call_id":"call_p1","content":[
+     {"type":"text","text":"pickthree first line\npickfour second line\npickfive third line"},
+     {"type":"image","source":{"type":"base64","data":"iVBORw0KGgoAAAANSUhEUg==","media_type":"image/png"}}
+   ]},
+   {"type":"text","text":"picksix <environment_details>main.ts is open</environment_details>"}
+ ], "ts":1791800002000},
+ {"role":"assistant","content":[{"type":"text","text":"pickseven the bug is on line 42."}],"ts":1791800003000}
+]"#,
+        task_ui: r#"[
+ {"ts":1791800000000,"type":"say","say":"text","text":"pickone fix the bug in main.ts"},
+ {"ts":1791800003000,"type":"say","say":"text","text":"pickseven the bug is on line 42."}
+]"#,
+        session_messages: format!(r#"{{"version":1,"updated_at":"2026-10-11T10:20:00.000Z","agent":"lead","sessionId":"conv-p","origin":"vscode","messages":[
+ {{"id":"msg_p1","role":"user","content":[{{"type":"text","text":"pickone fix the bug in main.ts"}}],"ts":1791800000000}},
+ {{"id":"msg_p2","role":"assistant","content":[{{"type":"text","text":"picktwo I will read the file."}},{{"type":"tool_use","id":"toolu_p1","name":"read_file","input":{{"path":"shot.png"}}}}],"ts":1791800001000}},
+ {{"id":"msg_p3_tool_toolu_p1","role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_p1","name":"","content":"[{{\"type\":\"text\",\"text\":\"pickthree first line\\npickfour second line\\npickfive third line\"}},{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"data\":\"iVBORw0KGgoAAAANSUhEUg==\",\"media_type\":\"image/png\"}}}}]"}}],"ts":1791800002000}},
+ {{"id":"msg_p3","role":"user","content":[{{"type":"text","text":"picksix <environment_details>main.ts is open</environment_details>"}}],"ts":1791800002000}},
+ {{"id":"msg_p4","role":"assistant","content":[{{"type":"text","text":"pickseven the bug is on line 42."}}],"ts":1791800003000}},
+ {{"id":"msg_p5","role":"user","content":[{{"type":"text","text":"{WARNING}"}}],"ts":1791800004000}},
+ {{"id":"msg_p6","role":"user","content":[{{"type":"text","text":"pickeight now fix it please"}}],"ts":1791800005000}},
+ {{"id":"msg_p7","role":"assistant","content":[{{"type":"text","text":"picknine fixed it."}}],"ts":1791800006000}}
+]}}"#),
+    };
+    // Fresh import, whole and in steps: one document, every word once, also the first word of the
+    // second and third line of the picture result, and no word glued to the escape character.
+    for steps in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_task(root, &c);
+        if !steps {
+            write_session(root, &c);
+        }
+        let a = Archive::in_memory().unwrap();
+        scan(&a, root, "cline");
+        if steps {
+            write_session(root, &c);
+            scan(&a, root, "cline");
+        }
+        assert_eq!(a.stats().unwrap().sessions, 1, "steps={steps}");
+        for w in c.words {
+            assert_eq!(hits(&a, w), 1, "steps={steps} word {w}");
+        }
+        assert_eq!(hits(&a, "npickfour"), 0, "steps={steps}");
+        assert_eq!(hits(&a, "npickfive"), 0, "steps={steps}");
+    }
+    // The repair of an archive an older version doubled: the same words once the copy is joined.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+    continued(&root, &c, Some((10, 5)));
+    doubled(&db, &root);
+    let a = Archive::open(&db).unwrap();
+    assert_eq!(a.stats().unwrap().sessions, 2);
+    a.refresh_search(|| false).unwrap();
+    assert_eq!(a.stats().unwrap().sessions, 1);
+    for w in c.words {
+        assert_eq!(hits(&a, w), 1, "repair word {w}");
+    }
+    assert_eq!(hits(&a, "npickfour"), 0);
 }
 
 #[test]

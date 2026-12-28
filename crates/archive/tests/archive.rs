@@ -760,6 +760,37 @@ fn search_decodes_only_one_bounded_argument_container() {
     }
 }
 
+#[test]
+fn search_decodes_only_one_bounded_result_list() {
+    let rendered = |s: &str| ContentBlock::ToolResult {
+        call_id: "c".into(),
+        output: serde_json::json!(s),
+        is_error: None,
+    }
+    .search_text();
+    // A list written as its JSON text is indexed as the list: the line break becomes a real one.
+    assert_eq!(rendered(r#"["a\nb", "c"]"#), "a\nb c");
+    let parts = rendered(r#"[{"type":"text","text":"a\nb"}]"#);
+    assert!(parts.contains("a\nb") && !parts.contains("a\\nb"), "{parts:?}");
+    // A large picture result above 1 MiB still decodes, so the word after the line break is found.
+    let large = format!(
+        r#"[{{"type":"text","text":"firstline\nscreenshotword"}},{{"type":"image","source":{{"type":"base64","data":"{}"}}}}]"#,
+        "A".repeat(2 * 1024 * 1024)
+    );
+    assert!(rendered(&large).contains("firstline\nscreenshotword"));
+    // Only a list within both limits is decoded; anything else keeps its text exactly as it is.
+    for s in [
+        r#"echo a\nb"#.to_string(),
+        r#"{"a": "b\nc"}"#.to_string(),
+        r#"[1, 2"#.to_string(),
+        format!("[\"{}\"]", "x".repeat(16 * 1024 * 1024 + 1)),
+        format!("[{}]", vec!["0"; 1_000_001].join(",")),
+        format!("{}1{}", "[".repeat(150), "]".repeat(150)),
+    ] {
+        assert_eq!(rendered(&s), s);
+    }
+}
+
 fn multiline_tool() -> ImportBatch {
     tool_batch("p")
 }
