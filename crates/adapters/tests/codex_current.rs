@@ -98,9 +98,16 @@ fn paginated_fork_reads_only_its_frozen_prefix() {
     assert_eq!(n.messages.len(), 2);
     assert!(matches!(&n.messages[0].blocks[0], ContentBlock::Text { text } if text == "Shared"));
     assert!(matches!(&n.messages[1].blocks[0], ContentBlock::Text { text } if text == "Only fork"));
+    // An offset beyond the parent's readable prefix means no copy can be
+    // used; the child is read alone with its own messages, not dropped.
     child["payload"]["history_base"]["end_byte_offset"] = json!(later.len());
-    fs::write(path, format!("{child}\n")).unwrap();
-    assert!(read(temp.path()).iter().any(|b| b.read_status == ReadStatus::Failed));
+    fs::write(path, format!("{child}\n{}\n", said(fork, 3, "Only fork"))).unwrap();
+    let batches = read(temp.path());
+    let n = batches.iter().flat_map(|b| &b.sessions)
+        .find(|s| s.session.native_id.as_deref() == Some(fork))
+        .expect("child must be read alone when no parent copy is usable");
+    assert_eq!(n.messages.len(), 1);
+    assert!(matches!(&n.messages[0].blocks[0], ContentBlock::Text { text } if text == "Only fork"));
 }
 
 #[test]
