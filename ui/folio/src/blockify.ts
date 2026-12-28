@@ -217,13 +217,11 @@ export function buildBlocks(messages: Message[], toolCalls: ToolCall[]): BlockPl
   const blocks = sortedMessages.map(blockifyMessage);
 
   const notes = [...toolCalls].sort((a, b) => a.seq - b.seq).map(toNote);
+  // Both are in seq order: go along the blocks once, not from the first one for every note.
+  let last = 0;
   for (const note of notes) {
-    let anchor: FolioBlock | null = null;
-    for (const block of blocks) {
-      if (block.seq <= note.seq) anchor = block;
-      else break;
-    }
-    if (!anchor) anchor = blocks[0] ?? null;
+    while (last + 1 < blocks.length && blocks[last + 1].seq <= note.seq) last += 1;
+    const anchor = blocks[last];
     if (anchor) {
       note.anchorIndex = anchor.index;
       note.anchorSeq = anchor.seq;

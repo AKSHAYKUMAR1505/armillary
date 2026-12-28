@@ -17,6 +17,7 @@
     "allow-pty-close",
     "allow-import-now",
     "allow-sessions-query",
+    "allow-projects-list",
     "allow-session-get",
     "allow-messages-page",
     "allow-import-diagnostics",

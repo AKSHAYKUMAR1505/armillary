@@ -42,6 +42,7 @@ function fakeClient(count = 12) {
   const client: ArchiveClient = {
     ...base,
     sessions_query: (f) => base.sessions_query(f),
+    projects_list: () => base.projects_list(),
     session_get: (id) => base.session_get(id),
     messages_page: (id, l, o) => base.messages_page(id, l, o),
     async search(query, filter) {
@@ -199,6 +200,62 @@ describe("Search View (SPEC 2.7)", () => {
     expect(screen.getByText("Search every session you have archived.")).toBeInTheDocument();
     expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("offers every project without reading a session", async () => {
+    const { client } = fakeClient(1);
+    const sessions = vi.spyOn(client, "sessions_query");
+    client.projects_list = async () => [{ root: "/work/zeta", sessions: 2 }, { root: "/work/alpha", sessions: 1 }];
+    setArchiveClient(client);
+    render(<SearchView />);
+    const project = screen.getByRole("combobox", { name: "Project" });
+    await waitFor(() => expect(within(project).getAllByRole("option").map((o) => o.textContent)).toEqual(["All projects", "alpha", "zeta"]));
+    expect(sessions).not.toHaveBeenCalled();
+  });
+
+  it("looks up only the last of what is typed while a search runs", async () => {
+    const { client, calls } = fakeClient(1);
+    const answers: Array<() => void> = [];
+    const search = client.search;
+    client.search = async (query, filter) => {
+      await new Promise<void>((resolve) => answers.push(resolve));
+      return search(query, filter);
+    };
+    setArchiveClient(client);
+    render(<SearchView initialQuery="l" />);
+    await waitFor(() => expect(answers).toHaveLength(1));
+    await userEvent.type(screen.getByRole("searchbox"), "antern");
+    expect(answers).toHaveLength(1);
+    await act(async () => answers[0]());
+    await waitFor(() => expect(answers).toHaveLength(2));
+    expect(screen.getByText("Searching")).toBeInTheDocument();
+    await act(async () => answers[1]());
+    expect(await screen.findAllByTestId("search-hit-item")).toHaveLength(1);
+    expect(calls.map((call) => call.query)).toEqual(["l", "lantern"]);
+  });
+
+  it("says so when the hits are too many to rank", async () => {
+    const { client } = fakeClient(50);
+    const search = client.search;
+    client.search = async (query, filter) => ({ ...(await search(query, filter)), newest_first: query === "the" });
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    expect(await screen.findByText("50 hits in 2 sessions. Showing the first 50")).toBeInTheDocument();
+    const box = screen.getByRole("searchbox");
+    await userEvent.clear(box);
+    await userEvent.type(box, "the");
+    expect(
+      await screen.findByText("50 hits in 2 sessions. Too many matches to rank, so the newest sessions come first"),
+    ).toBeInTheDocument();
+  });
+
+  it("names the order by time also when a filter leaves few of too many hits", async () => {
+    const { client } = fakeClient(8);
+    const search = client.search;
+    client.search = async (query, filter) => ({ ...(await search(query, filter)), newest_first: true });
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    expect(await screen.findByText("8 hits in 2 sessions. The newest sessions come first")).toBeInTheDocument();
   });
 
   it("groups hits under a header per session with agent, title, project, date and count", async () => {
