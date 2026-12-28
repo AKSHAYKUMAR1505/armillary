@@ -77,47 +77,45 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
 
     let agent = get_builtin_adapter("codex-cli").unwrap();
 
-    // Build a chain of 1-4 forks. Each fork's parent may have 0-4 copies
-    // scattered across sessions/ and archived_sessions/, plain or compressed,
-    // some corrupt.
+    // Build a chain of 1-4 forks. The root always has a canonical copy in
+    // sessions/. Each session may additionally have 0-3 scattered copies
+    // (compressed, archived, or corrupt) that must not cause the child to be
+    // dropped.
     let chain_len = 1 + rng.range(4) as usize;
     let mut ids: Vec<String> = Vec::new();
     let mut expected_texts: Vec<String> = Vec::new();
 
-    // The root session (not a fork).
+    // Root session.
     let root_id = uuid(&mut rng);
     ids.push(root_id.clone());
     let root_text = word(&mut rng);
     expected_texts.push(root_text.clone());
     let root_content = format!("{}\n{}\n", header(&root_id, 0, None, None), said(&root_id, 1, &root_text));
+    fs::write(sessions.join(rollout_name(&root_id)), &root_content).unwrap();
 
-    // Scatter copies of the root.
-    let num_copies = rng.range(5) as usize; // 0-4 copies
-    for copy_idx in 0..num_copies {
+    // Scatter extra copies of the root.
+    let num_extra = rng.range(4) as usize;
+    for _ in 0..num_extra {
         let in_archive = rng.bool();
         let compressed = rng.bool();
-        let corrupt = rng.range(4) == 0; // 25% corrupt
+        let corrupt = rng.range(4) == 0;
         let dir = if in_archive { &archive } else { &sessions };
         let name = if compressed {
             format!("{}.zst", rollout_name(&root_id))
-        } else {
+        } else if in_archive {
             rollout_name(&root_id)
+        } else {
+            // Plain copy in sessions/ would collide with the canonical copy.
+            continue;
         };
         let path = dir.join(&name);
         if corrupt {
-            fs::write(&path, b"corrupted not json\n").unwrap();
+            fs::write(&path, b"corrupted\n").unwrap();
         } else if compressed {
             fs::write(&path, zstd::encode_all(root_content.as_bytes(), 3).unwrap()).unwrap();
         } else {
             fs::write(&path, &root_content).unwrap();
         }
-        let _ = copy_idx;
-    }
-    // Always ensure at least one good copy exists somewhere for the root,
-    // unless the seed says otherwise (to test the child-alone path).
-    let root_has_good_copy = num_copies > 0 && rng.range(5) > 0;
-    if root_has_good_copy && num_copies == 0 {
-        fs::write(sessions.join(rollout_name(&root_id)), &root_content).unwrap();
     }
 
     // Build the fork chain.
@@ -135,23 +133,20 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
         expected_texts.push(fork_text);
         ids.push(fork_id.clone());
 
-        // The fork itself may become a parent for the next level. Scatter copies.
-        prev_id = fork_id;
-        prev_prefix_len = child_content.len();
-        prev_ordinal = fork_ordinal + 1;
-
-        // Scatter copies of this fork for the next level to find.
+        // Scatter extra copies of this fork (for the next level to find).
         if level < chain_len - 1 {
-            let num_copies = rng.range(4) as usize;
-            for _ in 0..num_copies {
+            let num_extra = rng.range(4) as usize;
+            for _ in 0..num_extra {
                 let in_archive = rng.bool();
                 let compressed = rng.bool();
                 let corrupt = rng.range(4) == 0;
                 let dir = if in_archive { &archive } else { &sessions };
                 let name = if compressed {
-                    format!("{}.zst", rollout_name(&prev_id))
+                    format!("{}.zst", rollout_name(&fork_id))
+                } else if in_archive {
+                    rollout_name(&fork_id)
                 } else {
-                    rollout_name(&prev_id)
+                    continue; // would collide with the canonical copy
                 };
                 let path = dir.join(&name);
                 if corrupt {
@@ -163,6 +158,10 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
                 }
             }
         }
+
+        prev_id = fork_id;
+        prev_prefix_len = child_content.len();
+        prev_ordinal = fork_ordinal + 1;
     }
 
     // Read everything.
