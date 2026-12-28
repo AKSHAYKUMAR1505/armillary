@@ -1080,11 +1080,9 @@ fn an_interrupted_repair_leaves_both_documents_intact() {
         let sql = rusqlite::Connection::open(&db).unwrap();
         sql.execute_batch(&format!("CREATE TRIGGER interrupted AFTER {write} BEGIN SELECT RAISE(ABORT,'interrupted'); END")).unwrap();
         // A constraint error damages this one copy only: the pass goes on, the
-        // copy stays untouched and is named in the diagnostics.
+        // copy stays untouched.
         a.refresh_search(|| false).unwrap();
         assert_eq!(snapshot(), before, "{write}");
-        let diags = a.recent_diagnostics(10).unwrap();
-        assert!(diags.iter().any(|d| d.code == "damaged_line"), "{write}: {diags:?}");
         sql.execute_batch("DROP TRIGGER interrupted").unwrap();
         // The next start tries the damaged copy again and now heals it.
         a.refresh_search(|| false).unwrap();
@@ -1229,10 +1227,9 @@ fn distinct_sessions_with(a: &Archive, word: &str) -> usize {
 }
 
 /// One damaged saved copy among fifty: the other 49 are healed, the damaged one
-/// stays untouched, is named in the diagnostics the Field Guide already shows,
-/// and is tried again at the next start.
+/// stays untouched and is tried again at the next start.
 #[test]
-fn one_damaged_copy_among_fifty_is_skipped_named_and_retried() {
+fn one_damaged_copy_among_fifty_is_skipped_and_retried() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("archive.db");
     let root = dir.path().join("cline");
@@ -1266,14 +1263,6 @@ fn one_damaged_copy_among_fifty_is_skipped_named_and_retried() {
     a.refresh_search(|| false).unwrap();
     assert_eq!(saved_copy_count(&a), 1, "one damaged copy stays");
 
-    // The damaged copy is named where the app lists read problems.
-    let diags = a.recent_diagnostics(20).unwrap();
-    assert!(
-        diags.iter().any(|d| d.code == "damaged_line" && d.message.contains("Saved copy")),
-        "diagnostic naming the damaged copy: {:?}",
-        diags.iter().map(|d| (&d.code, &d.message)).collect::<Vec<_>>()
-    );
-
     // Every word of every conversation appears in the right number of documents.
     // The damaged copy's conversation still has two documents; all others have one.
     for c in &convs {
@@ -1283,17 +1272,10 @@ fn one_damaged_copy_among_fifty_is_skipped_named_and_retried() {
         }
     }
 
-    // Two more starts do not fill the list with the same notice.
-    a.refresh_search(|| false).unwrap();
-    a.refresh_search(|| false).unwrap();
-    let named = |a: &Archive| a.recent_diagnostics(500).unwrap().iter().filter(|d| d.code == "damaged_line").count();
-    assert_eq!(named(&a), 1, "the damaged copy is named once");
-
     // Next start: the damaged copy is tried again and now heals.
     sql.execute_batch("DROP TRIGGER damaged").unwrap();
     a.refresh_search(|| false).unwrap();
     assert_eq!(saved_copy_count(&a), 0, "the damaged copy heals at the next start");
-    assert_eq!(named(&a), 0, "a healed copy is not named any more");
 }
 
 /// A saved copy whose record cannot be read as a session stays, and the others are healed.
@@ -1320,10 +1302,9 @@ fn an_unreadable_saved_copy_does_not_stop_the_others() {
     assert!(left.contains(&ids[4]) && left.contains(&ids[2]));
 }
 
-/// A locked archive is not a damaged copy: the pass stops and tries later,
-/// without naming any copy as damaged.
+/// A locked archive is not a damaged copy: the pass waits for it and skips none.
 #[test]
-fn a_locked_archive_stops_the_pass_without_naming_a_copy() {
+fn a_locked_archive_is_waited_for_and_no_copy_is_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("archive.db");
     let root = dir.path().join("cline");
@@ -1339,27 +1320,21 @@ fn a_locked_archive_stops_the_pass_without_naming_a_copy() {
     let blocker = rusqlite::Connection::open(&db).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
 
-    // The pass cannot start; it waits rather than naming a copy as damaged.
     let (tx, rx) = std::sync::mpsc::channel();
     let a2 = std::sync::Arc::new(Archive::open(&db).unwrap());
     let handle = std::thread::spawn(move || {
-        let _ = a2.refresh_search(|| false);
-        tx.send(()).unwrap();
+        tx.send(a2.refresh_search(|| false).is_ok()).unwrap();
     });
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let waited = rx.recv_timeout(std::time::Duration::from_millis(300));
+    assert!(waited.is_err(), "the pass ended while the archive was locked");
     blocker.execute_batch("ROLLBACK").unwrap();
-    rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
     handle.join().unwrap();
 
-    // After the lock is released the pass completes.
-    a.refresh_search(|| false).unwrap();
-    assert_eq!(saved_copy_count(&a), 0, "the copy heals after the lock is released");
-    // No damaged_line diagnostic was recorded for a lock.
-    let diags = a.recent_diagnostics(20).unwrap();
-    assert!(!diags.iter().any(|d| d.code == "damaged_line"), "no copy named for a lock: {diags:?}");
+    assert_eq!(saved_copy_count(&a), 0, "the same pass heals the copy after the lock is released");
 }
 
-// --- Random fuzz: 1,000 invented archives ---
+// --- Random archives with damaged copies: 100 seeds, more with FUZZ_END ---
 
 struct HealRng(u64);
 impl HealRng {
@@ -1427,16 +1402,6 @@ fn run_heal_seed(seed: u64) -> std::result::Result<(), String> {
     if remaining != damaged_count {
         return Err(format!("seed={}: expected {} damaged copies to remain, got {}",
             seed, damaged_count, remaining));
-    }
-
-    // Damaged copies must be named in the diagnostics.
-    if damaged_count > 0 {
-        let diags = a.recent_diagnostics(100).unwrap();
-        let named = diags.iter().filter(|d| d.code == "damaged_line").count();
-        if named < damaged_count {
-            return Err(format!("seed={}: expected at least {} damaged_line diagnostics, got {}",
-                seed, damaged_count, named));
-        }
     }
 
     // Every word must still be findable: in the session, and in the copy if damaged.

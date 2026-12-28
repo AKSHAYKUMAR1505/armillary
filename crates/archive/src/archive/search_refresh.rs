@@ -148,31 +148,14 @@ impl Archive {
         if let Some(id) = copies.last() {
             let tx = writing(db)?;
             let joined = stored_session(&tx, id).and_then(|copy| match copy {
-                Some(copy) if copy.id == *id => {
-                    let joined = super::join_saved_copy(&tx, &copy)?;
-                    if joined {
-                        forget_not_joined(&tx, &not_joined(&copy))?;
-                    }
-                    Ok(joined)
-                }
+                Some(copy) if copy.id == *id => super::join_saved_copy(&tx, &copy),
                 _ => Ok(false),
             });
             match joined {
                 Ok(true) => tx.commit()?,
                 Err(ArchiveError::Sqlite(e)) if !only_one_record(&e) => return Err(e.into()),
-                // Only this copy is damaged. Name it where the app lists read problems, once and not at every
-                // start, and go on with the others. The next start tries it again.
-                Err(ArchiveError::Sqlite(_)) => {
-                    drop(tx);
-                    let tx = writing(db)?;
-                    if let Ok(Some(copy)) = stored_session(&tx, id) {
-                        let problem = not_joined(&copy);
-                        forget_not_joined(&tx, &problem)?;
-                        super::diagnostic(&tx, "cline", &problem)?;
-                        tx.commit()?;
-                    }
-                }
-                // An unreadable or uncertain copy stays. Dropping the transaction rolls it back.
+                // An unreadable, damaged or uncertain copy stays, and the next start tries it again. Dropping the
+                // transaction rolls it back. The others go on.
                 _ => {}
             }
             copies.pop();
@@ -225,39 +208,12 @@ fn log_bytes(db: &Connection) -> u64 {
     db.path().and_then(|path| std::fs::metadata(format!("{path}-wal")).ok()).map_or(0, |file| file.len())
 }
 
-/// The notice for a saved copy that cannot be joined because its record is damaged.
-fn not_joined(copy: &crate::Session) -> crate::ImportDiagnostic {
-    crate::ImportDiagnostic {
-        source_key: copy.provenance.key(),
-        code: "damaged_line".into(),
-        message: format!("Not joined with its session, damaged record: {}", copy.title.as_deref().unwrap_or(&copy.id)),
-        retryable: true,
-    }
-}
-
-fn forget_not_joined(tx: &Connection, problem: &crate::ImportDiagnostic) -> Result<()> {
-    tx.execute(
-        "DELETE FROM import_diagnostics WHERE source_key=?1 AND payload=?2",
-        params![problem.source_key, serde_json::to_string(problem)?],
-    )?;
-    Ok(())
-}
-
-/// False when the archive as a whole cannot be used now, so the other copies would fail too.
+/// Whether an error can come from the rows of one copy. Any other one, such as a locked, full or unreadable
+/// archive, would meet the other copies too.
 fn only_one_record(e: &rusqlite::Error) -> bool {
-    !matches!(
+    matches!(
         e.sqlite_error_code(),
-        Some(
-            ErrorCode::DatabaseBusy
-                | ErrorCode::DatabaseLocked
-                | ErrorCode::DiskFull
-                | ErrorCode::ReadOnly
-                | ErrorCode::SystemIoFailure
-                | ErrorCode::CannotOpen
-                | ErrorCode::PermissionDenied
-                | ErrorCode::OutOfMemory
-                | ErrorCode::OperationInterrupted
-        )
+        None | Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch | ErrorCode::DatabaseCorrupt)
     )
 }
 
