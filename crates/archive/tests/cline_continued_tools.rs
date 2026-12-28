@@ -1283,10 +1283,41 @@ fn one_damaged_copy_among_fifty_is_skipped_named_and_retried() {
         }
     }
 
+    // Two more starts do not fill the list with the same notice.
+    a.refresh_search(|| false).unwrap();
+    a.refresh_search(|| false).unwrap();
+    let named = |a: &Archive| a.recent_diagnostics(500).unwrap().iter().filter(|d| d.code == "damaged_line").count();
+    assert_eq!(named(&a), 1, "the damaged copy is named once");
+
     // Next start: the damaged copy is tried again and now heals.
     sql.execute_batch("DROP TRIGGER damaged").unwrap();
     a.refresh_search(|| false).unwrap();
     assert_eq!(saved_copy_count(&a), 0, "the damaged copy heals at the next start");
+    assert_eq!(named(&a), 0, "a healed copy is not named any more");
+}
+
+/// A saved copy whose record cannot be read as a session stays, and the others are healed.
+#[test]
+fn an_unreadable_saved_copy_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+    continued(&root, &convs().remove(0), None);
+    doubled_n(&db, &root, 5);
+    let a = Archive::open(&db).unwrap();
+    assert_eq!(saved_copy_count(&a), 5);
+
+    // The pass takes the ids from the end, so damage the one it meets first and one in the middle.
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let copies = "SELECT id FROM sessions WHERE agent_id='cline' AND native_id IS NULL AND title LIKE 'Saved copy of %'";
+    let ids: Vec<String> = sql.prepare(copies).unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    for id in [&ids[4], &ids[2]] {
+        sql.execute("UPDATE sessions SET payload='{}' WHERE id=?1", [id]).unwrap();
+    }
+    a.refresh_search(|| false).unwrap();
+    let left: Vec<String> = sql.prepare(copies).unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(left.len(), 2, "only the unreadable copies stay");
+    assert!(left.contains(&ids[4]) && left.contains(&ids[2]));
 }
 
 /// A locked archive is not a damaged copy: the pass stops and tries later,
