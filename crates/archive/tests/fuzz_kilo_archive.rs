@@ -89,7 +89,11 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
     let archive = make_archive();
     let session_id = "ses_fuzz";
 
-    // Generate 3-10 rows at sequential seq positions.
+    // Generate 3-10 rows at sequential seq positions. Each row is randomly:
+    // - V1-only (in message/part, not in session_message)
+    // - Both (in message/part AND session_message with the same id)
+    // - Durable-only (in session_message, not in message/part)
+    // Times are monotonically increasing so the expected order is insertion order.
     let num_rows = 3 + rng.range(8) as usize;
     let mut expected_order: Vec<String> = Vec::new();
     let base = 1796126400000i64;
@@ -128,11 +132,29 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
         let seq = i as i64 + 1;
         let mid = format!("m{}", i);
         let mt = base + i as i64 * 1000;
-        let choice = rng.range(4);
+        let choice = rng.range(6);
         match choice {
             0 | 1 => {
+                // V1-only: in message/part, NOT in session_message.
                 let text = word(&mut rng, seed, i);
                 let is_user = choice == 0;
+                let role = if is_user { "user" } else { "assistant" };
+                expected_order.push(text.clone());
+                conn.execute(
+                    "INSERT INTO message VALUES (?1, ?2, ?3, ?3, ?4)",
+                    rusqlite::params![mid, session_id, mt,
+                        serde_json::json!({"role":role,"time":{"created":mt}}).to_string()],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO part VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                    rusqlite::params![format!("p{}", i), mid, session_id, mt,
+                        serde_json::json!({"type":"text","text":text}).to_string()],
+                ).unwrap();
+            }
+            2 | 3 => {
+                // Both: in message/part AND session_message with the same id.
+                let text = word(&mut rng, seed, i);
+                let is_user = choice == 2;
                 let role = if is_user { "user" } else { "assistant" };
                 expected_order.push(text.clone());
                 let data = if is_user {
@@ -155,7 +177,7 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
                         serde_json::json!({"type":"text","text":text}).to_string()],
                 ).unwrap();
             }
-            2 => {
+            4 => {
                 let summary = word(&mut rng, seed, i);
                 expected_order.push(summary.clone());
                 conn.execute(
