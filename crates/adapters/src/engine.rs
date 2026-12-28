@@ -242,6 +242,7 @@ impl AdapterEngine {
                 digest: String::new(),
             },
         };
+        let mut notices: Vec<ImportDiagnostic> = Vec::new();
         let result = (|| -> Result<Vec<NormalizedSession>, ReaderError> {
             adapter
                 .validate()
@@ -270,7 +271,22 @@ impl AdapterEngine {
                     bytes.bytes = codex::decompress(&bytes.bytes)?;
                 }
                 if adapter.id == "codex-cli" {
-                    bytes.bytes = codex::with_history(bytes.bytes, files, boundary)?;
+                    let (joined, boundary_mismatch) = codex::with_history(bytes.bytes, files, boundary)?;
+                    bytes.bytes = joined;
+                    if boundary_mismatch {
+                        // A readable parent copy exists but the child's frozen boundary does not
+                        // fit it. The child's own rows still come in; the shortened reading is
+                        // named once, and a later scan drops the notice when a fitting parent
+                        // appears. The archive refuses this reading where a longer one is stored.
+                        notices.push(ImportDiagnostic {
+                            source_key: provenance.key(),
+                            code: "fork_boundary".into(),
+                            message: format!(
+                                "Read without the parent history: the fork boundary in {relative} does not fit a readable parent rollout"
+                            ),
+                            retryable: true,
+                        });
+                    }
                 }
                 provenance.file_identity = bytes.file_identity;
                 provenance.checkpoint.offset = bytes.bytes.len() as u64;
@@ -328,7 +344,7 @@ impl AdapterEngine {
                 mode: ImportMode::Snapshot,
                 read_status: ReadStatus::Complete,
                 sessions,
-                diagnostics: vec![],
+                diagnostics: notices,
                 live_updates: vec![],
             },
             Err(e) => {

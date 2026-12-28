@@ -384,6 +384,19 @@ impl Archive {
                     reason: Some("stale".into()),
                 });
             }
+            // A fork child whose frozen boundary does not fit a readable parent copy is read
+            // shortened and says so with a "fork_boundary" diagnostic. That reading must never
+            // replace a longer reading already stored for the same conversation: refuse it,
+            // keep the accepted data, and let a later scan retry when a fitting parent appears.
+            if batch.diagnostics.iter().any(|d| d.code == "fork_boundary")
+                && !holds_accepted(tx, &key, old.generation, &batch.sessions)?
+            {
+                return Ok(ImportOutcome {
+                    applied: false,
+                    sessions: 0,
+                    reason: Some("shorter_fork_reading".into()),
+                });
+            }
             if same_revision {
                 if p.checkpoint != old.checkpoint || p.file_identity != old.file_identity {
                     return invalid("conflicting batch at the same generation/revision");
