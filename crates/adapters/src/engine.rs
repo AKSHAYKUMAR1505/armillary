@@ -3,7 +3,7 @@ use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
-    codex,
+    codex, gemini,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
     sqlite::read_sqlite_bounded,
@@ -282,6 +282,9 @@ impl AdapterEngine {
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
                         if adapter.id == "codex-cli" {
                             codex::project(&mut rows);
+                        }
+                        if adapter.id == "gemini-cli" {
+                            taken_back = gemini::project(&mut rows, relative);
                         }
                         Raw::Rows(rows)
                     }
