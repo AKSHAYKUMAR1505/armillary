@@ -933,3 +933,37 @@ fn a_session_that_later_finishes_writing_can_absorb_its_task() {
         check_details(&a, &c, (120, 30));
     }
 }
+
+#[test]
+fn changing_the_order_of_calls_keeps_the_saved_task() {
+    let c = convs().remove(3);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+    continued(&root, &c, None);
+    let mut task: serde_json::Value = serde_json::from_str(c.task_api).unwrap();
+    task[1]["content"].as_array_mut().unwrap().swap(1, 2);
+    write(&root, "tasks/conv-d/api_conversation_history.json", &task.to_string());
+    doubled(&db, &root);
+    let a = Archive::open(&db).unwrap();
+    a.refresh_search(|| false).unwrap();
+    assert_eq!(a.stats().unwrap().sessions, 2);
+    assert_eq!(hits(&a, "deltaone"), 2);
+}
+
+#[test]
+fn without_metadata_the_reader_used_the_task_folder_as_its_id() {
+    let c = convs().remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+    continued(&root, &c, Some((200, 50)));
+    fs::remove_file(root.join("tasks/conv-a/task_metadata.json")).unwrap();
+    doubled(&db, &root);
+    let a = Archive::open(&db).unwrap();
+    assert_eq!(a.stats().unwrap().sessions, 2);
+    a.refresh_search(|| false).unwrap();
+    check_details(&a, &c, (200, 50));
+    scan(&a, &root, "cline");
+    check_details(&a, &c, (200, 50));
+}
