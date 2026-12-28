@@ -4,10 +4,22 @@
 
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::get_builtin_adapter;
-use orrery_archive::{Archive, SessionFilter};
+use orrery_archive::{Archive, Agent, SessionFilter};
 use serde_json::json;
 use std::fs;
 use tempfile::tempdir;
+
+fn make_archive() -> Archive {
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&Agent {
+        id: "codex-cli".into(),
+        name: "codex-cli".into(),
+        vendor: "Synthetic".into(),
+        family: "other".into(),
+        kind: "cli".into(),
+    }).unwrap();
+    a
+}
 
 struct Rng(u64);
 impl Rng {
@@ -108,7 +120,7 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
     fs::create_dir_all(&sessions).unwrap();
     fs::create_dir_all(&archive_dir).unwrap();
 
-    let archive = Archive::in_memory().unwrap();
+    let archive = make_archive();
 
     // Build a chain of 1-4 forks. Root always has a canonical copy.
     let chain_len = 1 + rng.range(4) as usize;
