@@ -72,8 +72,15 @@ export type SearchResult = SearchHit;
 /** The core rejects pages larger than this. */
 export const MAX_PAGE = 200;
 
+/** A project_root as the core filters on it, and how many sessions have it. */
+export interface ProjectCount {
+  root: string;
+  sessions: number;
+}
+
 export interface ArchiveClient {
   sessions_query(filter?: SessionFilter): Promise<Page<SessionRow>>;
+  projects_list(): Promise<ProjectCount[]>;
   search(query: string, filter?: SearchFilter): Promise<SearchPage>;
   session_get(id: string): Promise<SessionRow | null>;
   messages_page(id: string, limit?: number, offset?: number): Promise<Page<Message>>;
@@ -694,6 +701,10 @@ export class MockArchiveClient implements ArchiveClient {
     return { items: filtered.slice(offset, offset + limit).map((s) => this.row(s)), total: filtered.length, limit, offset };
   }
 
+  async projects_list(): Promise<ProjectCount[]> {
+    return countProjects(this.sessions);
+  }
+
   async search(query: string, filter?: SearchFilter): Promise<SearchPage> {
     const limit = filter?.limit ?? 20;
     const offset = filter?.offset ?? 0;
@@ -740,6 +751,10 @@ export class MockArchiveClient implements ArchiveClient {
 export class CoreArchiveClient implements ArchiveClient {
   async sessions_query(filter: SessionFilter = {}): Promise<Page<SessionRow>> {
     return call<Page<SessionRow>>("sessions_query", { query: filter });
+  }
+
+  async projects_list(): Promise<ProjectCount[]> {
+    return call<ProjectCount[]>("projects_list");
   }
 
   async search(query: string, filter: SearchFilter = {}): Promise<SearchPage> {
@@ -826,6 +841,19 @@ export async function sessionsQueryAll(
       return { items: rows, total, limit: rows.length, offset: start };
     }
   }
+}
+
+/** The sessions of each known project. Sessions without one are left out. */
+export function countProjects(sessions: ReadonlyArray<{ project_root?: string | null }>): ProjectCount[] {
+  const counts = new Map<string, number>();
+  for (const s of sessions) {
+    if (s.project_root) counts.set(s.project_root, (counts.get(s.project_root) ?? 0) + 1);
+  }
+  return [...counts].map(([root, n]) => ({ root, sessions: n }));
+}
+
+export async function projectsList(): Promise<ProjectCount[]> {
+  return getArchiveClient().projects_list();
 }
 
 export async function sessionGet(id: string): Promise<SessionRow | null> {

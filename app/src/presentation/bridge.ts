@@ -14,6 +14,7 @@
  */
 
 import type { ImportDiagnostic, Live, Message } from "@armillary/model";
+import { countProjects } from "../api/archive";
 import type { ImportProgress, ImportSummary, SearchHit, SearchPage, SessionRow } from "../api/types";
 import { installIpcShim, type IpcShim } from "./ipcShim";
 import { locate as locateTarget, registerLocator, tourAction, type Locator, type TourRect } from "./locators";
@@ -207,6 +208,8 @@ export function installPresentationBridge(snapshot: PresentationSnapshot): Insta
         return liveLists[liveStep] ?? [];
       case "sessions_query":
         return querySessions(snapshot.sessions, (args.query as Args) ?? {});
+      case "projects_list":
+        return countProjects(snapshot.sessions);
       case "session_get": {
         const id = String(args.id ?? "");
         if (!/^[0-9a-fA-F]+$/.test(id)) fail("invalid_input", "session id must be hexadecimal");

@@ -94,6 +94,8 @@ export interface SearchPage {
   limit: number;
   offset: number;
   has_more: boolean;
+  /** Too many hits to rank: the newest session is first. */
+  newest_first?: boolean;
 }
 
 /** Where to open a session in the Folio. */

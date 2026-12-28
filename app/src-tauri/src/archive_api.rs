@@ -3,12 +3,12 @@
 //! `import:progress` event. Every command validates input and returns typed
 //! errors (`ApiError` with a machine-readable code).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use armillary_model::{ContentBlock, ImportDiagnostic, Message, Session};
-use orrery_archive::{Archive, HitKind, Page, SearchFilter, SessionFilter, HIT_END, HIT_START};
+use orrery_archive::{Archive, HitKind, Page, Project, SearchFilter, SessionFilter, HIT_END, HIT_START};
 use serde::{Deserialize, Serialize};
 
 use crate::importer::{ImportPayload, ImportSummary, ImportTarget, Importer};
@@ -659,24 +659,37 @@ pub fn derive_display_title(text: &str) -> Option<String> {
     Some(format!("{}...", head.trim_end()))
 }
 
+/// The title that a session shows and where it is from: the native one, else one from the first prompt.
+fn display_titles<'a>(
+    archive: &Archive,
+    sessions: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<HashMap<String, (String, TitleSource)>, ApiError> {
+    let (mut titles, mut need_prompt) = (HashMap::new(), Vec::new());
+    for (id, title) in sessions {
+        match title.filter(|t| !t.trim().is_empty()) {
+            Some(title) => {
+                titles.insert(id.to_string(), (title.to_string(), TitleSource::Native));
+            }
+            None => need_prompt.push(id),
+        }
+    }
+    let prompts = archive.first_user_texts(&need_prompt).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    for (id, text) in prompts {
+        if let Some(title) = derive_display_title(&text) {
+            titles.insert(id, (title, TitleSource::FirstPrompt));
+        }
+    }
+    Ok(titles)
+}
+
 fn enrich(archive: &Archive, sessions: Vec<Session>) -> Result<Vec<SessionRow>, ApiError> {
-    let failed = |e: orrery_archive::ArchiveError| ApiError::archive_failed(e.to_string());
-    let has_native = |s: &Session| s.title.as_deref().is_some_and(|t| !t.trim().is_empty());
-    let all_ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
-    let need_prompt: Vec<&str> = sessions.iter().filter(|s| !has_native(s)).map(|s| s.id.as_str()).collect();
-    let activity = archive.session_activity(&all_ids).map_err(failed)?;
-    let prompts = archive.first_user_texts(&need_prompt).map_err(failed)?;
+    let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    let activity = archive.session_activity(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let mut titles = display_titles(archive, sessions.iter().map(|s| (s.id.as_str(), s.title.as_deref())))?;
     Ok(sessions
         .into_iter()
         .map(|session| {
-            let (display_title, title_source) = if has_native(&session) {
-                (session.title.clone(), Some(TitleSource::Native))
-            } else {
-                match prompts.get(&session.id).and_then(|t| derive_display_title(t)) {
-                    Some(title) => (Some(title), Some(TitleSource::FirstPrompt)),
-                    None => (None, None),
-                }
-            };
+            let (display_title, title_source) = titles.remove(&session.id).unzip();
             let span = activity.get(&session.id).copied().unwrap_or_default();
             SessionRow {
                 session,
@@ -839,6 +852,8 @@ pub struct SearchPage {
     pub limit: u32,
     pub offset: u32,
     pub has_more: bool,
+    /// Too many hits to rank: they are ordered by time, the newest session first.
+    pub newest_first: bool,
 }
 
 pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage, ApiError> {
@@ -866,23 +881,22 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
         limit: Some(limit + 1),
         offset: Some(offset),
     };
-    let mut rows = archive
-        .search(trimmed, &filter)
+    let found = archive
+        .search_hits(trimmed, &filter)
         .map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let mut rows = found.hits;
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
 
-    let mut sessions: HashMap<String, Option<Session>> = HashMap::new();
+    let ids: BTreeSet<&str> = rows.iter().map(|row| row.session_id.as_str()).collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
+    let sessions = archive.session_heads(&ids).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let titles = display_titles(archive, sessions.iter().map(|(id, s)| (id.as_str(), s.title.as_deref())))?;
     let mut messages: HashMap<String, Option<Message>> = HashMap::new();
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        if !sessions.contains_key(&row.session_id) {
-            let found = archive
-                .get_session(&row.session_id)
-                .map_err(|e| ApiError::archive_failed(e.to_string()))?;
-            sessions.insert(row.session_id.clone(), found);
-        }
-        let session = sessions.get(&row.session_id).and_then(|s| s.as_ref());
+        let session = sessions.get(&row.session_id);
+        let title = titles.get(&row.session_id).map(|(title, _)| title.clone());
         let (text, highlights) = match tool_hit_text(archive, &mut messages, &row)? {
             Some(rendered) => window_hit(&rendered, trimmed, &row.snippet),
             None => split_snippet(&row.snippet),
@@ -900,20 +914,11 @@ pub fn search_core(archive: &Archive, input: &SearchInput) -> Result<SearchPage,
             agent_id: session.map(|s| s.agent_id.clone()).unwrap_or_default(),
             project_root: session.and_then(|s| s.project_root.clone()),
             session_title: session.and_then(|s| s.title.clone()),
-            session_display_title: None,
+            session_display_title: title,
             session_started_at: session.and_then(|s| s.started_at),
         });
     }
-    // Display titles for the sessions on this page, derived once per session.
-    let known: Vec<Session> = sessions.into_values().flatten().collect();
-    let titles: HashMap<String, Option<String>> = enrich(archive, known)?
-        .into_iter()
-        .map(|row| (row.session.id.clone(), row.display_title))
-        .collect();
-    for item in &mut items {
-        item.session_display_title = titles.get(&item.session_id).cloned().flatten();
-    }
-    Ok(SearchPage { items, limit, offset, has_more })
+    Ok(SearchPage { items, limit, offset, has_more, newest_first: found.newest_first })
 }
 
 // ---------- readable tool hits ----------
@@ -1224,6 +1229,14 @@ pub fn sessions_query(
     result
 }
 
+/// The projects to choose from. The page would otherwise read every session for them.
+#[tauri::command]
+pub fn projects_list(state: tauri::State<'_, CoreState>) -> Result<Vec<Project>, ApiError> {
+    let result = state.archive.projects().map_err(|e| ApiError::archive_failed(e.to_string()));
+    trace_result("projects_list", &result, |p| format!("items={}", p.len()));
+    result
+}
+
 #[tauri::command]
 pub fn session_get(state: tauri::State<'_, CoreState>, id: String) -> Result<SessionRow, ApiError> {
     let result = session_get_core(&state.archive, &id);
@@ -1255,11 +1268,19 @@ pub fn import_diagnostics(
     result
 }
 
-#[tauri::command]
+// Away from the main thread, so that typing goes on while it runs.
+#[tauri::command(async)]
 pub fn search(
     state: tauri::State<'_, CoreState>,
     input: SearchInput,
 ) -> Result<SearchPage, ApiError> {
+    // With the first letter, so that most of it is read when the word is typed.
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let archive = state.archive.clone();
+        // If it fails, the first search is slower.
+        std::thread::spawn(move || archive.read_lengths());
+    });
     let result = search_core(&state.archive, &input);
     trace_result("search", &result, |p| {
         format!("items={} has_more={}", p.items.len(), p.has_more)
