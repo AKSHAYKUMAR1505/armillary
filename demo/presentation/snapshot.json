@@ -1483,6 +1483,27 @@
     {
       "coverage": [
         "detect",
+        "history",
+        "config"
+      ],
+      "data_paths": [],
+      "default_data_paths": [
+        "~/.t3/userdata"
+      ],
+      "detection_note": null,
+      "docs_url": "https://github.com/pingdotgg/t3code",
+      "family": "other",
+      "homepage": "https://t3.codes",
+      "id": "t3-code",
+      "installed": false,
+      "kind": "desktop",
+      "name": "T3 Code",
+      "vendor": "T3 Tools",
+      "version": null
+    },
+    {
+      "coverage": [
+        "detect",
         "config"
       ],
       "data_paths": [],
@@ -4930,6 +4951,17 @@
               "vendor": "Sweep AI"
             },
             {
+              "family": "other",
+              "folders": [
+                "~/.t3/userdata"
+              ],
+              "history": true,
+              "id": "t3-code",
+              "kind": "desktop",
+              "name": "T3 Code",
+              "vendor": "T3 Tools"
+            },
+            {
               "family": "open-source-clis",
               "folders": [
                 "~/.tabby",
@@ -5852,8 +5884,8 @@
         "payload": {
           "folders": [],
           "found": false,
-          "history": false,
-          "id": "tabby",
+          "history": true,
+          "id": "t3-code",
           "version": null
         },
         "t": 8280
@@ -5864,7 +5896,7 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "tabnine",
+          "id": "tabby",
           "version": null
         },
         "t": 8400
@@ -5875,7 +5907,7 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "terragon",
+          "id": "tabnine",
           "version": null
         },
         "t": 8520
@@ -5886,7 +5918,7 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "trae-agent",
+          "id": "terragon",
           "version": null
         },
         "t": 8640
@@ -5897,7 +5929,7 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "trae-ide",
+          "id": "trae-agent",
           "version": null
         },
         "t": 8760
@@ -5908,7 +5940,7 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "vibe-kanban",
+          "id": "trae-ide",
           "version": null
         },
         "t": 8880
@@ -5919,7 +5951,7 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "void-editor",
+          "id": "vibe-kanban",
           "version": null
         },
         "t": 9000
@@ -5930,7 +5962,7 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "vscode-copilot",
+          "id": "void-editor",
           "version": null
         },
         "t": 9120
@@ -5941,10 +5973,21 @@
           "folders": [],
           "found": false,
           "history": false,
-          "id": "warp",
+          "id": "vscode-copilot",
           "version": null
         },
         "t": 9240
+      },
+      {
+        "event": "firstrun:agent",
+        "payload": {
+          "folders": [],
+          "found": false,
+          "history": false,
+          "id": "warp",
+          "version": null
+        },
+        "t": 9360
       },
       {
         "event": "firstrun:agent",
@@ -5955,7 +5998,7 @@
           "id": "windsurf",
           "version": null
         },
-        "t": 9360
+        "t": 9480
       },
       {
         "event": "firstrun:agent",
@@ -5966,7 +6009,7 @@
           "id": "zed",
           "version": null
         },
-        "t": 9480
+        "t": 9600
       },
       {
         "event": "firstrun:agent",
@@ -5977,7 +6020,7 @@
           "id": "zero",
           "version": null
         },
-        "t": 9600
+        "t": 9720
       },
       {
         "event": "firstrun:import",
@@ -5989,7 +6032,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 9800
+        "t": 9920
       },
       {
         "event": "firstrun:import",
@@ -6001,7 +6044,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 4
         },
-        "t": 10000
+        "t": 10120
       },
       {
         "event": "firstrun:import",
@@ -6013,7 +6056,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 10200
+        "t": 10320
       },
       {
         "event": "firstrun:import",
@@ -6025,7 +6068,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 10400
+        "t": 10520
       },
       {
         "event": "firstrun:import",
@@ -6037,7 +6080,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 10600
+        "t": 10720
       },
       {
         "event": "firstrun:import",
@@ -6049,7 +6092,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 2
         },
-        "t": 10800
+        "t": 10920
       },
       {
         "event": "firstrun:import",
@@ -6061,7 +6104,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 2
         },
-        "t": 11000
+        "t": 11120
       },
       {
         "event": "firstrun:import",
@@ -6073,7 +6116,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 2
         },
-        "t": 11200
+        "t": 11320
       },
       {
         "event": "firstrun:import",
@@ -6085,7 +6128,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 2
         },
-        "t": 11400
+        "t": 11520
       },
       {
         "event": "firstrun:import",
@@ -6097,7 +6140,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 11600
+        "t": 11720
       },
       {
         "event": "firstrun:import",
@@ -6109,7 +6152,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 12
         },
-        "t": 11800
+        "t": 11920
       },
       {
         "event": "firstrun:import",
@@ -6121,7 +6164,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 12
         },
-        "t": 12000
+        "t": 12120
       },
       {
         "event": "firstrun:import",
@@ -6133,7 +6176,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 12
         },
-        "t": 12200
+        "t": 12320
       },
       {
         "event": "firstrun:import",
@@ -6145,7 +6188,7 @@
           "sessionsImported": 3,
           "sessionsKnown": 12
         },
-        "t": 12400
+        "t": 12520
       },
       {
         "event": "firstrun:import",
@@ -6157,7 +6200,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 12
         },
-        "t": 12600
+        "t": 12720
       },
       {
         "event": "firstrun:import",
@@ -6169,7 +6212,7 @@
           "sessionsImported": 5,
           "sessionsKnown": 12
         },
-        "t": 12800
+        "t": 12920
       },
       {
         "event": "firstrun:import",
@@ -6181,7 +6224,7 @@
           "sessionsImported": 6,
           "sessionsKnown": 12
         },
-        "t": 13000
+        "t": 13120
       },
       {
         "event": "firstrun:import",
@@ -6193,7 +6236,7 @@
           "sessionsImported": 7,
           "sessionsKnown": 12
         },
-        "t": 13200
+        "t": 13320
       },
       {
         "event": "firstrun:import",
@@ -6205,7 +6248,7 @@
           "sessionsImported": 8,
           "sessionsKnown": 12
         },
-        "t": 13400
+        "t": 13520
       },
       {
         "event": "firstrun:import",
@@ -6217,7 +6260,7 @@
           "sessionsImported": 9,
           "sessionsKnown": 12
         },
-        "t": 13600
+        "t": 13720
       },
       {
         "event": "firstrun:import",
@@ -6229,7 +6272,7 @@
           "sessionsImported": 10,
           "sessionsKnown": 12
         },
-        "t": 13800
+        "t": 13920
       },
       {
         "event": "firstrun:import",
@@ -6241,7 +6284,7 @@
           "sessionsImported": 11,
           "sessionsKnown": 12
         },
-        "t": 14000
+        "t": 14120
       },
       {
         "event": "firstrun:import",
@@ -6253,7 +6296,7 @@
           "sessionsImported": 12,
           "sessionsKnown": 12
         },
-        "t": 14200
+        "t": 14320
       },
       {
         "event": "firstrun:import",
@@ -6270,7 +6313,7 @@
           "sessionsImported": 12,
           "sessionsKnown": 12
         },
-        "t": 14400
+        "t": 14520
       },
       {
         "event": "firstrun:import",
@@ -6282,7 +6325,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 14600
+        "t": 14720
       },
       {
         "event": "firstrun:import",
@@ -6294,7 +6337,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 5
         },
-        "t": 14800
+        "t": 14920
       },
       {
         "event": "firstrun:import",
@@ -6306,7 +6349,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 5
         },
-        "t": 15000
+        "t": 15120
       },
       {
         "event": "firstrun:import",
@@ -6318,7 +6361,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 5
         },
-        "t": 15200
+        "t": 15320
       },
       {
         "event": "firstrun:import",
@@ -6330,7 +6373,7 @@
           "sessionsImported": 3,
           "sessionsKnown": 5
         },
-        "t": 15400
+        "t": 15520
       },
       {
         "event": "firstrun:import",
@@ -6342,7 +6385,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 5
         },
-        "t": 15600
+        "t": 15720
       },
       {
         "event": "firstrun:import",
@@ -6354,7 +6397,7 @@
           "sessionsImported": 5,
           "sessionsKnown": 5
         },
-        "t": 15800
+        "t": 15920
       },
       {
         "event": "firstrun:import",
@@ -6370,7 +6413,7 @@
           "sessionsImported": 5,
           "sessionsKnown": 5
         },
-        "t": 16000
+        "t": 16120
       },
       {
         "event": "firstrun:import",
@@ -6382,7 +6425,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 16200
+        "t": 16320
       },
       {
         "event": "firstrun:import",
@@ -6394,7 +6437,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 11
         },
-        "t": 16400
+        "t": 16520
       },
       {
         "event": "firstrun:import",
@@ -6406,7 +6449,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 11
         },
-        "t": 16600
+        "t": 16720
       },
       {
         "event": "firstrun:import",
@@ -6418,7 +6461,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 11
         },
-        "t": 16800
+        "t": 16920
       },
       {
         "event": "firstrun:import",
@@ -6430,7 +6473,7 @@
           "sessionsImported": 3,
           "sessionsKnown": 11
         },
-        "t": 17000
+        "t": 17120
       },
       {
         "event": "firstrun:import",
@@ -6442,7 +6485,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 11
         },
-        "t": 17200
+        "t": 17320
       },
       {
         "event": "firstrun:import",
@@ -6454,7 +6497,7 @@
           "sessionsImported": 5,
           "sessionsKnown": 11
         },
-        "t": 17400
+        "t": 17520
       },
       {
         "event": "firstrun:import",
@@ -6466,7 +6509,7 @@
           "sessionsImported": 6,
           "sessionsKnown": 11
         },
-        "t": 17600
+        "t": 17720
       },
       {
         "event": "firstrun:import",
@@ -6478,7 +6521,7 @@
           "sessionsImported": 7,
           "sessionsKnown": 11
         },
-        "t": 17800
+        "t": 17920
       },
       {
         "event": "firstrun:import",
@@ -6490,7 +6533,7 @@
           "sessionsImported": 8,
           "sessionsKnown": 11
         },
-        "t": 18000
+        "t": 18120
       },
       {
         "event": "firstrun:import",
@@ -6502,7 +6545,7 @@
           "sessionsImported": 9,
           "sessionsKnown": 11
         },
-        "t": 18200
+        "t": 18320
       },
       {
         "event": "firstrun:import",
@@ -6514,7 +6557,7 @@
           "sessionsImported": 10,
           "sessionsKnown": 11
         },
-        "t": 18400
+        "t": 18520
       },
       {
         "event": "firstrun:import",
@@ -6526,7 +6569,7 @@
           "sessionsImported": 11,
           "sessionsKnown": 11
         },
-        "t": 18600
+        "t": 18720
       },
       {
         "event": "firstrun:import",
@@ -6542,7 +6585,7 @@
           "sessionsImported": 11,
           "sessionsKnown": 11
         },
-        "t": 18800
+        "t": 18920
       },
       {
         "event": "firstrun:import",
@@ -6554,7 +6597,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 19000
+        "t": 19120
       },
       {
         "event": "firstrun:import",
@@ -6566,7 +6609,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 4
         },
-        "t": 19200
+        "t": 19320
       },
       {
         "event": "firstrun:import",
@@ -6578,7 +6621,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 4
         },
-        "t": 19400
+        "t": 19520
       },
       {
         "event": "firstrun:import",
@@ -6590,7 +6633,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 4
         },
-        "t": 19600
+        "t": 19720
       },
       {
         "event": "firstrun:import",
@@ -6602,7 +6645,7 @@
           "sessionsImported": 3,
           "sessionsKnown": 4
         },
-        "t": 19800
+        "t": 19920
       },
       {
         "event": "firstrun:import",
@@ -6614,7 +6657,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 20000
+        "t": 20120
       },
       {
         "event": "firstrun:import",
@@ -6629,7 +6672,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 20200
+        "t": 20320
       },
       {
         "event": "firstrun:import",
@@ -6641,7 +6684,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 20400
+        "t": 20520
       },
       {
         "event": "firstrun:import",
@@ -6653,7 +6696,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 6
         },
-        "t": 20600
+        "t": 20720
       },
       {
         "event": "firstrun:import",
@@ -6665,7 +6708,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 6
         },
-        "t": 20800
+        "t": 20920
       },
       {
         "event": "firstrun:import",
@@ -6677,7 +6720,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 6
         },
-        "t": 21000
+        "t": 21120
       },
       {
         "event": "firstrun:import",
@@ -6689,7 +6732,7 @@
           "sessionsImported": 3,
           "sessionsKnown": 6
         },
-        "t": 21200
+        "t": 21320
       },
       {
         "event": "firstrun:import",
@@ -6701,7 +6744,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 6
         },
-        "t": 21400
+        "t": 21520
       },
       {
         "event": "firstrun:import",
@@ -6713,7 +6756,7 @@
           "sessionsImported": 5,
           "sessionsKnown": 6
         },
-        "t": 21600
+        "t": 21720
       },
       {
         "event": "firstrun:import",
@@ -6725,7 +6768,7 @@
           "sessionsImported": 6,
           "sessionsKnown": 6
         },
-        "t": 21800
+        "t": 21920
       },
       {
         "event": "firstrun:import",
@@ -6741,7 +6784,7 @@
           "sessionsImported": 6,
           "sessionsKnown": 6
         },
-        "t": 22000
+        "t": 22120
       },
       {
         "event": "firstrun:import",
@@ -6753,7 +6796,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 22200
+        "t": 22320
       },
       {
         "event": "firstrun:import",
@@ -6765,7 +6808,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 4
         },
-        "t": 22400
+        "t": 22520
       },
       {
         "event": "firstrun:import",
@@ -6777,7 +6820,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 4
         },
-        "t": 22600
+        "t": 22720
       },
       {
         "event": "firstrun:import",
@@ -6789,7 +6832,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 4
         },
-        "t": 22800
+        "t": 22920
       },
       {
         "event": "firstrun:import",
@@ -6801,7 +6844,7 @@
           "sessionsImported": 3,
           "sessionsKnown": 4
         },
-        "t": 23000
+        "t": 23120
       },
       {
         "event": "firstrun:import",
@@ -6813,7 +6856,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 23200
+        "t": 23320
       },
       {
         "event": "firstrun:import",
@@ -6829,7 +6872,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 23400
+        "t": 23520
       },
       {
         "event": "firstrun:import",
@@ -6841,7 +6884,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 23600
+        "t": 23720
       },
       {
         "event": "firstrun:import",
@@ -6853,7 +6896,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 4
         },
-        "t": 23800
+        "t": 23920
       },
       {
         "event": "firstrun:import",
@@ -6865,7 +6908,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 24000
+        "t": 24120
       },
       {
         "event": "firstrun:import",
@@ -6879,7 +6922,7 @@
           "sessionsImported": 4,
           "sessionsKnown": 4
         },
-        "t": 24200
+        "t": 24320
       },
       {
         "event": "firstrun:import",
@@ -6891,7 +6934,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 24400
+        "t": 24520
       },
       {
         "event": "firstrun:import",
@@ -6903,7 +6946,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 5
         },
-        "t": 24600
+        "t": 24720
       },
       {
         "event": "firstrun:import",
@@ -6915,7 +6958,7 @@
           "sessionsImported": 5,
           "sessionsKnown": 5
         },
-        "t": 24800
+        "t": 24920
       },
       {
         "event": "firstrun:import",
@@ -6930,7 +6973,7 @@
           "sessionsImported": 5,
           "sessionsKnown": 5
         },
-        "t": 25000
+        "t": 25120
       },
       {
         "event": "firstrun:import",
@@ -6942,7 +6985,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 0
         },
-        "t": 25200
+        "t": 25320
       },
       {
         "event": "firstrun:import",
@@ -6954,7 +6997,7 @@
           "sessionsImported": 0,
           "sessionsKnown": 3
         },
-        "t": 25400
+        "t": 25520
       },
       {
         "event": "firstrun:import",
@@ -6966,7 +7009,7 @@
           "sessionsImported": 1,
           "sessionsKnown": 3
         },
-        "t": 25600
+        "t": 25720
       },
       {
         "event": "firstrun:import",
@@ -6978,7 +7021,7 @@
           "sessionsImported": 2,
           "sessionsKnown": 3
         },
-        "t": 25800
+        "t": 25920
       },
       {
         "event": "firstrun:import",
@@ -6990,7 +7033,7 @@
           "sessionsImported": 3,
           "sessionsKnown": 3
         },
-        "t": 26000
+        "t": 26120
       },
       {
         "event": "firstrun:import",
@@ -7005,13 +7048,13 @@
           "sessionsImported": 3,
           "sessionsKnown": 3
         },
-        "t": 26200
+        "t": 26320
       },
       {
         "event": "firstrun:done",
         "payload": {
           "agentsFound": 14,
-          "catalogueSize": 80,
+          "catalogueSize": 81,
           "constellations": [
             {
               "agents": [
@@ -7178,7 +7221,7 @@
           "liveSessions": 4,
           "sessionsImported": 60
         },
-        "t": 26800
+        "t": 26920
       }
     ],
     "plan": {
@@ -8001,6 +8044,17 @@
           "vendor": "Sweep AI"
         },
         {
+          "family": "other",
+          "folders": [
+            "~/.t3/userdata"
+          ],
+          "history": true,
+          "id": "t3-code",
+          "kind": "desktop",
+          "name": "T3 Code",
+          "vendor": "T3 Tools"
+        },
+        {
           "family": "open-source-clis",
           "folders": [
             "~/.tabby",
@@ -8225,6 +8279,7 @@
         "~/.qwen/tmp",
         "~/.roo",
         "~/.sweep",
+        "~/.t3/userdata",
         "~/.tabby",
         "~/.tabby/ee",
         "~/.tabby/events",
