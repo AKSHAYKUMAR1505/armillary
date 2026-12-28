@@ -231,9 +231,11 @@ impl Archive {
             tx.commit()?;
         }
         // The list of sessions, and the first and last time of each, without reading records and messages. Made once
-        // for an older archive. Released versions keep both up to date too. If the disk is full or another copy of
-        // the app writes, the next start tries again: without them the list is only slower.
-        if !conn.query_row(schema::HAS_LIST_INDEXES, [], |r| r.get::<_, bool>(0))? {
+        // for an older archive. Released versions keep both up to date too. If the disk is nearly full or another
+        // copy of the app writes, a later start tries again: without them the list is only slower.
+        if !conn.query_row(schema::HAS_LIST_INDEXES, [], |r| r.get::<_, bool>(0))?
+            && search_refresh::free_space(&conn).is_none_or(|free| free > search_refresh::FREE_SPACE)
+        {
             let _ = conn.execute_batch(schema::LIST_INDEXES);
         }
         Ok(Self {
