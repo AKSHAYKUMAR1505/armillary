@@ -872,3 +872,64 @@ fn an_interrupted_repair_leaves_both_documents_intact() {
         check_details(&a, &c, (120, 30));
     }
 }
+
+#[test]
+fn incomparable_task_and_session_counts_are_kept_separate() {
+    let c = convs().remove(0);
+    for task_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::in_memory().unwrap();
+        continued(dir.path(), &c, Some((200, 5)));
+        a.register_agent(&agent("cline")).unwrap();
+        let mut batches = read(dir.path(), "cline");
+        if task_first {
+            batches.reverse();
+        }
+        for _ in 0..2 {
+            for b in &batches {
+                a.import_batch(b).unwrap();
+            }
+            let docs = a.sessions_query(&Default::default()).unwrap().items;
+            let mut totals: Vec<_> = docs.iter().map(|s| (s.usage.input_tokens, s.usage.output_tokens)).collect();
+            totals.sort();
+            assert_eq!(totals, [(Some(120), Some(30)), (Some(200), Some(5))]);
+        }
+    }
+}
+
+#[test]
+fn a_divergent_session_does_not_inherit_times_from_its_task() {
+    let c = convs().remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::in_memory().unwrap();
+    continued(dir.path(), &c, None);
+    write(dir.path(), "tasks/conv-a/api_conversation_history.json", &c.task_api.replace("broken", "different"));
+    a.register_agent(&agent("cline")).unwrap();
+    for b in read(dir.path(), "cline").into_iter().rev() {
+        a.import_batch(&b).unwrap();
+    }
+    let hit = a.search("broken", &Default::default()).unwrap().remove(0);
+    let first = a.session_messages(&hit.session_id).unwrap().remove(0);
+    assert_eq!(first.at, Some(RESUMED));
+    assert_eq!(hits(&a, "different"), 1);
+}
+
+#[test]
+fn a_session_that_later_finishes_writing_can_absorb_its_task() {
+    let c = convs().remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::in_memory().unwrap();
+    continued(dir.path(), &c, None);
+    let path = dir.path().join("sessions/conv-a/conv-a.messages.json");
+    let full = fs::read(&path).unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&full).unwrap();
+    body["messages"].as_array_mut().unwrap().truncate(3);
+    fs::write(&path, body.to_string()).unwrap();
+    scan(&a, dir.path(), "cline");
+    assert_eq!(a.stats().unwrap().sessions, 2);
+    fs::write(&path, full).unwrap();
+    for _ in 0..2 {
+        scan(&a, dir.path(), "cline");
+        check_details(&a, &c, (120, 30));
+    }
+}

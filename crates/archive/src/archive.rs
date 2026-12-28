@@ -2077,6 +2077,11 @@ fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession
     if !cline_session_continues_task(task, session) {
         return None;
     }
+    // A single running total cannot represent two counts that each exceed the other
+    // in one direction. Let both files keep their observations in that case.
+    if !comparable_counts(stored, &new.session) {
+        return Some(OtherFile::Branch);
+    }
     // The comparison above already showed the session has every word of the task, so the session wins
     // whatever the message counts say: message boundaries do not count in it.
     Some(if new.session.transcript_priority() == 2 { OtherFile::HasLess } else { OtherFile::HasAll { cleaned: vec![] } })
@@ -2092,6 +2097,14 @@ fn is_cline_task(session: &Session) -> bool {
         && session.transcript_priority() < 2
         && path.rsplit('/').next().is_some_and(|name| TASK_FILES.contains(&name))
 }
+fn fewer_tokens(a: &Usage, b: &Usage) -> bool {
+    a.input_tokens < b.input_tokens || a.output_tokens < b.output_tokens
+}
+
+fn comparable_counts(a: &Session, b: &Session) -> bool {
+    !fewer_tokens(&a.usage, &b.usage) || !fewer_tokens(&b.usage, &a.usage)
+}
+
 /// The one count of a task has the same id as the one of the session that continues it, because the id is made from
 /// the session's. Under a name of its own it is kept, and the higher of the two running totals is the last one.
 /// Cline adds the tokens of the task to the session, so the session normally says more.
@@ -2133,8 +2146,19 @@ fn with_task_times(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
     }
     let Some(stored) = stored_session(tx, &now.session.id)? else { return Ok(None) };
     let start = now.session.started_at;
-    if stored.provenance.key() != batch.source.key() && !is_cline_task(&stored)
-        || !tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND at<?2")?
+    if is_cline_task(&stored) {
+        if !comparable_counts(&stored, &now.session) {
+            return Ok(None);
+        }
+    } else if stored.provenance.key() != batch.source.key() || !tx.prepare_cached(
+        "SELECT 1 FROM source_sessions JOIN sources USING(source_key)
+         WHERE session_id=?1 AND source_key<>?2 AND json_extract(provenance,'$.adapter_id')='cline'
+         AND (source_path LIKE '%/task_metadata.json' OR source_path LIKE '%/api_conversation_history.json'
+              OR source_path LIKE '%/ui_messages.json')",
+    )?.exists(params![stored.id, batch.source.key()])? {
+        return Ok(None);
+    }
+    if !tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND at<?2")?
             .exists(params![stored.id, start.unwrap_or(i64::MAX)])?
     {
         return Ok(None);
@@ -2147,9 +2171,7 @@ fn with_task_times(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
     if take_times(&old, &mut dated.sessions[0].messages, start).is_empty() {
         return Ok(None);
     }
-    if stored.started_at < start || start.is_none() {
-        dated.sessions[0].session.started_at = stored.started_at.or(start);
-    }
+    dated.sessions[0].session.started_at = stored.started_at.into_iter().chain(start).min();
     Ok(Some(dated))
 }
 /// Joins a task with the stored session that continues it. The session has every word already. What only the task
@@ -2167,25 +2189,20 @@ fn take_in_task(tx: &Transaction<'_>, id: &str, mut task: Session, words: &[Mess
         return Ok(false);
     }
     let key = task.provenance.key();
-    let fewer = |a: &Usage, b: &Usage| a.input_tokens < b.input_tokens || a.output_tokens < b.output_tokens;
     let kept = EarlierUsage::load(tx, &session.provenance.key(), id)?;
-    if fewer(&session.usage, &task.usage) {
-        // Counts that are kept apart already cannot be told from the session's own ones here.
-        if kept.is_some_and(|kept| !kept.observations.is_empty()) {
-            return Ok(false);
-        }
+    if kept.as_ref().is_none_or(|k| k.observations.is_empty()) {
+        // Even an empty row records that the task contributed metadata, for verify_replay.
         name_task_usage(&mut task, id);
-        let own = EarlierUsage::of(&task);
+        let own = EarlierUsage::missing_from(&task, &session);
         let usage = own.with(&session)?;
-        if fewer(&usage, &task.usage) || fewer(&usage, &session.usage) {
+        if fewer_tokens(&usage, &task.usage) || fewer_tokens(&usage, &session.usage) {
             return Ok(false);
         }
         session.usage = usage;
         own.save(tx, &key, id)?;
-    } else if kept.is_none() {
-        // The row says that the session has more than its own file does, see `verify_replay`.
-        let adapter_version = session.provenance.adapter_version.clone();
-        EarlierUsage { adapter_version, observations: vec![] }.save(tx, &key, id)?;
+    } else if fewer_tokens(&session.usage, &task.usage) {
+        // Counts kept apart already cannot be told from the session's own ones here.
+        return Ok(false);
     }
     for at in take_times(words, &mut messages, session.started_at) {
         let m = &messages[at];
@@ -2238,12 +2255,21 @@ fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
         return Ok(false);
     }
     let shared = tx.prepare_cached(
-        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key=?2)
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM source_sessions JOIN sources USING(source_key)
+                                    WHERE session_id=?1 AND source_key=?2 AND tombstoned=0 AND provenance=?4)
          UNION ALL SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2
          UNION ALL SELECT 1 FROM messages WHERE session_id=?1 AND (source_key<>?2 OR source_generation<>?3 OR restored=1)
          UNION ALL SELECT 1 FROM live WHERE session_id=?1",
-    )?.exists(params![copy.id, copy.provenance.key(), copy.provenance.generation])?;
-    if shared || !take_in_task(tx, &id, task, &load_messages(tx, &copy.id)?)? {
+    )?.exists(params![copy.id, copy.provenance.key(), copy.provenance.generation, serde_json::to_string(&copy.provenance)?])?;
+    // A recovered tail from another file does not prove that the session itself has the task.
+    if shared || tx.prepare_cached(
+        "SELECT 1 FROM messages m JOIN sessions s ON s.id=m.session_id JOIN sources f USING(source_key)
+         WHERE m.session_id=?1 AND (m.restored=1 OR f.tombstoned=1
+            OR f.source_path<>json_extract(s.payload,'$.provenance.source_path'))",
+    )?.exists(params![id])? {
+        return Ok(false);
+    }
+    if !take_in_task(tx, &id, task, &load_messages(tx, &copy.id)?)? {
         return Ok(false);
     }
     drop_session(tx, &copy.id)?;

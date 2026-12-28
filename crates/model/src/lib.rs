@@ -528,57 +528,41 @@ pub fn cline_session_continues_task(task: &[Message], session: &[Message]) -> bo
 /// text, call and result up to the first difference the places of its two messages, and whether that is all of
 /// the task.
 pub fn cline_shared_words(task: &[Message], session: &[Message]) -> (Vec<(usize, usize)>, bool) {
-    fn units(messages: &[Message]) -> Vec<(usize, &str, &ContentBlock)> {
-        let mut out = Vec::new();
-        for (at, m) in messages.iter().enumerate() {
-            // The readers join a message's text into one block ahead of its tool blocks, while Cline
-            // writes the tool results before the text that followed them, so tool blocks come first.
-            let unit = |b| (at, m.role.as_str(), b);
-            out.extend(m.blocks.iter().filter(|b| !matches!(b, ContentBlock::Text { .. })).map(unit));
-            out.extend(m.blocks.iter().filter(|b| matches!(b, ContentBlock::Text { .. })).map(unit));
-        }
-        out
+    fn units(messages: &[Message]) -> impl Iterator<Item = (usize, &str, &ContentBlock)> {
+        messages.iter().enumerate().flat_map(|(at, m)| {
+            // Both readers join the text ahead of tool blocks. Cline writes the results first.
+            let tools = m.blocks.iter().filter(|b| !matches!(b, ContentBlock::Text { .. }));
+            let text = m.blocks.iter().filter(|b| matches!(b, ContentBlock::Text { .. }));
+            tools.chain(text).map(move |b| (at, m.role.as_str(), b))
+        })
     }
-    let task_units = units(task);
-    let session_units = units(session);
-    // The final assistant text of the task may still have been growing when the task was read.
-    let growing = task.last().is_some_and(|m| {
-        m.role == "assistant" && matches!(&m.blocks[..], [ContentBlock::Text { .. }])
-    });
-    let same = |i: usize, (_, ra, a): &(usize, &str, &ContentBlock), (_, rb, b): &(usize, &str, &ContentBlock)| {
-        if ra != rb {
-            return false;
+    let mut left = units(task).peekable();
+    let mut right = units(session);
+    let mut shared = Vec::new();
+    while let Some((from, role, a)) = left.next() {
+        let Some((to, other_role, b)) = right.next() else { return (shared, false) };
+        if role != other_role {
+            return (shared, false);
         }
-        if blocks_same_words(a, b) {
-            return true;
-        }
-        if i + 1 != task_units.len() {
-            return false;
-        }
-        // The final assistant text of the task may still have been growing when the task was read.
-        if growing {
-            if let (ContentBlock::Text { text: start }, ContentBlock::Text { text }) = (a, b) {
-                if text.starts_with(start) {
-                    return true;
-                }
+        if !blocks_same_words(a, b) {
+            // Only the last text can grow. A stopped task can also have the warning
+            // joined to its last user text, with exactly one newline between them.
+            let suffix = left.peek().is_none() && match (a, b) {
+                (ContentBlock::Text { text: start }, ContentBlock::Text { text }) => match role {
+                    "assistant" => task[from].blocks.len() == 1 && text.starts_with(start),
+                    "user" => text.strip_suffix(LEGACY_RESUME_WARNING)
+                        .and_then(|rest| rest.strip_suffix('\n')) == Some(start.as_str()),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !suffix {
+                return (shared, false);
             }
         }
-        // A task that stopped right after a tool result has the resume warning merged into its last text
-        // message, so the session's text there reads as the task's text, a newline and the warning.
-        *ra == "user"
-            && matches!((a, b),
-                (ContentBlock::Text { text: start }, ContentBlock::Text { text })
-                    if text.strip_suffix(LEGACY_RESUME_WARNING).and_then(|rest| rest.strip_suffix('\n')) == Some(start.as_str()))
-    };
-    let shared: Vec<_> = task_units
-        .iter()
-        .zip(&session_units)
-        .enumerate()
-        .take_while(|(i, (a, b))| same(*i, a, b))
-        .map(|(_, (a, b))| (a.0, b.0))
-        .collect();
-    let all = shared.len() == task_units.len();
-    (shared, all)
+        shared.push((from, to));
+    }
+    (shared, true)
 }
 
 /// Whether two blocks say the same thing. A tool result of a continued task can read as a list in the old
@@ -596,10 +580,7 @@ fn blocks_same_words(a: &ContentBlock, b: &ContentBlock) -> bool {
 
 fn result_output_same_words(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Array(_), Value::String(s)) | (Value::String(s), Value::Array(_)) => {
-            let (list, text) = if a.is_array() { (a, s) } else { (b, s) };
-            serde_json::from_str::<Value>(text).ok().as_ref() == Some(list)
-        }
+        (Value::Array(_), Value::String(text)) => serde_json::from_str::<Value>(text).ok().as_ref() == Some(a),
         _ => a == b,
     }
 }

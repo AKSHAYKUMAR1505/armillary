@@ -1,5 +1,5 @@
-//! Repair the text of individual hits without replacing other hits or
-//! holding a writer while reading and decoding messages.
+//! Repair saved Cline copies one conversation at a time. Then refresh individual
+//! search hits without holding a writer while reading and decoding their messages.
 use super::{index_text, stored_session, writing, Archive, HAS_SEARCH_VERSION, SEARCH_TEXT_VERSION};
 use crate::{ArchiveError, ContentBlock, Message, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
