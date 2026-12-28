@@ -34,8 +34,35 @@ fn blocks(session: &NormalizedSession) -> Vec<String> {
         .collect()
 }
 
-/// The schema the released writer creates (persistence/sqlite/_schema_ddl.py:192,264).
+/// The schema the released writer creates (persistence/sqlite/_schema_ddl.py:192,264,295-296).
 const SCHEMA: &str = r#"
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        model TEXT,
+        cwd TEXT,
+        title TEXT,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        status TEXT
+    );
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        role TEXT NOT NULL,
+        content TEXT,
+        tool_call_id TEXT,
+        tool_calls TEXT,
+        tool_name TEXT,
+        timestamp REAL NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        compacted INTEGER NOT NULL DEFAULT 0
+    );
+"#;
+
+/// The schema before the active and compacted columns were added.
+const SCHEMA_OLD: &str = r#"
     CREATE TABLE sessions (
         id TEXT PRIMARY KEY,
         started_at REAL NOT NULL,
@@ -145,6 +172,106 @@ fn a_tool_call_in_the_openai_function_shape_is_read() {
         _ => None,
     });
     assert_eq!(call, Some(&serde_json::json!({"path": "a.txt"})));
+}
+
+/// Rows that were taken back (active = 0 and not compacted) are not part of the conversation.
+/// Hermes rewind soft-deletes with active = 0 (_store/messages.py:1811-1817) and display reads
+/// use the active or compacted set (_store/messages_sql.py:53).
+#[test]
+fn taken_back_rows_are_not_in_the_conversation() {
+    let sessions = read(&format!(
+        r#"{SCHEMA}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted) VALUES
+            ('s1', 'user', 'first question', 1001.0, 1, 0),
+            ('s1', 'assistant', 'first answer', 1002.0, 1, 0),
+            ('s1', 'user', 'taken back question', 1003.0, 0, 0),
+            ('s1', 'assistant', 'taken back answer', 1004.0, 0, 0),
+            ('s1', 'user', 'second question', 1005.0, 1, 0),
+            ('s1', 'assistant', 'second answer', 1006.0, 1, 0);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:first question",
+            "text:first answer",
+            "text:second question",
+            "text:second answer",
+        ]
+    );
+}
+
+/// A compacted row (active = 0 but compacted = 1) stays in the conversation. It is part of the
+/// active or compacted set that display reads use.
+#[test]
+fn a_compacted_row_stays_in_the_conversation() {
+    let sessions = read(&format!(
+        r#"{SCHEMA}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted) VALUES
+            ('s1', 'user', 'question', 1001.0, 1, 0),
+            ('s1', 'assistant', 'summary of earlier turns', 1002.0, 0, 1),
+            ('s1', 'assistant', 'answer', 1003.0, 1, 0);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:question",
+            "text:summary of earlier turns",
+            "text:answer",
+        ]
+    );
+}
+
+/// Hermes reads conversation rows by id because its timestamps are not monotonic
+/// (_store/messages.py:1466-1473). A rewind can give a later row an earlier timestamp.
+#[test]
+fn rows_are_ordered_by_id_not_timestamp() {
+    let sessions = read(&format!(
+        r#"{SCHEMA}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted) VALUES
+            ('s1', 'user', 'first by id', 5000.0, 1, 0),
+            ('s1', 'assistant', 'second by id but earlier time', 1000.0, 1, 0),
+            ('s1', 'user', 'third by id', 3000.0, 1, 0);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:first by id",
+            "text:second by id but earlier time",
+            "text:third by id",
+        ]
+    );
+}
+
+/// A database without the active and compacted columns (an older layout) reads every row, as before.
+#[test]
+fn an_older_layout_without_active_and_compacted_reads_every_row() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_OLD}
+        INSERT INTO sessions VALUES ('s1', 1000.0, NULL, NULL, '/work', NULL, 0, 0, NULL);
+        INSERT INTO messages (session_id, role, content, timestamp) VALUES
+            ('s1', 'user', 'hello', 1001.0),
+            ('s1', 'assistant', 'reading', 1002.0),
+            ('s1', 'tool', 'the output', 1003.0);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:hello",
+            "text:reading",
+            "text:the output",
+        ]
+    );
 }
 
 /// A database without the tool_call_id column (an older layout) reads exactly as before.

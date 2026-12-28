@@ -145,16 +145,31 @@ pub fn read_from_snapshot(
             let has_tool_calls = msg_cols.contains("tool_calls");
             let has_tool_call_id = msg_cols.contains("tool_call_id");
             let has_ts = msg_cols.contains("timestamp");
+            let has_active = msg_cols.contains("active");
+            let has_compacted = msg_cols.contains("compacted");
 
+            // Rows that were taken back (a rewind, a regenerate) have active = 0 and are not
+            // compacted. Hermes itself does not show them (persistence/sqlite/_store/messages_sql.py:53
+            // reads the active or compacted set, _store/messages.py:1811-1817 sets active = 0 on
+            // rewind). Older databases have no such columns and read as before.
+            let filter = match (has_active, has_compacted) {
+                (true, true) => " AND (COALESCE(active, 1) != 0 OR COALESCE(compacted, 0) != 0)",
+                (true, false) => " AND COALESCE(active, 1) != 0",
+                (false, true) => " AND COALESCE(compacted, 0) != 0",
+                (false, false) => "",
+            };
+
+            // Hermes reads conversation rows by id: its timestamps are not monotonic
+            // (persistence/sqlite/conversation/_store/messages.py:1466-1473).
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC, id ASC",
+                "SELECT id, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1{} ORDER BY id ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content { "content" } else { "NULL" },
                 if has_tool_name { "tool_name" } else { "NULL" },
                 if has_tool_calls { "tool_calls" } else { "NULL" },
                 if has_tool_call_id { "tool_call_id" } else { "NULL" },
                 if has_ts { "timestamp" } else { "NULL" },
-                if has_ts { "timestamp" } else { "id" }
+                filter
             );
 
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
