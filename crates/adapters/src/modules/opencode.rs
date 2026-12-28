@@ -168,6 +168,13 @@ fn read_tables(
         "NULL"
     };
 
+    // A fork names the session it came from in fork_session_id, which is separate from parent_id.
+    let fork_col = if session_cols.contains("fork_session_id") {
+        "fork_session_id"
+    } else {
+        "NULL"
+    };
+
     let status_col = if session_cols.contains("status") {
         "status"
     } else {
@@ -175,7 +182,7 @@ fn read_tables(
     };
 
     let sql = format!(
-        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM {}",
+        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM {}",
         title_col,
         dir_col,
         created_col,
@@ -184,6 +191,7 @@ fn read_tables(
         tokens_in_col,
         tokens_out_col,
         parent_col,
+        fork_col,
         status_col,
         session_table
     );
@@ -212,7 +220,8 @@ fn read_tables(
                 .flatten()
                 .map(|v| v.max(0) as u64);
             let parent_id: Option<String> = row.get(8).ok();
-            let native_status: Option<String> = row.get(9).ok();
+            let fork_session_id: Option<String> = row.get(9).ok();
+            let native_status: Option<String> = row.get(10).ok();
 
             Ok((
                 raw_id,
@@ -224,6 +233,7 @@ fn read_tables(
                 tokens_in,
                 tokens_out,
                 parent_id,
+                fork_session_id,
                 native_status,
             ))
         })
@@ -263,6 +273,7 @@ fn read_tables(
             tokens_in,
             tokens_out,
             parent_id,
+            fork_session_id,
             native_status,
         ) = match row_res {
             Ok(data) => data,
@@ -531,7 +542,10 @@ fn read_tables(
 
         let status = native_status.unwrap_or_else(|| "unknown".to_string());
 
-        let normalized_parent = parent_id.as_deref().map(|p| {
+        // A fork names its origin in fork_session_id. parent_id is for a child session.
+        // When both are set, parent_id wins: it is the closer relation.
+        let effective_parent = parent_id.or(fork_session_id);
+        let normalized_parent = effective_parent.as_deref().map(|p| {
             normalized_session_id(&provenance.store.id, Some(p), &provenance.source_path)
         });
 
@@ -552,7 +566,7 @@ fn read_tables(
                 turns,
                 usage,
                 parent_id: normalized_parent,
-                native_parent_id: parent_id,
+                native_parent_id: effective_parent,
             },
             messages,
         });
