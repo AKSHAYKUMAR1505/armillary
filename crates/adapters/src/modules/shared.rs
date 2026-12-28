@@ -239,6 +239,7 @@ pub fn build_session(
         &provenance.source_path,
     );
 
+    let source_key = provenance.key();
     let fixed_messages: Vec<Message> = messages
         .into_iter()
         .enumerate()
@@ -249,7 +250,7 @@ pub fn build_session(
             m.id = normalized_message_id(
                 &session_id,
                 m.native_id.as_deref(),
-                &provenance.key(),
+                &source_key,
                 provenance.generation,
                 seq,
             );
@@ -395,6 +396,24 @@ pub fn failed_part_batch(
         diagnostics: vec![diagnostic],
         live_updates: vec![],
     }
+}
+
+/// Try the normal location first. Among equally placed copies try the
+/// longest transcript, with the relative path breaking a tie.
+pub(super) fn sort_transcripts(batches: &mut [ImportBatch]) {
+    use std::cmp::Reverse;
+    fn order(b: &ImportBatch) -> (Option<&str>, bool, Reverse<u8>, Reverse<usize>, &str) {
+        let first = b.sessions.first();
+        let count = first.map_or(0, |n| n.messages.len());
+        (
+            first.map(|n| n.session.id.as_str()),
+            count == 0,
+            Reverse(first.map_or(0, |n| n.session.transcript_priority())),
+            Reverse(count),
+            &b.source.source_path,
+        )
+    }
+    batches.sort_by(|a, b| order(a).cmp(&order(b)));
 }
 
 /// Wraps a NormalizedSession in a snapshot ImportBatch.

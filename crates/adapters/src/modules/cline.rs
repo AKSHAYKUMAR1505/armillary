@@ -15,10 +15,10 @@ use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
-use crate::model::{ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
+use crate::model::{session_continues_task, ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
 use chrono::DateTime;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -30,8 +30,6 @@ pub fn parse_batches(
     root: &Path,
 ) -> Result<Vec<ImportBatch>, Box<dyn std::error::Error>> {
     let mut batches = Vec::new();
-    // The archive compares transcript copies of the same layout. Database summaries are redundant.
-    let mut seen_ids = HashSet::new();
 
     // 1. Scan for session directories: sessions/<session-id>/
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
@@ -66,7 +64,6 @@ pub fn parse_batches(
                         path,
                         &messages_path,
                     ) {
-                        seen_ids.insert(batch.sessions[0].session.id.clone());
                         batches.push(batch);
                     }
                 }
@@ -74,9 +71,7 @@ pub fn parse_batches(
         }
     }
 
-    // Cline continues an old task as a session with the same id and rewritten messages.
-    // The task folder it leaves behind is not a second copy.
-    let continued_ids = seen_ids.clone();
+    let sessions = batches.len();
 
     // 2. Scan for VS Code extension tasks: tasks/<taskId>/
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
@@ -101,13 +96,35 @@ pub fn parse_batches(
                 &api_path,
                 &meta_path,
             ) {
-                if !continued_ids.contains(&batch.sessions[0].session.id) {
-                    seen_ids.insert(batch.sessions[0].session.id.clone());
-                    batches.push(batch);
-                }
+                batches.push(batch);
             }
         }
     }
+
+    // Leave out a task only when a session has all of its words. One that Cline has only started writing can
+    // miss some, and one that went another way after an edit says something else.
+    let (sessions, tasks) = batches.split_at(sessions);
+    let mut continued: HashMap<&str, Vec<&[Message]>> = HashMap::new();
+    for n in sessions.iter().map(|b| &b.sessions[0]).filter(|n| n.session.transcript_priority() == 2) {
+        continued.entry(&n.session.id).or_default().push(&n.messages);
+    }
+    let mut keep: Vec<bool> = vec![true; sessions.len()];
+    keep.extend(tasks.iter().map(|b| &b.sessions[0]).map(|task| {
+        !continued.get(task.session.id.as_str()).into_iter().flatten().any(|session| {
+            task.messages.len() <= session.len() && session_continues_task(&task.messages, session)
+        })
+    }));
+    let mut keep = keep.into_iter();
+    batches.retain(|_| keep.next().unwrap_or(true));
+
+    // Keep an empty manifest as a summary only when there is no transcript.
+    let mut seen_ids: HashSet<_> = batches.iter().map(|b| &b.sessions[0])
+        .filter(|n| !n.messages.is_empty()).map(|n| n.session.id.clone()).collect();
+    batches.retain(|b| {
+        let n = &b.sessions[0];
+        !n.messages.is_empty() || !seen_ids.contains(&n.session.id)
+    });
+    seen_ids.extend(batches.iter().map(|b| b.sessions[0].session.id.clone()));
 
     // 3. Scan for SQLite sessions.db if present
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
@@ -136,10 +153,7 @@ pub fn parse_batches(
         }
     }
 
-    batches.sort_by(|a, b| {
-        let key = |x: &ImportBatch| x.sessions.first().map(|s| s.session.id.clone()).unwrap_or_else(|| x.source.key());
-        key(a).cmp(&key(b)).then_with(|| a.source.source_path.cmp(&b.source.source_path))
-    });
+    super::shared::sort_transcripts(&mut batches);
     Ok(batches)
 }
 

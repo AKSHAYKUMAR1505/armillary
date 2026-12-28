@@ -2,7 +2,7 @@
 // sessions that were already imported (they stay until Delete archive and reset).
 import React, { act } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ConsentPlaque } from "../src/host/ConsentPlaque";
 import { FirstRun } from "../src/host/FirstRun";
 import { T } from "../src/scene/instrument";

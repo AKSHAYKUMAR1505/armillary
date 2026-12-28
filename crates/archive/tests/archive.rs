@@ -445,7 +445,9 @@ fn new_generation_with_conflicting_fallback_ids_is_refused_cleanly() {
     assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
 
     let diagnostics = a.diagnostics(&key).unwrap();
-    assert_eq!(diagnostics.len(), 1, "exactly one diagnostic: {diagnostics:?}");
+    assert_eq!(diagnostics.len(), 2, "technical detail and file notice: {diagnostics:?}");
+    assert_eq!(diagnostics[1].code, "conflict");
+    assert!(diagnostics[1].message.ends_with(&gen2.source.source_path));
     assert_eq!(diagnostics[0].code, "conflicting_sequence");
     assert!(
         !diagnostics[0].message.contains("UNIQUE") && !diagnostics[0].message.contains("sqlite"),
@@ -475,7 +477,8 @@ fn conflict_names_the_first_conflicting_seq() {
     let outcome = a.import_batch(&gen2).unwrap();
     assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
     let d = a.diagnostics(&gen1.source.key()).unwrap();
-    assert_eq!(d.len(), 1);
+    assert_eq!(d.len(), 2);
+    assert_eq!(d[1].code, "conflict");
     assert!(d[0].message.contains("seq 2"), "{}", d[0].message);
     assert_eq!(a.stats().unwrap().messages, 3);
 }
@@ -971,4 +974,18 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
     sql("UPDATE search_index SET text='nzebraflag' WHERE block_index=1;
          UPDATE search_rows SET text_version=1;");
     check(); // A build that indexed JSON string arguments before decoding them.
+}
+
+#[test]
+fn projects_of_an_agent_are_listed_once() {
+    let a = archive();
+    for (profile, root) in [("p", Some("/x/one")), ("q", Some("/x/one")), ("r", Some("/x/two")), ("s", None)] {
+        let mut b = batch(1, 1, profile);
+        b.sessions[0].session.project_root = root.map(Into::into);
+        a.import_batch(&b).unwrap();
+    }
+    let mut projects = a.projects_of_agent("test").unwrap();
+    projects.sort();
+    assert_eq!(projects, ["/x/one", "/x/two"]);
+    assert!(a.projects_of_agent("nobody").unwrap().is_empty());
 }

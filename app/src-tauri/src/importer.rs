@@ -531,6 +531,8 @@ pub(crate) static CANCEL_TEST_LOCK: cancel_test_lock::Lock = cancel_test_lock::L
 #[cfg(test)]
 thread_local! {
     static HOLDING_CANCEL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The files that importers on this thread have asked to read.
+    static FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -607,8 +609,11 @@ impl Importer {
     /// Run `f` (an adapter's reads) with this importer's stop installed for every file read.
     fn reading<R>(&self, f: impl FnOnce() -> R) -> R {
         let epoch = self.epoch;
-        let stop: std::rc::Rc<dyn Fn() -> bool> =
-            std::rc::Rc::new(move || IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch);
+        let stop: std::rc::Rc<dyn Fn() -> bool> = std::rc::Rc::new(move || {
+            #[cfg(test)]
+            FILE_READS.with(|n| n.set(n.get() + 1));
+            IMPORT_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch
+        });
         orrery_adapters::boundary::with_read_stop(stop, f)
     }
 
@@ -764,29 +769,8 @@ impl Importer {
             let roots = self.archive.projects_of_adapter(agent_id).map_err(|e| e.to_string())?;
             projects.extend(roots.iter().map(|r| project_basename(r)));
         }
-        let mut offset = 0u32;
-        loop {
-            let page = self
-                .archive
-                .sessions_query(&orrery_archive::SessionFilter {
-                    agent: Some(agent_id.to_string()),
-                    limit: Some(200),
-                    offset: Some(offset),
-                    ..Default::default()
-                })
-                .map_err(|e| e.to_string())?;
-            let got = page.items.len() as u32;
-            projects.extend(
-                page.items
-                    .iter()
-                    .filter_map(|s| s.project_root.as_deref())
-                    .map(project_basename),
-            );
-            offset += got;
-            if got == 0 || u64::from(offset) >= page.total {
-                break;
-            }
-        }
+        let roots = self.archive.projects_of_agent(agent_id).map_err(|e| e.to_string())?;
+        projects.extend(roots.iter().map(|r| project_basename(r)));
         projects.sort();
         projects.dedup();
         Ok(projects)
@@ -920,8 +904,9 @@ impl Importer {
                     if reread && retry.is_none() {
                         let mut noted = HashMap::new();
                         for key in &seen[first_seen..] {
-                            // A failed read keeps its request for the next scan. Do not
-                            // reopen the file or report the same error twice in this one.
+                            // A failed read and a refused file keep their request for the next
+                            // scan. Do not read the store again for them or report the same
+                            // error twice in this one, even if a later file changed the case.
                             if !incomplete.contains(key) && self.archive.needs_reading(key).map_err(|e| e.to_string())? {
                                 if let Some(p) = self.archive.source_checkpoint(key).map_err(|e| e.to_string())? {
                                     noted.insert(key.clone(), p);
@@ -996,15 +981,15 @@ impl Importer {
                                 } else {
                                     let shorter = batch.source.checkpoint.offset < old.checkpoint.offset
                                         || batch.source.checkpoint.records < old.checkpoint.records;
-                                    // A newer reader can count the same file differently. When its reading still has
-                                    // every accepted message and token, smaller numbers do not mean a truncated file.
-                                    let rotated_or_truncated = batch.source.file_identity != old.file_identity
-                                        || (shorter
-                                            && !(batch.source.adapter_version != old.adapter_version
-                                                && self
-                                                    .archive
-                                                    .reading_holds_accepted(&key, old.generation, &batch.sessions)
-                                                    .map_err(|e| e.to_string())?));
+                                    // A newer reader can count the same file differently, or go by another file of
+                                    // the source. When its reading still has every accepted message and token, that
+                                    // does not mean a truncated or replaced file.
+                                    let rotated_or_truncated = (batch.source.file_identity != old.file_identity || shorter)
+                                        && !(batch.source.adapter_version != old.adapter_version
+                                            && self
+                                                .archive
+                                                .reading_holds_accepted(&key, old.generation, &batch.sessions)
+                                                .map_err(|e| e.to_string())?);
 
                                     if rotated_or_truncated {
                                         batch.source.generation = old.generation + 1;
@@ -1033,7 +1018,7 @@ impl Importer {
                                         m.id = armillary_model::normalized_message_id(
                                             &s.session.id,
                                             m.native_id.as_deref(),
-                                            &batch.source.key(),
+                                            &key,
                                             batch.source.generation,
                                             m.seq,
                                         );
@@ -1076,12 +1061,17 @@ impl Importer {
                             // loses its skip notice, and a still-too-large one keeps a single notice.
                             seen.push(key.clone());
                             self.archive.clear_diagnostics(&key).map_err(|e| e.to_string())?;
+                            let conflict = || -> Result<Option<String>, String> {
+                                Ok(self.archive.diagnostics(&key).map_err(|e| e.to_string())?
+                                    .into_iter().find(|d| d.code == "conflict").map(|d| d.message))
+                            };
                             let outcome = match self.archive.import_batch(&batch) {
                                 Ok(outcome) => outcome,
                                 // The archive kept what it had and stored the reason. The other sessions of the
                                 // agent still come in; only a fault of the archive itself ends the run.
                                 Err(ArchiveError::Invalid(reason)) => {
-                                    observe(progress_for(agent_known, agent_imported, Some(reason)));
+                                    incomplete.insert(key.clone());
+                                    observe(progress_for(agent_known, agent_imported, conflict()?.or(Some(reason))));
                                     continue;
                                 }
                                 Err(e) => return Err(e.to_string()),
@@ -1110,8 +1100,8 @@ impl Importer {
                             let read_error = if batch.read_status == ReadStatus::Failed {
                                 batch.diagnostics.first().map(|d| d.message.clone())
                             } else if outcome.reason.as_deref() == Some("conflicting_sequence") {
-                                self.archive.diagnostics(&key).map_err(|e| e.to_string())?
-                                    .into_iter().find(|d| d.code == "conflict").map(|d| d.message)
+                                incomplete.insert(key.clone());
+                                conflict()?
                             } else {
                                 None
                             };
@@ -3383,6 +3373,41 @@ mod skip_notices {
         assert_eq!(archive.stats().unwrap().sessions, 1);
     }
 
+    /// The session stays as it was, and the Field Guide names the file until it is whole again.
+    #[test]
+    fn a_damaged_kimi_state_file_is_named_until_it_is_whole() {
+        let home = crate::archive_api::testkit::tmp();
+        let dir = home.path().join(".kimi-code");
+        let state = dir.join("sessions/w/s1/state.json");
+        std::fs::create_dir_all(dir.join("sessions/w/s1/agents/main")).unwrap();
+        let line = r#"{"type":"context.append_message","message":{"role":"user","content":"quillfern"}}"#;
+        std::fs::write(dir.join("sessions/w/s1/agents/main/wire.jsonl"), format!("{line}\n")).unwrap();
+        let whole = r#"{"id":"s1","title":"One","updatedAt":"2026-10-12T12:00:00Z"}"#;
+        std::fs::write(&state, whole).unwrap();
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let targets = [ImportTarget { adapter: adapter("kimi-code-cli"), data_dirs: vec![dir] }];
+        let kept = || {
+            let page = archive.sessions_query(&orrery_archive::SessionFilter::default()).unwrap();
+            let titles: Vec<_> = page.items.into_iter().map(|s| s.title.unwrap()).collect();
+            (titles, archive.search("quillfern", &orrery_archive::SearchFilter::default()).unwrap().len())
+        };
+
+        run(&archive, &targets);
+        assert_eq!((notices(&archive), kept()), (vec![], (vec!["One".to_string()], 1)));
+        std::fs::write(&state, &whole[..20]).unwrap();
+        for _ in 0..2 {
+            let (errors, _) = run(&archive, &targets);
+            let told = "Not updated, damaged line in sessions/w/s1/state.json";
+            assert!(!errors.is_empty() && errors.iter().all(|e| e == told), "{errors:?}");
+            assert_eq!(notices(&archive), [told]);
+            assert_eq!(kept(), (vec!["One".to_string()], 1));
+        }
+        std::fs::write(&state, whole).unwrap();
+        run(&archive, &targets);
+        assert!(archive.recent_diagnostics(100).unwrap().is_empty());
+        assert_eq!(kept(), (vec!["One".to_string()], 1));
+    }
+
     #[test]
     fn a_folder_name_changes_nothing_in_a_notice() {
         let home = crate::archive_api::testkit::tmp();
@@ -3501,6 +3526,327 @@ mod skip_notices {
     fn notices(archive: &Archive) -> Vec<String> {
         let listed = crate::archive_api::import_diagnostics_core(archive, None).unwrap();
         listed.into_iter().filter(|d| NOTICES.contains(&d.code.as_str())).map(|d| d.message).collect()
+    }
+
+    /// Writes one conversation the way Cline (or an extension like it) does; no words, no file.
+    fn conversation(root: &Path, folder: &str, words: &[String]) {
+        let dir = root.join(folder).join("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = folder.starts_with("sessions");
+        let messages: Vec<_> = words.iter().enumerate().map(|(i, text)| {
+            let mut m = serde_json::json!({"role": (["user", "assistant"][i % 2]), "content": text});
+            if session {
+                m["id"] = format!("m{i}").into();
+                m["ts"] = (1_791_800_000_000 + i as i64).into();
+            }
+            m
+        }).collect();
+        if session {
+            std::fs::write(dir.join("s.json"), r#"{"session_id":"s"}"#).unwrap();
+            std::fs::write(dir.join("s.messages.json"), serde_json::json!({"messages": messages}).to_string()).unwrap();
+        } else {
+            std::fs::write(dir.join("api_conversation_history.json"), serde_json::json!(messages).to_string()).unwrap();
+        }
+    }
+
+    fn words(text: &str) -> Vec<String> {
+        text.split(' ').map(str::to_owned).collect()
+    }
+
+    fn missing(archive: &Archive, words: &[String]) -> Vec<String> {
+        let words = words.iter().flat_map(|w| w.split(' '));
+        words.filter(|w| archive.search(w, &Default::default()).unwrap().is_empty()).map(str::to_owned).collect()
+    }
+
+    fn cline_store(home: &Path) -> (PathBuf, [ImportTarget; 1]) {
+        let root = home.join(".cline/data");
+        std::fs::create_dir_all(&root).unwrap();
+        (root.clone(), [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root] }])
+    }
+
+    #[test]
+    fn a_rewound_cline_session_does_not_take_the_words_of_its_task_along() {
+        let task = words("alpha beta gamma delta");
+        for task_first in [true, false] {
+            let home = crate::archive_api::testkit::tmp();
+            let (root, targets) = cline_store(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            conversation(&root, "tasks", &task);
+            if task_first {
+                run(&archive, &targets);
+            }
+            conversation(&root, "sessions", &words("alpha beta gamma delta epsilon"));
+            run(&archive, &targets);
+            assert_eq!(archive.stats().unwrap().sessions, 1);
+            // The user edits an earlier message and goes on, all of it between two scans.
+            let rewound = words("alpha beta xray yankee zulu");
+            conversation(&root, "sessions", &rewound);
+            let mut before = None;
+            for _ in 0..3 {
+                run(&archive, &targets);
+                assert_eq!(missing(&archive, &task), [""; 0], "task first {task_first}");
+                assert_eq!(missing(&archive, &rewound), [""; 0]);
+                assert_eq!(notices(&archive), [""; 0]);
+                let stats = archive.stats().unwrap();
+                assert_eq!((stats.sessions, stats.messages), (2, 9));
+                assert_eq!(before.replace(stats).unwrap_or(stats), stats);
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_that_differs_from_its_session_comes_in_whichever_is_first() {
+        let task = words("question part followup");
+        let session = words("question different followup more evenmore");
+        for order in [&["tasks", "sessions"][..], &["sessions", "tasks"], &["both"]] {
+            let home = crate::archive_api::testkit::tmp();
+            let (root, targets) = cline_store(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            for now in order {
+                for (folder, text) in [("tasks", &task), ("sessions", &session)] {
+                    if *now == folder || *now == "both" {
+                        conversation(&root, folder, text);
+                    }
+                }
+                run(&archive, &targets);
+            }
+            for _ in 0..2 {
+                assert_eq!(missing(&archive, &task), [""; 0], "{order:?}");
+                assert_eq!(missing(&archive, &session), [""; 0], "{order:?}");
+                assert_eq!(notices(&archive), [""; 0]);
+                let hit = archive.search("different", &Default::default()).unwrap().remove(0);
+                let owner = archive.get_session(&hit.session_id).unwrap().unwrap();
+                assert_eq!(owner.native_id.as_deref(), Some("s"));
+                let hit = archive.search("part", &Default::default()).unwrap().remove(0);
+                let copy = archive.get_session(&hit.session_id).unwrap().unwrap();
+                assert_eq!(copy.title.as_deref(), Some("Saved copy of question"));
+                assert_eq!(archive.stats().unwrap().sessions, 2);
+                run(&archive, &targets);
+            }
+        }
+    }
+
+    /// Every word of the files is found afterwards, or the Field Guide names its file, whatever was scanned in
+    /// between. A file is named only after it got shorter.
+    fn any_order_ends_the_same(id: &str, folders: &[&str], seeds: std::ops::Range<u64>) {
+        for seed in seeds {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut roll = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) as usize % n
+            };
+            let home = crate::archive_api::testkit::tmp();
+            let root = home.path().join("store");
+            std::fs::create_dir_all(&root).unwrap();
+            let targets = [ImportTarget { adapter: adapter(id), data_dirs: vec![root.clone()] }];
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let mut files = vec![Vec::<String>::new(); folders.len()];
+            let mut cut = vec![false; folders.len()];
+            let mut story = Vec::new();
+            let mut count = 0;
+            for _ in 0..3 + roll(8) {
+                let at = roll(folders.len());
+                if files[at].is_empty() && roll(5) > 0 {
+                    files[at] = files[roll(folders.len())].clone();
+                }
+                match roll(5) {
+                    0 if files[at].len() > 1 => {
+                        let keep = 1 + roll(files[at].len() - 1);
+                        files[at].truncate(keep);
+                        cut[at] = true;
+                    }
+                    1 if !files[at].is_empty() => {
+                        count += 1;
+                        let word = roll(files[at].len());
+                        files[at][word] = format!("w{count}");
+                    }
+                    2 if files[at].len().is_multiple_of(2) && !files[at].is_empty() => {
+                        count += 1;
+                        files[at].last_mut().unwrap().push_str(&format!(" w{count}"));
+                    }
+                    _ => {
+                        for _ in 0..1 + roll(3) {
+                            count += 1;
+                            files[at].push(format!("w{count}"));
+                        }
+                    }
+                }
+                conversation(&root, folders[at], &files[at]);
+                let scan = roll(3) > 0;
+                if scan {
+                    run(&archive, &targets);
+                }
+                story.push(format!("{} {}{}", folders[at], files[at].join(" "), if scan { ", scan" } else { "" }));
+            }
+            let told = |archive: &Archive| {
+                let told = notices(archive);
+                let mut named = Vec::new();
+                for (at, folder) in folders.iter().enumerate() {
+                    if told.iter().any(|t| t.contains(&format!("in {folder}/"))) {
+                        assert!(cut[at], "{id} {seed}: {told:?}, {story:#?}");
+                        named.extend(files[at].iter().flat_map(|w| w.split(' ')));
+                    }
+                }
+                let gone = missing(archive, &files.concat());
+                assert!(gone.iter().all(|w| named.contains(&w.as_str())), "{id} {seed}: {gone:?}, {told:?}, {story:#?}");
+                told
+            };
+            run(&archive, &targets);
+            let first = (told(&archive), archive.stats().unwrap());
+            run(&archive, &targets);
+            assert_eq!((told(&archive), archive.stats().unwrap()), first, "{id} {seed}: {story:#?}");
+            // The same files in a new archive: everything is there and nothing is named.
+            let fresh = Arc::new(Archive::in_memory().unwrap());
+            run(&fresh, &targets);
+            assert_eq!(notices(&fresh), [""; 0], "{id} {seed}: {story:#?}");
+            assert_eq!(missing(&fresh, &files.concat()), [""; 0], "{id} {seed}: {story:#?}");
+        }
+    }
+
+    #[test]
+    fn copies_of_a_conversation_end_the_same_in_any_order() {
+        any_order_ends_the_same("cline", &["tasks", "sessions", "sessions-backup", "tasks-backup"], 1..40);
+        for id in ["roo-code", "kilo-code"] {
+            any_order_ends_the_same(id, &["tasks", "tasks-old", "tasks-backup"], 1..12);
+        }
+    }
+
+    #[test]
+    fn a_refused_copy_is_named_until_it_agrees_again() {
+        // The extension's tasks have no message IDs and the sessions have them, which are refused in two places.
+        for live in ["tasks", "sessions"] {
+            let home = crate::archive_api::testkit::tmp();
+            let (root, targets) = cline_store(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let backup = format!("{live}-backup");
+            for (folder, text) in [(live, "aa xx yy"), (&backup, "aa bb cc"), (&backup, "aa xx"), (live, "aa ww zz")] {
+                conversation(&root, folder, &words(text));
+                run(&archive, &targets);
+            }
+            for scan in 1..=3 {
+                assert_eq!(missing(&archive, &words("aa ww zz")), [""; 0], "{live}, scan {scan}");
+                assert_eq!(missing(&archive, &words("aa xx")), ["xx"], "{live}, scan {scan}");
+                let told = notices(&archive);
+                assert!(told.len() == 1 && told[0].contains(&format!("in {backup}/s/")), "{live}, scan {scan}: {told:?}");
+                run(&archive, &targets);
+            }
+            conversation(&root, &backup, &words("aa ww zz"));
+            for _ in 0..2 {
+                run(&archive, &targets);
+                assert_eq!(notices(&archive), [""; 0], "{live}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_file_does_not_have_the_store_read_twice() {
+        // Refused by position in the tasks and by message ID in the sessions.
+        for live in ["tasks", "sessions"] {
+            let home = crate::archive_api::testkit::tmp();
+            let (root, targets) = cline_store(home.path());
+            let archive = Arc::new(Archive::in_memory().unwrap());
+            let reads = |archive: &Arc<Archive>| {
+                FILE_READS.with(|n| n.set(0));
+                run(archive, &targets);
+                FILE_READS.with(|n| n.get())
+            };
+            let backup = format!("{live}-backup");
+            for (folder, text) in [(live, "aa xx yy"), (&backup, "aa bb cc"), (&backup, "aa xx"), (live, "aa ww zz")] {
+                conversation(&root, folder, &words(text));
+                run(&archive, &targets);
+            }
+            let once = reads(&Arc::new(Archive::in_memory().unwrap()));
+            assert!(once > 0);
+            for scan in 1..=3 {
+                assert_eq!(reads(&archive), once, "{live}, scan {scan}");
+                assert_eq!(notices(&archive).len(), 1, "{live}, scan {scan}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_file_that_a_later_file_makes_room_for_comes_in_at_the_next_scan() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let (early, late) = (project.join("a.jsonl"), project.join("b.jsonl"));
+        let record = |word| appended_user_record_with_uuid(word, word);
+        let shared = record("shared");
+        let both = format!("{shared}\n{}\n{}\n", record("different"), record("later"));
+        std::fs::write(&late, &both).unwrap();
+        run(&archive, &targets);
+        std::fs::write(&early, &both).unwrap();
+        assert!(run(&archive, &targets).0.is_empty());
+
+        // The first file goes another way, and the second, read after it, gives up what was against that.
+        std::fs::write(&early, format!("{shared}\n{}\n{}\n", record("original"), record("onward"))).unwrap();
+        let metadata = format!(r#"{{"type":"summary","summary":"{}"}}"#, "x".repeat(both.len()));
+        std::fs::write(&late, format!("{shared}\n{metadata}\n{metadata}\n")).unwrap();
+        run(&archive, &targets);
+        assert_eq!(notices(&archive), ["Not updated, conflicting messages in projects/app/a.jsonl"]);
+        assert_eq!(missing(&archive, &words("shared original onward")), ["original", "onward"]);
+        for _ in 0..2 {
+            assert!(run(&archive, &targets).0.is_empty());
+            assert_eq!(notices(&archive), [""; 0]);
+            assert_eq!(missing(&archive, &words("shared original onward")), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_replaced_file_is_named_until_it_agrees_again() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".claude");
+        let project = root.join("projects/app");
+        std::fs::create_dir_all(&project).unwrap();
+        let targets = [ImportTarget { adapter: adapter("claude-code"), data_dirs: vec![root] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        let file = project.join("session.jsonl");
+        let original = appended_user_record_with_uuid("original", "one");
+        std::fs::write(&file, &original).unwrap();
+        run(&archive, &targets);
+        for uuid in ["two", "one"] {
+            let replacement = project.join("temp");
+            std::fs::write(&replacement, appended_user_record_with_uuid("other", uuid)).unwrap();
+            std::fs::rename(replacement, &file).unwrap();
+            let (errors, _) = run(&archive, &targets);
+            let told = "Not updated, conflicting messages in projects/app/session.jsonl";
+            assert_eq!(notices(&archive), [told], "{errors:?}");
+            assert!(errors.iter().any(|e| e == told));
+            assert_eq!(archive.search("original", &Default::default()).unwrap().len(), 1);
+        }
+        std::fs::write(file, original).unwrap();
+        run(&archive, &targets);
+        assert!(notices(&archive).is_empty());
+    }
+
+    #[test]
+    fn a_cline_copy_with_a_changed_native_message_is_kept_apart() {
+        let home = crate::archive_api::testkit::tmp();
+        let root = home.path().join(".cline/data");
+        let targets = [ImportTarget { adapter: adapter("cline"), data_dirs: vec![root.clone()] }];
+        let archive = Arc::new(Archive::in_memory().unwrap());
+        // The first copy was made while the reply was being written, and has nothing of its own.
+        for (folder, text) in [("sessions", "part finished"), ("sessions-old", "part"), ("sessions-older", "other")] {
+            let dir = root.join(folder).join("s");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("s.json"), r#"{"session_id":"s"}"#).unwrap();
+            std::fs::write(dir.join("s.messages.json"), format!(
+                r#"{{"messages":[{{"id":"reply","role":"assistant","content":"{text}"}}]}}"#
+            )).unwrap();
+            run(&archive, &targets);
+        }
+        let (errors, _) = run(&archive, &targets);
+        assert_eq!(notices(&archive), [""; 0], "{errors:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(archive.stats().unwrap().sessions, 2);
+        for word in ["part", "finished", "other"] {
+            assert_eq!(archive.search(word, &Default::default()).unwrap().len(), 1);
+        }
     }
 
     #[test]

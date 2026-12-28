@@ -45,11 +45,7 @@ pub fn parse_batches(
         }
     }
 
-    // The archive compares copies of the same session. Directory order must not pick the winner.
-    batches.sort_by(|a, b| {
-        a.sessions[0].session.id.cmp(&b.sessions[0].session.id)
-            .then_with(|| a.source.source_path.cmp(&b.source.source_path))
-    });
+    super::shared::sort_transcripts(&mut batches);
     Ok(batches)
 }
 

@@ -142,13 +142,19 @@ fn an_old_cline_task_that_was_continued_is_not_a_conflicting_copy() {
     a.register_agent(&agent("cline")).unwrap();
     for _ in 0..2 {
         let outcomes = import_all(&a, "cline", dir.path());
-        assert_eq!(outcomes.len(), 1);
-        // The second scan finds nothing new.
-        assert!(matches!(outcomes[0].reason.as_deref(), None | Some("replay")), "{:?}", outcomes[0].reason);
-        assert_eq!(a.stats().unwrap().sessions, 1);
+        // The task has another reply, so it comes in too, as a saved copy. The second scan finds nothing new.
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|o| matches!(o.reason.as_deref(), None | Some("replay"))), "{outcomes:?}");
+        assert_eq!(a.stats().unwrap().sessions, 2);
         assert_eq!(a.search("wholereply", &Default::default()).unwrap().len(), 1);
-        assert_eq!(a.search("halfreply", &Default::default()).unwrap().len(), 0);
+        assert_eq!(a.search("halfreply", &Default::default()).unwrap().len(), 1);
     }
+    // With only the start of the session's reply, the task has nothing of its own.
+    fs::write(dir.path().join("tasks/s/api_conversation_history.json"), messages("whole").to_string()).unwrap();
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&agent("cline")).unwrap();
+    assert_eq!(import_all(&a, "cline", dir.path()).len(), 1);
+    assert_eq!(a.stats().unwrap().sessions, 1);
 }
 
 #[test]

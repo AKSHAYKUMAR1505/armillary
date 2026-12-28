@@ -11,6 +11,7 @@
     "build": "tsc && vite build",
     "test": "vitest run",
     "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
     "capture": "node scripts/capture-frames.mjs",
     "capture:app": "node scripts/capture-app.mjs",
     "capture:video": "node scripts/capture-video.mjs",
