@@ -131,3 +131,101 @@ fn paginated_commands_and_usage_do_not_double_response_items() {
         assert!(matches!(blocks[1], ContentBlock::ToolResult { output, .. } if output == "sky"));
     }
 }
+
+/// SWE review fixture: a byte-identical parent copy in both trees must not
+/// orphan the fork child. The child is read with the sessions copy preferred.
+#[test]
+fn copied_parent_in_both_trees_still_reads_the_fork() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions/2026/12/01");
+    let archive = temp.path().join("archived_sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    let parent = "12345678-1234-4123-8123-123456789abc";
+    let fork = "12345678-1234-4123-8123-123456789def";
+    let time = "2026-12-01T12:00:00.000Z";
+    let header = |id: &str, ordinal: u64| json!({"timestamp":time,"ordinal":ordinal,"type":"session_meta",
+        "payload":{"id":id,"session_id":id,"timestamp":time,"cwd":"/work","originator":"codex_cli_rs",
+        "cli_version":"0.180.0","source":"cli","model_provider":"openai","history_mode":"paginated"}});
+    let said = |id: &str, ordinal: u64, text: &str| json!({"timestamp":time,"ordinal":ordinal,"type":"event_msg",
+        "payload":{"type":"item_completed","thread_id":id,"turn_id":"t","item":{"type":"UserMessage",
+        "id":format!("m{ordinal}"),"content":[{"type":"text","text":text,"text_elements":[]}]}}});
+    let prefix = format!("{}\n{}\n", header(parent, 0), said(parent, 1, "Shared"));
+    // Parent exists as plain in sessions/ and as compressed copy in archived_sessions/.
+    fs::write(sessions.join(NAME), &prefix).unwrap();
+    fs::write(archive.join(format!("{NAME}.zst")), zstd::encode_all(prefix.as_bytes(), 3).unwrap()).unwrap();
+    let mut child = header(fork, 2);
+    child["payload"]["forked_from_id"] = json!(parent);
+    child["payload"]["history_base"] = json!({"thread_id":parent,"end_ordinal_exclusive":2,"end_byte_offset":prefix.len()});
+    let child_path = sessions.join(NAME.replace(parent, fork));
+    fs::write(&child_path, format!("{child}\n{}\n", said(fork, 3, "Only fork"))).unwrap();
+    let batches = read(temp.path());
+    let n = batches.iter().flat_map(|b| &b.sessions)
+        .find(|s| s.session.native_id.as_deref() == Some(fork))
+        .expect("fork child must be read, not dropped as ambiguous");
+    assert_eq!(n.messages.len(), 2);
+    assert!(matches!(&n.messages[0].blocks[0], ContentBlock::Text { text } if text == "Shared"));
+    assert!(matches!(&n.messages[1].blocks[0], ContentBlock::Text { text } if text == "Only fork"));
+}
+
+/// When the preferred sessions copy is corrupt, the archived copy is used.
+#[test]
+fn corrupt_sessions_copy_falls_back_to_archived_copy() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions/2026/12/01");
+    let archive = temp.path().join("archived_sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    let parent = "12345678-1234-4123-8123-123456789abc";
+    let fork = "12345678-1234-4123-8123-123456789def";
+    let time = "2026-12-01T12:00:00.000Z";
+    let header = |id: &str, ordinal: u64| json!({"timestamp":time,"ordinal":ordinal,"type":"session_meta",
+        "payload":{"id":id,"session_id":id,"timestamp":time,"cwd":"/work","originator":"codex_cli_rs",
+        "cli_version":"0.180.0","source":"cli","model_provider":"openai","history_mode":"paginated"}});
+    let said = |id: &str, ordinal: u64, text: &str| json!({"timestamp":time,"ordinal":ordinal,"type":"event_msg",
+        "payload":{"type":"item_completed","thread_id":id,"turn_id":"t","item":{"type":"UserMessage",
+        "id":format!("m{ordinal}"),"content":[{"type":"text","text":text,"text_elements":[]}]}}});
+    let prefix = format!("{}\n{}\n", header(parent, 0), said(parent, 1, "Shared"));
+    // Corrupt plain copy in sessions/, good compressed copy in archived_sessions/.
+    fs::write(sessions.join(NAME), b"not json at all\n").unwrap();
+    fs::write(archive.join(format!("{NAME}.zst")), zstd::encode_all(prefix.as_bytes(), 3).unwrap()).unwrap();
+    let mut child = header(fork, 2);
+    child["payload"]["forked_from_id"] = json!(parent);
+    child["payload"]["history_base"] = json!({"thread_id":parent,"end_ordinal_exclusive":2,"end_byte_offset":prefix.len()});
+    fs::write(sessions.join(NAME.replace(parent, fork)), format!("{child}\n{}\n", said(fork, 3, "Only fork"))).unwrap();
+    let batches = read(temp.path());
+    let n = batches.iter().flat_map(|b| &b.sessions)
+        .find(|s| s.session.native_id.as_deref() == Some(fork))
+        .expect("fork child must be read via the archived parent copy");
+    assert_eq!(n.messages.len(), 2);
+    assert!(matches!(&n.messages[0].blocks[0], ContentBlock::Text { text } if text == "Shared"));
+}
+
+/// When no parent copy is usable, the child is read alone with its own messages.
+#[test]
+fn missing_parent_reads_child_alone_without_losing_its_messages() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&sessions).unwrap();
+    let parent = "12345678-1234-4123-8123-123456789abc";
+    let fork = "12345678-1234-4123-8123-123456789def";
+    let time = "2026-12-01T12:00:00.000Z";
+    let child = json!({"timestamp":time,"ordinal":2,"type":"session_meta",
+        "payload":{"id":fork,"session_id":fork,"timestamp":time,"cwd":"/work","originator":"codex_cli_rs",
+        "cli_version":"0.180.0","source":"cli","model_provider":"openai","history_mode":"paginated",
+        "forked_from_id":parent,
+        "history_base":{"thread_id":parent,"end_ordinal_exclusive":2,"end_byte_offset":100}}});
+    let said = json!({"timestamp":time,"ordinal":3,"type":"event_msg",
+        "payload":{"type":"item_completed","thread_id":fork,"turn_id":"t","item":{"type":"UserMessage",
+        "id":"m3","content":[{"type":"text","text":"Only fork","text_elements":[]}]}}});
+    fs::write(sessions.join(NAME.replace(parent, fork)), format!("{child}\n{said}\n")).unwrap();
+    let batches = read(temp.path());
+    let n = batches.iter().flat_map(|b| &b.sessions)
+        .find(|s| s.session.native_id.as_deref() == Some(fork))
+        .expect("child must be read alone when the parent is missing");
+    assert_eq!(n.messages.len(), 1);
+    assert!(matches!(&n.messages[0].blocks[0], ContentBlock::Text { text } if text == "Only fork"));
+}
