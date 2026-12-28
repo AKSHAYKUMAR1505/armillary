@@ -251,6 +251,8 @@ impl AdapterEngine {
                     "history module {module} must be dispatched via dispatch_module_batches"
                 )));
             }
+            // Which records hold turns that were taken back, as the agent's own file says.
+            let mut taken_back = Vec::<bool>::new();
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -320,6 +322,7 @@ impl AdapterEngine {
                 &provenance,
                 context.installation_id.clone(),
                 raw,
+                &taken_back,
             )
         })();
         match result {
@@ -480,6 +483,7 @@ fn normalize(
     provenance: &SourceProvenance,
     installation_id: Option<String>,
     raw: Raw,
+    taken_back: &[bool],
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
     let mapping = source
         .mapping
@@ -504,6 +508,7 @@ fn normalize(
                 installation_id,
                 &[doc],
                 &records,
+                None,
             )?])
         }
         Raw::Rows(rows) if source.format == "sqlite" => {
@@ -523,13 +528,16 @@ fn normalize(
             groups
                 .values()
                 .map(|r| {
-                    normalize_one(adapter, &mapping, provenance, installation_id.clone(), r, r)
+                    normalize_one(adapter, &mapping, provenance, installation_id.clone(), r, r, None)
                 })
                 .collect()
         }
         Raw::Rows(rows) => {
             if rows.is_empty() {
                 return Ok(vec![]);
+            }
+            if taken_back.contains(&true) {
+                return normalize_apart(adapter, &mapping, provenance, installation_id, rows, taken_back);
             }
             Ok(vec![normalize_one(
                 adapter,
@@ -538,9 +546,51 @@ fn normalize(
                 installation_id,
                 &rows,
                 &rows,
+                None,
             )?])
         }
     }
+}
+/// The conversation, and the turns that were taken back in it as a session of their own. A record keeps its
+/// place in both, so nothing is numbered anew when turns are taken back later.
+fn normalize_apart(
+    adapter: &AdapterDef,
+    mapping: &FieldMappingDef,
+    provenance: &SourceProvenance,
+    installation_id: Option<String>,
+    mut rows: Vec<Value>,
+    taken_back: &[bool],
+) -> Result<Vec<NormalizedSession>, ReaderError> {
+    let mut apart = vec![Value::Null; rows.len()];
+    let exchange = |a: &mut [Value], b: &mut [Value]| {
+        a.iter_mut().zip(b).zip(taken_back).filter(|(_, gone)| **gone).for_each(|((a, b), _)| std::mem::swap(a, b));
+    };
+    let read = |rows: &[Value], of: Option<&Session>| {
+        normalize_one(adapter, mapping, provenance, installation_id.clone(), rows, rows, of)
+    };
+    exchange(&mut rows, &mut apart);
+    let conversation = read(&rows, None)?;
+    let mut back = read(&apart, Some(&conversation.session))?;
+    if conversation.session.native_id.is_none() || back.messages.is_empty() {
+        // Nothing to tell on its own. Its tokens stay with the conversation.
+        exchange(&mut rows, &mut apart);
+        return Ok(vec![read(&rows, None)?]);
+    }
+    let asked = back.messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.blocks).find_map(|b| match b {
+        ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
+        _ => None,
+    });
+    back.session.title = Some(match asked {
+        Some(line) if line.chars().count() > 60 => {
+            format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())
+        }
+        Some(line) => format!("Taken back: {line}"),
+        None => "Taken back turns".into(),
+    });
+    let of = &conversation.session;
+    back.session.project_root = back.session.project_root.take().or_else(|| of.project_root.clone());
+    back.session.model = back.session.model.take().or_else(|| of.model.clone());
+    Ok(vec![conversation, back])
 }
 fn string(value: Option<&Value>) -> Option<String> {
     value.and_then(|v| {
@@ -580,11 +630,15 @@ fn normalize_one(
     installation_id: Option<String>,
     meta: &[Value],
     records: &[Value],
+    conversation: Option<&Session>,
 ) -> Result<NormalizedSession, ReaderError> {
     let s = mapping.session.as_ref();
     let metadata = headers(meta, s);
     let get = |p: Option<&String>| metadata.iter().find_map(|v| pointer(v, p));
-    let native_id = string(get(s.and_then(|s| s.id.as_ref())));
+    let native_id = match conversation {
+        Some(c) => c.native_id.clone(),
+        None => string(get(s.and_then(|s| s.id.as_ref()))),
+    };
     // A file declaring multiple native sessions needs an explicit grouping module.
     for v in &metadata {
         if let Some(other) = string(pointer(v, s.and_then(|s| s.id.as_ref()))) {
@@ -601,6 +655,7 @@ fn normalize_one(
         is_one.then(|| string(pointer(first, s.subagent_id.as_ref()))).flatten()
     });
     let (native_id, main_session) = match subagent {
+        _ if conversation.is_some() => (native_id.as_deref().map(taken_back_id), native_id),
         Some(id) => (Some(id), native_id),
         None => (native_id, None),
     };

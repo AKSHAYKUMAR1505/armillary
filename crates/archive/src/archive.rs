@@ -431,6 +431,18 @@ impl Archive {
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
         }
+        // Turns that this file says were taken back do not stay in the conversation. The rules below then
+        // compare what is left. A refused file has moved nothing.
+        tx.execute_batch("SAVEPOINT apart")?;
+        let refuse = |id: &str, seq: u32| {
+            tx.execute_batch("ROLLBACK TO apart")?;
+            conflicting_sequence(tx, &batch.source, id, seq)
+        };
+        let set_apart = if replay || !matches!(batch.mode, ImportMode::Snapshot) {
+            BTreeSet::new()
+        } else {
+            set_taken_back_apart(tx, &key, &batch.sessions)?
+        };
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
         // or copied. The file that has more of the session is the one it is kept from.
         let mut held_elsewhere = HashMap::new();
@@ -440,9 +452,17 @@ impl Archive {
         let mut restore = HashMap::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
+                if has_only_what_was_taken_back(tx, &key, normalized, &batch.sessions)? {
+                    held_elsewhere.insert(normalized.session.id.clone(), vec![]);
+                    continue;
+                }
                 match against_other_file(tx, &key, normalized, replay)? {
                     Some(OtherFile::Conflict(seq)) => {
-                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq);
+                        return refuse(&normalized.session.id, seq);
+                    }
+                    // This file knows more of the session, although it is not longer.
+                    Some(OtherFile::HasAll { .. }) if set_apart.contains(&normalized.session.id) => {
+                        moved_here.insert(normalized.session.id.clone());
                     }
                     Some(OtherFile::Restore { common }) => {
                         restore.insert(normalized.session.id.clone(), common);
@@ -509,7 +529,7 @@ impl Archive {
                     {
                         continue;
                     }
-                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq);
+                    return refuse(&normalized.session.id, message.seq);
                 }
             }
         }
@@ -2024,6 +2044,80 @@ fn loses_words(tx: &Transaction<'_>, id: &str, new: &NormalizedSession) -> Resul
 /// Whether `all` starts with every message of `part`, whose last reply can still have been growing.
 fn holds_words(all: &[Message], part: &[Message]) -> bool {
     part.len() <= all.len() && session_continues_task(part, all)
+}
+
+/// Whether two readings of a session, or of what was taken back in it, mean the same message.
+fn same_event(a: &Message, b: &Message) -> bool {
+    if a.native_id.is_some() || b.native_id.is_some() {
+        return a.native_id == b.native_id;
+    }
+    let plain = |m: &Message| {
+        let mut m = without_ids(m);
+        m.session_id.clear();
+        m
+    };
+    let b = plain(b);
+    a.seq == b.seq && Accepted::new(a).is(|a| plain(a) == b)
+}
+/// Moves the messages that a file says were taken back out of the conversation, together with their tokens.
+/// They come back below in the session for them. When another file has the conversation, only if nothing else
+/// differs. Gives the conversations that changed.
+fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedSession]) -> Result<BTreeSet<String>> {
+    let mut changed = BTreeSet::new();
+    for back in sessions {
+        let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
+        let id = &now.session.id;
+        let Some(mut stored) = stored_session(tx, id)? else { continue };
+        let (gone, left): (Vec<_>, Vec<_>) =
+            load_messages(tx, id)?.into_iter().partition(|m| back.messages.iter().any(|b| same_event(m, b)));
+        let covers = || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();
+        if gone.is_empty() || (stored.provenance.key() != key && !covers()) {
+            continue;
+        }
+        for m in &gone {
+            tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
+        }
+        let without = |all: &[UsageObservation]| {
+            let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
+            let mut taken: Vec<_> = back.session.usage.observations.iter().map(count).collect();
+            let mut all = all.to_vec();
+            all.retain(|o| taken.iter().position(|c| *c == count(o)).map(|i| taken.swap_remove(i)).is_none());
+            all
+        };
+        if let Some(mut earlier) = EarlierUsage::load(tx, key, id)? {
+            earlier.observations = without(&earlier.observations);
+            earlier.save(tx, key, id)?;
+        }
+        stored.usage = Usage::from_observations(without(&stored.usage.observations)).map_err(ArchiveError::Invalid)?;
+        write_session(tx, &stored)?;
+        changed.insert(id.clone());
+    }
+    Ok(changed)
+}
+fn is_taken_back_in(back: &Session, conversation: &Session) -> bool {
+    conversation.native_id.is_some()
+        && back.native_parent_id == conversation.native_id
+        && back.native_id == conversation.native_id.as_deref().map(taken_back_id)
+}
+/// Whether this is an older copy of a conversation: all it has beyond the other file was taken back there since.
+fn has_only_what_was_taken_back(
+    tx: &Transaction<'_>,
+    key: &str,
+    copy: &NormalizedSession,
+    sessions: &[NormalizedSession],
+) -> Result<bool> {
+    let session = &copy.session;
+    let Some(native_id) = &session.native_id else { return Ok(false) };
+    if sessions.iter().any(|n| is_taken_back_in(&n.session, session)) {
+        return Ok(false);
+    }
+    let back = load_messages(tx, &stable_session_id(&session.provenance.store.id, &taken_back_id(native_id)))?;
+    if back.is_empty() || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
+        return Ok(false);
+    }
+    let left: Vec<_> = copy.messages.iter().filter(|m| !back.iter().any(|b| same_event(m, b))).cloned().collect();
+    let accepted = load_messages(tx, &session.id)?;
+    Ok(left.len() < copy.messages.len() && left.len() <= accepted.len() && same_start(&accepted, &left).is_ok())
 }
 
 /// Keep the old branch as a document identified by its original file. Its
