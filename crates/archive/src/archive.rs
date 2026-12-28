@@ -2046,18 +2046,23 @@ fn holds_words(all: &[Message], part: &[Message]) -> bool {
     part.len() <= all.len() && session_continues_task(part, all)
 }
 
-/// Whether two readings of a session, or of what was taken back in it, mean the same message.
-fn same_event(a: &Message, b: &Message) -> bool {
-    if a.native_id.is_some() || b.native_id.is_some() {
-        return a.native_id == b.native_id;
-    }
+/// Tells whether a message of one reading of a session is in `list`, another reading or what was taken back in it.
+/// Without an id of its own it has to be at the same place. That is looked up first, because a message can be long.
+fn is_in(list: &[Message]) -> impl Fn(&Message) -> bool + '_ {
+    let ids: BTreeSet<_> = list.iter().filter_map(|m| m.native_id.as_deref()).collect();
+    let places: HashMap<_, _> = list.iter().filter(|m| m.native_id.is_none()).map(|m| (m.seq, m)).collect();
     let plain = |m: &Message| {
         let mut m = without_ids(m);
         m.session_id.clear();
         m
     };
-    let b = plain(b);
-    a.seq == b.seq && Accepted::new(a).is(|a| plain(a) == b)
+    move |m| match m.native_id.as_deref() {
+        Some(id) => ids.contains(id),
+        None => places.get(&m.seq).is_some_and(|other| {
+            let other = plain(other);
+            Accepted::new(m).is(|m| plain(m) == other)
+        }),
+    }
 }
 /// Moves the messages that a file says were taken back out of the conversation, together with their tokens.
 /// They come back below in the session for them. When another file has the conversation, only if nothing else
@@ -2068,8 +2073,7 @@ fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedS
         let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
         let id = &now.session.id;
         let Some(mut stored) = stored_session(tx, id)? else { continue };
-        let (gone, left): (Vec<_>, Vec<_>) =
-            load_messages(tx, id)?.into_iter().partition(|m| back.messages.iter().any(|b| same_event(m, b)));
+        let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?.into_iter().partition(is_in(&back.messages));
         let covers = || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();
         if gone.is_empty() || (stored.provenance.key() != key && !covers()) {
             continue;
@@ -2115,7 +2119,8 @@ fn has_only_what_was_taken_back(
     if back.is_empty() || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
         return Ok(false);
     }
-    let left: Vec<_> = copy.messages.iter().filter(|m| !back.iter().any(|b| same_event(m, b))).cloned().collect();
+    let taken_back = is_in(&back);
+    let left: Vec<_> = copy.messages.iter().filter(|m| !taken_back(m)).cloned().collect();
     let accepted = load_messages(tx, &session.id)?;
     Ok(left.len() < copy.messages.len() && left.len() <= accepted.len() && same_start(&accepted, &left).is_ok())
 }

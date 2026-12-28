@@ -112,3 +112,19 @@ fn a_refused_file_moves_nothing() {
     assert_eq!(held(&archive), [(false, vec![1, 2, 3, 4, 5, 6], Some(6))]);
     assert_eq!(archive.recent_diagnostics(9).unwrap()[0].code, "conflict");
 }
+
+/// Each message was once copied for every one that was taken back. The first import of the chat is the measure.
+#[test]
+fn a_long_chat_does_not_take_long() {
+    let n = 5000;
+    let archive = archive();
+    let time = |b: &ImportBatch| {
+        let start = std::time::Instant::now();
+        assert!(archive.import_batch(b).unwrap().applied);
+        start.elapsed()
+    };
+    let first = time(&read("a", n, &[], (1, 1), false));
+    let back: Vec<u32> = (n / 2..n).collect();
+    let second = time(&read("a", n, &back, (1, 2), false));
+    assert!(second < first * 5, "{first:?}, then {second:?}");
+}
