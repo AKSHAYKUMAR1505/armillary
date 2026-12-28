@@ -508,6 +508,68 @@ pub fn session_continues_task(task: &[Message], session: &[Message]) -> bool {
     })
 }
 
+/// Whether a Cline session goes on where a task ended after Cline rewrote the task's history into its own
+/// session shape: every tool result split into its own user message, a list result written as its JSON
+/// text, and a resume warning appended after the old words. The words must come in the same order with the
+/// same roles and the same tool calls and results; message boundaries, message ids and times do not count.
+/// Only the final assistant text of the task may have grown, as in `session_continues_task`.
+pub fn cline_session_continues_task(task: &[Message], session: &[Message]) -> bool {
+    fn units(messages: &[Message]) -> Vec<(&str, &ContentBlock)> {
+        let mut out = Vec::new();
+        for m in messages {
+            // The readers join a message's text into one block ahead of its tool blocks, while Cline
+            // writes the tool results before the text that followed them, so tool blocks come first.
+            out.extend(m.blocks.iter().filter(|b| !matches!(b, ContentBlock::Text { .. })).map(|b| (m.role.as_str(), b)));
+            out.extend(m.blocks.iter().filter(|b| matches!(b, ContentBlock::Text { .. })).map(|b| (m.role.as_str(), b)));
+        }
+        out
+    }
+    let task_units = units(task);
+    let session_units = units(session);
+    if task_units.len() > session_units.len() {
+        return false;
+    }
+    // The final assistant text of the task may still have been growing when the task was read.
+    let growing = task.last().is_some_and(|m| {
+        m.role == "assistant" && matches!(&m.blocks[..], [ContentBlock::Text { .. }])
+    });
+    task_units.iter().zip(&session_units).enumerate().all(|(i, ((ra, a), (rb, b)))| {
+        if ra != rb {
+            return false;
+        }
+        if blocks_same_words(a, b) {
+            return true;
+        }
+        i + 1 == task_units.len()
+            && growing
+            && matches!((a, b),
+                (ContentBlock::Text { text: start }, ContentBlock::Text { text }) if text.starts_with(start))
+    })
+}
+
+/// Whether two blocks say the same thing. A tool result of a continued task can read as a list in the old
+/// task file and as that list's JSON text in the session, so a string that is exactly the other side's
+/// list compares as the list; anything else compares as it is.
+fn blocks_same_words(a: &ContentBlock, b: &ContentBlock) -> bool {
+    match (a, b) {
+        (
+            ContentBlock::ToolResult { call_id: c1, output: o1, is_error: e1 },
+            ContentBlock::ToolResult { call_id: c2, output: o2, is_error: e2 },
+        ) => c1 == c2 && e1 == e2 && result_output_same_words(o1, o2),
+        _ => a == b,
+    }
+}
+
+fn result_output_same_words(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(_), Value::String(s)) | (Value::String(s), Value::Array(_)) => {
+            let (list, text) = if a.is_array() { (a, s) } else { (b, s) };
+            serde_json::from_str::<Value>(text).ok().as_ref() == Some(list)
+        }
+        _ => a == b,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedSession {

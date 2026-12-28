@@ -15,7 +15,7 @@ use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
-use crate::model::{session_continues_task, ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
+use crate::model::{cline_session_continues_task, ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
 use chrono::DateTime;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -111,7 +111,7 @@ pub fn parse_batches(
     let mut keep: Vec<bool> = vec![true; sessions.len()];
     keep.extend(tasks.iter().map(|b| &b.sessions[0]).map(|task| {
         !continued.get(task.session.id.as_str()).into_iter().flatten().any(|session| {
-            task.messages.len() <= session.len() && session_continues_task(&task.messages, session)
+            cline_session_continues_task(&task.messages, session)
         })
     }));
     let mut keep = keep.into_iter();

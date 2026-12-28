@@ -2,8 +2,10 @@
 //! itself writes them (cline/cline@9989d14 for the session side and the migration, tag v3.89.2 for
 //! the old task files; file and line references are in the report arm-cline-2.md).
 //!
-//! Diagnostic run: prints what the archive holds for four ordinary conversations, imported whole
-//! and in steps. Every fixture is invented; no real session folder is read.
+//! Three tests: a diagnostic that prints what the archive holds, a fault test that expects one
+//! document per conversation with every word once (it fails on the old source, which stores every
+//! task word twice beside a saved copy), and a guard that divergent sessions stay two documents.
+//! Every fixture is invented; no real session folder is read.
 mod common;
 
 use common::agent;
@@ -310,4 +312,106 @@ fn diagnostic_what_the_archive_holds() {
         full.0, full.1, tasks_only.0, tasks_only.1, steps.0, steps.1
     );
     println!("[diagnostic] full hits == steps hits: {}", full.2 == steps.2);
+}
+
+/// Asserts what a fixed archive must hold: one document per conversation, the continued session,
+/// every word exactly once, and a whole import equal to an import in steps. On the old source
+/// this fails: every word of the old task is stored twice, beside a saved copy of the task.
+fn check_one_document(a: &Archive, label: &str, convs: &[Conv]) {
+    let stats = a.stats().unwrap();
+    assert_eq!(stats.sessions, convs.len() as u64, "{label}: one document per conversation");
+    for c in convs {
+        let mut docs = std::collections::BTreeSet::new();
+        for w in c.words {
+            let found = a.search(w, &Default::default()).unwrap();
+            assert_eq!(found.len(), 1, "{label}: word {w} of {} stored {} times", c.id, found.len());
+            docs.insert(found[0].session_id.clone());
+        }
+        assert_eq!(docs.len(), 1, "{label}: the words of {} spread over {} documents", c.id, docs.len());
+        let s = a.get_session(docs.iter().next().unwrap()).unwrap().unwrap();
+        assert_eq!(s.native_id.as_deref(), Some(c.id), "{label}: {} keeps its native id", c.id);
+        assert!(
+            s.provenance.source_path.starts_with("sessions/"),
+            "{label}: {} is kept from {}, not as a saved copy",
+            c.id,
+            s.provenance.source_path
+        );
+    }
+}
+
+#[test]
+fn continued_tasks_with_tools_are_one_document() {
+    let convs = convs();
+    // Whole import: task and continued session of every conversation present at once.
+    let dir = tempfile::tempdir().unwrap();
+    for c in &convs {
+        write_task(dir.path(), c);
+        write_session(dir.path(), c);
+    }
+    let a = Archive::in_memory().unwrap();
+    scan(&a, dir.path(), "cline");
+    let full = report(&a, "full", &convs);
+    check_one_document(&a, "full", &convs);
+
+    // In steps: the tasks first, then the continued sessions appear, as after a real continue.
+    let dir2 = tempfile::tempdir().unwrap();
+    for c in &convs {
+        write_task(dir2.path(), c);
+    }
+    let b = Archive::in_memory().unwrap();
+    scan(&b, dir2.path(), "cline");
+    for c in &convs {
+        write_session(dir2.path(), c);
+    }
+    scan(&b, dir2.path(), "cline");
+    let steps = report(&b, "steps", &convs);
+    check_one_document(&b, "steps", &convs);
+
+    assert_eq!(full.2, steps.2, "whole import and import in steps store the same words");
+    assert_eq!((full.0, full.1), (steps.0, steps.1), "whole import and import in steps agree");
+}
+
+/// Two different conversations never become one: when the continued session disagrees with the
+/// task inside their shared part, or lacks part of it, both are kept and no word is lost.
+/// This holds on the old source too; it guards the fix against merging too much.
+#[test]
+fn a_divergent_session_stays_beside_the_task() {
+    let convs = convs();
+    let base = &convs[0];
+    // Each variant changes the continued session inside the part it shares with the task.
+    let variants: Vec<(&str, String)> = vec![
+        ("first message differs", base.session_messages.replace("alfaone", "alfachanged")),
+        ("result word differs", base.session_messages.replace("alfathree", "alfachanged")),
+        ("environment word differs", base.session_messages.replace("alfafour", "alfachanged")),
+        (
+            "a middle message is missing",
+            base.session_messages.replace(
+                r#" {"id":"msg_m2","role":"assistant","content":[{"type":"text","text":"alfatwo I will read the file."},{"type":"tool_use","id":"toolu_a1","name":"read_file","input":{"path":"main.ts"}}],"ts":1791800001000},"#,
+                "",
+            ),
+        ),
+    ];
+    for (name, session_messages) in variants {
+        assert_ne!(session_messages, base.session_messages, "{name}: the variant must change the session");
+        let dir = tempfile::tempdir().unwrap();
+        write_task(dir.path(), base);
+        write_session(dir.path(), base);
+        write(
+            dir.path(),
+            &format!("sessions/{0}/{0}.messages.json", base.id),
+            &session_messages,
+        );
+        let a = Archive::in_memory().unwrap();
+        scan(&a, dir.path(), "cline");
+        let stats = a.stats().unwrap();
+        assert_eq!(stats.sessions, 2, "{name}: both documents are kept");
+        // No word is lost: the changed word lives in the session, the replaced one in the task.
+        if name != "a middle message is missing" {
+            assert_eq!(hits(&a, "alfachanged"), 1, "{name}: the changed word is stored once");
+        }
+        for w in base.words {
+            assert!(hits(&a, w) >= 1, "{name}: word {w} is lost");
+        }
+        println!("[guard] {name}: sessions={} messages={}", stats.sessions, stats.messages);
+    }
 }

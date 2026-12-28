@@ -2008,7 +2008,7 @@ fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession
     if !matches!(task_path.rsplit('/').next(), Some("task_metadata.json" | "api_conversation_history.json" | "ui_messages.json")) {
         return None;
     }
-    if !session_continues_task(task, session) {
+    if !cline_session_continues_task(task, session) {
         return None;
     }
     let longer = new.messages.len() > old.len();
