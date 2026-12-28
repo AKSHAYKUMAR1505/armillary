@@ -237,7 +237,10 @@ pub fn dispatch_sqlite_module_batches(
     // Fixture stores use the relative fixture layout. A real store (any other store identity)
     // is matched by the database file names from the adapter's real per-OS paths.
     let is_fixture = context.store.canonical_root.starts_with("fixture://");
-    let patterns = if is_fixture && !source.fixture_paths.is_empty() {
+    let patterns = if adapter.id == "kilo-code" {
+        // Never open copies in workspace backups below an extension task.
+        vec!["kilo.db".to_owned()]
+    } else if is_fixture && !source.fixture_paths.is_empty() {
         source.fixture_paths.clone()
     } else if is_fixture && source.paths.get("default").is_some() {
         source.paths.get("default").cloned().unwrap_or_default()

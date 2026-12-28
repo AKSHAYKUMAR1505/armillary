@@ -79,3 +79,15 @@ fn current_kilo_damaged_database_is_reported() {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].read_status, ReadStatus::Failed);
 }
+
+#[test]
+fn broken_kilo_part_cannot_replace_a_complete_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let db = database(root.path());
+    db.execute("UPDATE part SET data = '{' WHERE id = 'prt_b'", []).unwrap();
+    drop(db);
+    let batches = AdapterEngine::fixture_batches(&get_builtin_adapter("kilo-code").unwrap(), root.path()).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].read_status, ReadStatus::Failed);
+    assert!(batches[0].sessions.is_empty());
+}

@@ -27,8 +27,8 @@ pub fn read_from_snapshot(
     provenance: &SourceProvenance,
     conn: &Connection,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
-    if adapter.id == "kilo-code" && !table_columns(conn, "session").contains("id") {
-        return Err(ReaderError::Parse("Kilo database has no session table with IDs".into()));
+    if adapter.id == "kilo-code" {
+        super::kilo_code::check_database(conn)?;
     }
     let mut sessions = Vec::new();
     if table_exists(conn, "session_v2") {
@@ -649,8 +649,7 @@ fn read_v2_messages(
     } else {
         "SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq"
     };
-    let Ok(mut rows) = conn.prepare(sql)
-    else {
+    let Ok(mut rows) = conn.prepare(sql) else {
         return vec![];
     };
     let Ok(rows) = rows.query_map([raw_id], |r| {
