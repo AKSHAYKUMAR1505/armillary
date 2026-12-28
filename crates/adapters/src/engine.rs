@@ -3,8 +3,10 @@ use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
+    codex, gemini,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
+    qwen,
     sqlite::read_sqlite_bounded,
 };
 use serde_json::Value;
@@ -83,13 +85,16 @@ impl AdapterEngine {
                 .into());
             }
             let files = select_files(&root, &patterns)?;
-            for file in files {
+            for file in &files {
+                if codex::shadowed(&adapter.id, file) {
+                    continue;
+                }
                 let relative = file
                     .strip_prefix(&root)?
                     .to_string_lossy()
                     .replace('\\', "/");
                 batches.push(Self::read_source(
-                    adapter, source, &context, &boundary, &file, &relative,
+                    adapter, source, &context, &boundary, file, &relative, &files,
                 ));
             }
         }
@@ -174,7 +179,12 @@ impl AdapterEngine {
             return Err("invalid store identity".into());
         }
         let boundary = ReadBoundary::new(&context.approved_roots)?;
-        let root = Path::new(&context.store.canonical_root).canonicalize()?;
+        let store_root = Path::new(&context.store.canonical_root);
+        let archive = context.approved_roots.iter().find(|path| {
+            codex::keeps_rollouts(&adapter.id) && path.ends_with("archived_sessions")
+                && path.with_file_name("sessions") == store_root
+        });
+        let root = if archive.is_some() { store_root.to_path_buf() } else { store_root.canonicalize()? };
         if let Some(module_name) = &source.module {
             return crate::modules::dispatch_module_batches(
                 module_name,
@@ -185,20 +195,26 @@ impl AdapterEngine {
                 &root,
             );
         }
-        let mut batches = vec![];
+        let mut manifest = Vec::new();
         for file in files.iter().collect::<BTreeSet<_>>() {
-            // The lexical manifest path must belong to the store; the boundary
-            // independently checks the resolved target before opening it.
-            let relative = file
-                .strip_prefix(&root)?
-                .to_str()
-                .ok_or("non-UTF-8 source path")?
-                .replace('\\', "/");
+            // Validate the entire manifest before resolving a fork against it.
+            let relative = if let Some(path) = archive.and_then(|dir| file.strip_prefix(dir).ok()) {
+                Path::new("archived_sessions").join(path)
+            } else {
+                file.strip_prefix(&root)?.to_path_buf()
+            };
+            let relative = relative.to_str().ok_or("non-UTF-8 source path")?.replace('\\', "/");
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
+            if !codex::shadowed(&adapter.id, file) {
+                manifest.push((file, relative));
+            }
+        }
+        let mut batches = vec![];
+        for (file, relative) in manifest {
             batches.push(Self::read_source(
-                adapter, source, context, &boundary, file, &relative,
+                adapter, source, context, &boundary, file, &relative, files,
             ));
         }
         Ok(batches)
@@ -210,6 +226,7 @@ impl AdapterEngine {
         boundary: &ReadBoundary,
         file: &Path,
         relative: &str,
+        files: &[PathBuf],
     ) -> ImportBatch {
         let mut provenance = SourceProvenance {
             store: context.store.clone(),
@@ -235,6 +252,8 @@ impl AdapterEngine {
                     "history module {module} must be dispatched via dispatch_module_batches"
                 )));
             }
+            // Which records hold turns that were taken back, as the agent's own file says.
+            let mut taken_back = Vec::<bool>::new();
             let raw = if source.format == "sqlite" {
                 let (rows, identity, extent, checksum) = read_sqlite_bounded(
                     boundary,
@@ -249,12 +268,27 @@ impl AdapterEngine {
                 provenance.checkpoint.digest = checksum;
                 Raw::Rows(rows)
             } else {
-                let bytes = boundary.read(file)?;
+                let mut bytes = boundary.read(file)?;
+                if codex::keeps_rollouts(&adapter.id) && relative.ends_with(".jsonl.zst") {
+                    bytes.bytes = codex::decompress(&bytes.bytes)?;
+                }
+                if codex::keeps_rollouts(&adapter.id) {
+                    bytes.bytes = codex::with_history(bytes.bytes, files, boundary)?;
+                }
                 provenance.file_identity = bytes.file_identity;
                 provenance.checkpoint.offset = bytes.bytes.len() as u64;
                 provenance.checkpoint.digest = digest(&bytes.bytes);
                 match source.format.as_str() {
-                    "jsonl" => Raw::Rows(parse_jsonl(&bytes.bytes[..])?),
+                    "jsonl" => {
+                        let mut rows = parse_jsonl(&bytes.bytes[..])?;
+                        if codex::keeps_rollouts(&adapter.id) {
+                            codex::project(&mut rows);
+                        }
+                        if adapter.id == "gemini-cli" {
+                            taken_back = gemini::project(&mut rows, relative);
+                        }
+                        Raw::Rows(rows)
+                    }
                     "json" => Raw::Document(
                         crate::readers::json::parse_json(&bytes.bytes)
                             .map_err(|e| ReaderError::Parse(e.to_string()))?,
@@ -286,12 +320,16 @@ impl AdapterEngine {
                 .and_then(Value::as_array)
                 .map_or(1, |a| a.len()) as u64,
             };
+            if let ("qwen-code", Raw::Rows(rows)) = (adapter.id.as_str(), &raw) {
+                taken_back = qwen::taken_back(rows);
+            }
             normalize(
                 adapter,
                 source,
                 &provenance,
                 context.installation_id.clone(),
                 raw,
+                &taken_back,
             )
         })();
         match result {
@@ -389,7 +427,12 @@ fn matches_source(
         return Err("source has no paths for this platform".into());
     };
     for pattern in patterns {
-        let expanded = crate::path_expansion::expand_path(pattern, env.os(), env)?;
+        let expanded = match crate::path_expansion::expand_path(pattern, env.os(), env) {
+            // An optional Codex home is additional to the default location.
+            Err(crate::path_expansion::PathError::UnresolvedEnv(name))
+                if name == "CODEX_HOME" || name == "INTERPRETER_HOME" => continue,
+            result => result?,
+        };
         let full = if expanded.is_absolute() {
             expanded
         } else {
@@ -448,6 +491,7 @@ fn normalize(
     provenance: &SourceProvenance,
     installation_id: Option<String>,
     raw: Raw,
+    taken_back: &[bool],
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
     let mapping = source
         .mapping
@@ -472,6 +516,7 @@ fn normalize(
                 installation_id,
                 &[doc],
                 &records,
+                None,
             )?])
         }
         Raw::Rows(rows) if source.format == "sqlite" => {
@@ -491,13 +536,16 @@ fn normalize(
             groups
                 .values()
                 .map(|r| {
-                    normalize_one(adapter, &mapping, provenance, installation_id.clone(), r, r)
+                    normalize_one(adapter, &mapping, provenance, installation_id.clone(), r, r, None)
                 })
                 .collect()
         }
         Raw::Rows(rows) => {
             if rows.is_empty() {
                 return Ok(vec![]);
+            }
+            if taken_back.contains(&true) {
+                return normalize_apart(adapter, &mapping, provenance, installation_id, rows, taken_back);
             }
             Ok(vec![normalize_one(
                 adapter,
@@ -506,9 +554,51 @@ fn normalize(
                 installation_id,
                 &rows,
                 &rows,
+                None,
             )?])
         }
     }
+}
+/// The conversation, and the turns that were taken back in it as a session of their own. A record keeps its
+/// place in both, so nothing is numbered anew when turns are taken back later.
+fn normalize_apart(
+    adapter: &AdapterDef,
+    mapping: &FieldMappingDef,
+    provenance: &SourceProvenance,
+    installation_id: Option<String>,
+    mut rows: Vec<Value>,
+    taken_back: &[bool],
+) -> Result<Vec<NormalizedSession>, ReaderError> {
+    let mut apart = vec![Value::Null; rows.len()];
+    let exchange = |a: &mut [Value], b: &mut [Value]| {
+        a.iter_mut().zip(b).zip(taken_back).filter(|(_, gone)| **gone).for_each(|((a, b), _)| std::mem::swap(a, b));
+    };
+    let read = |rows: &[Value], of: Option<&Session>| {
+        normalize_one(adapter, mapping, provenance, installation_id.clone(), rows, rows, of)
+    };
+    exchange(&mut rows, &mut apart);
+    let conversation = read(&rows, None)?;
+    let mut back = read(&apart, Some(&conversation.session))?;
+    if conversation.session.native_id.is_none() || back.messages.is_empty() {
+        // Nothing to tell on its own. Its tokens stay with the conversation.
+        exchange(&mut rows, &mut apart);
+        return Ok(vec![read(&rows, None)?]);
+    }
+    let asked = back.messages.iter().filter(|m| m.role == "user").flat_map(|m| &m.blocks).find_map(|b| match b {
+        ContentBlock::Text { text } => text.lines().map(str::trim).find(|line| !line.is_empty()),
+        _ => None,
+    });
+    back.session.title = Some(match asked {
+        Some(line) if line.chars().count() > 60 => {
+            format!("Taken back: {}...", line.chars().take(57).collect::<String>().trim_end())
+        }
+        Some(line) => format!("Taken back: {line}"),
+        None => "Taken back turns".into(),
+    });
+    let of = &conversation.session;
+    back.session.project_root = back.session.project_root.take().or_else(|| of.project_root.clone());
+    back.session.model = back.session.model.take().or_else(|| of.model.clone());
+    Ok(vec![conversation, back])
 }
 fn string(value: Option<&Value>) -> Option<String> {
     value.and_then(|v| {
@@ -548,11 +638,15 @@ fn normalize_one(
     installation_id: Option<String>,
     meta: &[Value],
     records: &[Value],
+    conversation: Option<&Session>,
 ) -> Result<NormalizedSession, ReaderError> {
     let s = mapping.session.as_ref();
     let metadata = headers(meta, s);
     let get = |p: Option<&String>| metadata.iter().find_map(|v| pointer(v, p));
-    let native_id = string(get(s.and_then(|s| s.id.as_ref())));
+    let native_id = match conversation {
+        Some(c) => c.native_id.clone(),
+        None => string(get(s.and_then(|s| s.id.as_ref()))),
+    };
     // A file declaring multiple native sessions needs an explicit grouping module.
     for v in &metadata {
         if let Some(other) = string(pointer(v, s.and_then(|s| s.id.as_ref()))) {
@@ -569,6 +663,7 @@ fn normalize_one(
         is_one.then(|| string(pointer(first, s.subagent_id.as_ref()))).flatten()
     });
     let (native_id, main_session) = match subagent {
+        _ if conversation.is_some() => (native_id.as_deref().map(taken_back_id), native_id),
         Some(id) => (Some(id), native_id),
         None => (native_id, None),
     };
