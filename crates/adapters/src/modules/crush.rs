@@ -298,6 +298,49 @@ pub fn read_from_snapshot(
                                                 .map(|s| s.to_string());
                                             blocks.push(ContentBlock::Code { code, language });
                                         }
+                                        // A bang-mode shell command and what it printed.
+                                        "shell_command" => {
+                                            let command = data
+                                                .get("command")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if !command.is_empty() {
+                                                blocks.push(ContentBlock::Code {
+                                                    code: command,
+                                                    language: Some("shell".into()),
+                                                });
+                                            }
+                                            let output = data
+                                                .get("output")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if !output.is_empty() {
+                                                blocks.push(ContentBlock::Text { text: output });
+                                            }
+                                        }
+                                        // A subagent or background job reported back.
+                                        "sub_agent_report" => {
+                                            let label = data
+                                                .get("label")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let output = data
+                                                .get("output")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let text = if label.is_empty() {
+                                                output.to_string()
+                                            } else if output.is_empty() {
+                                                label.to_string()
+                                            } else {
+                                                format!("{label}: {output}")
+                                            };
+                                            if !text.is_empty() {
+                                                blocks.push(ContentBlock::Text { text });
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
