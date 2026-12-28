@@ -4,10 +4,22 @@
 
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::get_builtin_adapter;
-use orrery_archive::{Archive, SessionFilter};
+use orrery_archive::{Archive, Agent, SessionFilter};
 use rusqlite::Connection;
 use std::fs;
 use tempfile::tempdir;
+
+fn make_archive() -> Archive {
+    let a = Archive::in_memory().unwrap();
+    a.register_agent(&Agent {
+        id: "kilo-code".into(),
+        name: "kilo-code".into(),
+        vendor: "Synthetic".into(),
+        family: "other".into(),
+        kind: "cli".into(),
+    }).unwrap();
+    a
+}
 
 struct Rng(u64);
 impl Rng {
@@ -74,7 +86,7 @@ fn run_one_seed(seed: u64) -> Result<(), String> {
     let root = tmp.path().to_path_buf();
     let db_path = root.join("kilo.db");
 
-    let archive = Archive::in_memory().unwrap();
+    let archive = make_archive();
     let session_id = "ses_fuzz";
 
     // Generate 3-10 rows at sequential seq positions.
