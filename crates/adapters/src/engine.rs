@@ -180,7 +180,7 @@ impl AdapterEngine {
         let boundary = ReadBoundary::new(&context.approved_roots)?;
         let store_root = Path::new(&context.store.canonical_root);
         let archive = context.approved_roots.iter().find(|path| {
-            adapter.id == "codex-cli" && path.ends_with("archived_sessions")
+            codex::keeps_rollouts(&adapter.id) && path.ends_with("archived_sessions")
                 && path.with_file_name("sessions") == store_root
         });
         let root = if archive.is_some() { store_root.to_path_buf() } else { store_root.canonicalize()? };
@@ -266,10 +266,10 @@ impl AdapterEngine {
                 Raw::Rows(rows)
             } else {
                 let mut bytes = boundary.read(file)?;
-                if adapter.id == "codex-cli" && relative.ends_with(".jsonl.zst") {
+                if codex::keeps_rollouts(&adapter.id) && relative.ends_with(".jsonl.zst") {
                     bytes.bytes = codex::decompress(&bytes.bytes)?;
                 }
-                if adapter.id == "codex-cli" {
+                if codex::keeps_rollouts(&adapter.id) {
                     bytes.bytes = codex::with_history(bytes.bytes, files, boundary)?;
                 }
                 provenance.file_identity = bytes.file_identity;
@@ -278,7 +278,7 @@ impl AdapterEngine {
                 match source.format.as_str() {
                     "jsonl" => {
                         let mut rows = parse_jsonl(&bytes.bytes[..])?;
-                        if adapter.id == "codex-cli" {
+                        if codex::keeps_rollouts(&adapter.id) {
                             codex::project(&mut rows);
                         }
                         Raw::Rows(rows)
@@ -419,7 +419,8 @@ fn matches_source(
     for pattern in patterns {
         let expanded = match crate::path_expansion::expand_path(pattern, env.os(), env) {
             // An optional Codex home is additional to the default location.
-            Err(crate::path_expansion::PathError::UnresolvedEnv(name)) if name == "CODEX_HOME" => continue,
+            Err(crate::path_expansion::PathError::UnresolvedEnv(name))
+                if name == "CODEX_HOME" || name == "INTERPRETER_HOME" => continue,
             result => result?,
         };
         let full = if expanded.is_absolute() {

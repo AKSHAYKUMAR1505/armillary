@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use armillary_model::stable_id;
+use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::env::{MockEnvironment, MockFileSystem, SystemFileSystem, TargetOs};
 use orrery_adapters::path_expansion::expand_path;
 use orrery_archive::{Archive, SessionFilter};
@@ -1963,5 +1964,113 @@ fn current_codex_home_keeps_unrelated_stores_apart() {
         for text in ["Blue", "Green"] {
             assert_eq!(lab.archive.search(text, &Default::default()).unwrap().len(), 1);
         }
+    }
+}
+
+/// How version 0.1.0-unverified read a rollout of Open Interpreter.
+const FIRST_OPEN_INTERPRETER: &str = r#"
+[session]
+id = "/payload/session_id"
+project_root = "/payload/cwd"
+model = "/payload/model"
+title = "/payload/thread_name"
+[records]
+type_pointer = "/type"
+[records.messages]
+match_type = "event_msg"
+item_type_pointer = "/payload/type"
+text_pointer = "/payload/message"
+timestamp_pointer = "/timestamp"
+timestamp_format = "iso8601"
+[records.messages.role_map]
+user_message = "user"
+agent_message = "assistant"
+[records.tool_calls]
+match_type = "response_item"
+item_type_pointer = "/payload/type"
+tool_types = ["function_call"]
+name_pointer = "/payload/name"
+input_pointer = "/payload/arguments"
+[records.usage]
+semantics = "delta"
+match_type = "event_msg"
+usage_filter_pointer = "/payload/type"
+usage_filter_value = "token_count"
+tokens_in_pointer = "/payload/info/last_token_usage/input_tokens"
+tokens_out_pointer = "/payload/info/last_token_usage/output_tokens"
+"#;
+
+#[test]
+fn current_open_interpreter_threads_come_into_an_existing_archive() {
+    let id = |end: &str| format!("12345678-1234-4123-8123-123456789{end}");
+    let name = |end: &str| format!("rollout-2026-12-01T12-00-00-{}.jsonl", id(end));
+    let line = |kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":kind,"payload":payload}).to_string()
+    };
+    // A thread that was started by another one has the session_id of that one.
+    let header = |end: &str, session: &str| line("session_meta", serde_json::json!({"session_id":id(session),"id":id(end),
+        "timestamp":"2026-12-01T12:00:00.000Z","cwd":"/work","originator":"codex_cli_rs","cli_version":"0.0.71","source":"cli",
+        "model_provider":"openai","base_instructions":null,"history_mode":"legacy"}));
+    let said = |kind: &str, text: &str| line("event_msg", serde_json::json!({"type":kind,"message":text}));
+    let used = |total: u64| line("event_msg", serde_json::json!({"type":"token_count","info":{
+        "total_token_usage":{"input_tokens":total,"output_tokens":total / 10},"last_token_usage":{"input_tokens":100,"output_tokens":10}}}));
+    let call = line("response_item", serde_json::json!({"type":"function_call","name":"exec_command","arguments":"{}","call_id":"call_a"}));
+    let result = line("response_item", serde_json::json!({"type":"function_call_output","call_id":"call_a","output":"Cerulean"}));
+    let thread = [header("abc", "abc"), said("user_message", "Question"), call, result, used(100), used(200), used(200), said("agent_message", "Answer")];
+    let worker = [header("def", "abc"), said("user_message", "Errand"), used(100)];
+    let write = |lab: &Lab, path: &str, lines: &[String]| lab.write(path, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+
+    // How the archive came to know them: the thread first, only the worker, or neither.
+    for before in [&["abc", "def"][..], &["def"], &[]] {
+        let lab = Lab::empty("open-interpreter");
+        let folder = ".openinterpreter/sessions/2026/12/01";
+        write(&lab, &format!("{folder}/{}", name("def")), &worker);
+        if before.contains(&"abc") {
+            write(&lab, &format!("{folder}/{}", name("abc")), &thread);
+        }
+        if !before.is_empty() {
+            let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+            let mut adapter = importer::builtin_adapters().into_iter().find(|a| a.id == lab.agent).unwrap();
+            let store = importer::store_identity(&adapter, &lab.home.join(".openinterpreter/sessions"));
+            // No reader knows this name, so the records are taken as they are.
+            adapter.id = "before".into();
+            adapter.history_sources[0].mapping = Some(toml::from_str(FIRST_OPEN_INTERPRETER).unwrap());
+            lab.archive.register_agent(&armillary_model::Agent {
+                id: lab.agent.into(), name: "o".into(), vendor: "v".into(), family: "f".into(), kind: "cli".into(),
+            }).unwrap();
+            let context = orrery_adapters::engine::SourceContext {
+                approved_roots: vec![PathBuf::from(&store.canonical_root)], store, installation_id: None, generation: 1, revision: 1,
+            };
+            for mut batch in AdapterEngine::source_batches(&adapter, &adapter.history_sources[0], &context, &env).unwrap() {
+                batch.source.adapter_id = lab.agent.into();
+                batch.source.adapter_version = "0.1.0-unverified".into();
+                for s in &mut batch.sessions {
+                    s.session.agent_id = lab.agent.into();
+                    s.session.provenance = batch.source.clone();
+                }
+                lab.archive.import_batch(&batch).unwrap();
+            }
+            assert_eq!(lab.sessions().len(), 1, "both were taken for one");
+        }
+        // The thread was archived meanwhile, and its file compressed.
+        let _ = fs::remove_file(lab.home.join(folder).join(name("abc")));
+        let cold = lab.home.join(".openinterpreter/archived_sessions").join(format!("{}.zst", name("abc")));
+        fs::create_dir_all(cold.parent().unwrap()).unwrap();
+        let text: String = thread.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&cold, zstd::encode_all(text.as_bytes(), 3).unwrap()).unwrap();
+        let check = |run: &str| {
+            assert_eq!(lab.import(), [""; 0], "{before:?}, {run}");
+            let expected = [(id("abc"), 4, Some(200), Some(20)), (id("def"), 1, Some(100), Some(10))];
+            assert_eq!(lab.sessions(), expected, "{before:?}, {run}");
+            for word in ["Question", "Cerulean", "Answer", "Errand"] {
+                assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word}, {before:?}, {run}");
+            }
+        };
+        check("archived");
+        check("again");
+        fs::remove_file(&cold).unwrap();
+        write(&lab, &format!("{folder}/{}", name("abc")), &thread);
+        check("opened again");
+        check("the last time");
     }
 }
