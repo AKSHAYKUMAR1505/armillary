@@ -422,11 +422,12 @@ impl Archive {
             new_generation = p.generation > old.generation;
             newer_reading = !replay && !new_generation && p.adapter_version != old.adapter_version;
             let shorter = p.checkpoint.offset < old.checkpoint.offset || p.checkpoint.records < old.checkpoint.records;
-            // Another importer can count the same file differently. Its smaller numbers are no sign of a
-            // truncation when the reading still has every accepted message.
+            // Another importer can count the same file differently, or tell by another file that the source is
+            // still the same. This is no sign of a truncation or a rotation when the reading still has every
+            // accepted message.
             if !new_generation
-                && (p.file_identity != old.file_identity
-                    || (shorter && !(newer_reading && holds_accepted(tx, &key, p.generation, &batch.sessions)?)))
+                && (p.file_identity != old.file_identity || shorter)
+                && !(newer_reading && holds_accepted(tx, &key, p.generation, &batch.sessions)?)
             {
                 return invalid("rotation or truncation requires a new observed generation");
             }
@@ -525,6 +526,9 @@ impl Archive {
         if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
             taken_over = drop_misread_sessions(tx, &key, batch)?;
         }
+        if !replay && matches!(batch.mode, ImportMode::Snapshot) {
+            drop_fork_under_another_id(tx, &key, batch)?;
+        }
         if !replay {
             tx.run("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
             // Our own snapshot handles shortening below, in this transaction.
@@ -577,7 +581,7 @@ impl Archive {
                 .optional()?;
             let mut replaced = None;
             if let Some(previous) = previous {
-                let previous: Session = serde_json::from_str(&previous)?;
+                let previous = without_guessed_end(serde_json::from_str(&previous)?);
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
                 if save_previous.contains(&session.id) {
@@ -1575,7 +1579,7 @@ fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUs
 /// file was replaced.
 fn keep_earlier(previous: Session, session: &mut Session) {
     session.started_at = previous.started_at.or(session.started_at);
-    if session.completion.is_none() {
+    if session.completion.is_none() && !tells_its_end(session) {
         session.completion = previous.completion;
         session.ended_at = previous.ended_at;
         if session.completion.is_some() {
@@ -1662,10 +1666,7 @@ fn drop_misread_sessions(
             continue;
         }
         taken_over.insert(same.session.id.clone(), EarlierUsage::missing_from(&dropped, &same.session));
-        clear_index(tx, id)?;
-        tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
-        tx.run("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
-        tx.run("DELETE FROM sessions WHERE id=?1", params![id])?;
+        drop_session(tx, id)?;
     }
     Ok(taken_over)
 }
@@ -1748,7 +1749,8 @@ fn holds_all(new: &[Message], old: &[Message]) -> bool {
 }
 /// Whether a reading has every message that was accepted from this source in this generation: in the same
 /// session, in the same order, by the same role, with every block. A newer importer can add blocks and
-/// messages, and it numbers them anew, so ids and numbers do not count. What it says about the session takes
+/// messages, and it numbers them anew, so ids and numbers do not count. It can also find that a note of the program
+/// was taken for words of the user. What it says about the session takes
 /// the place of the accepted details, so no token total may be lower and nothing that `keep_earlier` keeps may be gone.
 fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
     for new in sessions {
@@ -1756,15 +1758,16 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             .one("SELECT payload FROM sessions WHERE id=?1", params![new.session.id], |r| r.get(0))
             .optional()?;
         let Some(old) = old else { continue };
-        let (old, new) = (serde_json::from_str::<Session>(&old)?, &new.session);
+        let (old, new): (Session, _) = (serde_json::from_str(&old)?, &new.session);
+        let end_can_go = tells_its_end(new);
         if new.usage.input_tokens < old.usage.input_tokens
             || new.usage.output_tokens < old.usage.output_tokens
             || (old.title.is_some() && new.title.is_none())
             || (old.project_root.is_some() && new.project_root.is_none())
             || (old.model.is_some() && new.model.is_none())
             || (old.started_at.is_some() && new.started_at.is_none())
-            || (old.ended_at.is_some() && new.ended_at.is_none())
-            || (old.completion.is_some() && new.completion.is_none())
+            || (old.ended_at.is_some() && new.ended_at.is_none() && !end_can_go)
+            || (old.completion.is_some() && new.completion.is_none() && !end_can_go)
             || (old.installation_id.is_some() && new.installation_id.is_none())
             || (old.parent_id.is_some() && new.parent_id.is_none())
             || (old.native_parent_id.is_some() && new.native_parent_id.is_none())
@@ -1775,20 +1778,70 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
     let mut stmt =
         conn.prepare_cached("SELECT payload FROM messages WHERE source_key=?1 AND source_generation=?2 ORDER BY session_id,seq")?;
     let accepted: Vec<Message> = decode_rows(&mut stmt, params![key, generation as i64])?;
-    let has_blocks = |new: &Message, old: &Message| {
-        let mut blocks = new.blocks.iter();
-        old.blocks.iter().all(|o| blocks.any(|n| n == o))
-    };
     Ok(accepted.chunk_by(|a, b| a.session_id == b.session_id).all(|old| {
         let Some(new) = sessions.iter().find(|s| s.session.id == old[0].session_id) else {
             return false;
         };
-        let mut new = new.messages.iter();
-        old.iter().all(|o| {
-            let old = Accepted::new(o);
-            new.any(|n| n.role == o.role && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
-        })
+        holds_messages(&new.messages, old)
     }))
+}
+/// Whether every one of `old` is in `new`, in the same order, with every block, as `holds_accepted` says.
+fn holds_messages(new: &[Message], old: &[Message]) -> bool {
+    let has_blocks = |new: &Message, old: &Message| {
+        let mut blocks = new.blocks.iter();
+        old.blocks.iter().all(|o| blocks.any(|n| n == o))
+    };
+    let mut new = new.iter();
+    old.iter().all(|o| {
+        let old = Accepted::new(o);
+        let role = |n: &Message| n.role == o.role || (o.role == "user" && n.role == "system");
+        new.any(|n| role(n) && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
+    })
+}
+/// Whether every reading of the session says if it is over. In Kimi Code the user archives a session and can bring it
+/// back, and its file says which of the two holds now. So a reading without an end takes an earlier end away.
+fn tells_its_end(session: &Session) -> bool {
+    session.agent_id == "kimi-code-cli"
+}
+/// Up to 0.1.8 the time of the last change of a Kimi Code session was stored as its end. It is not one, so nothing
+/// has to keep it.
+fn without_guessed_end(mut session: Session) -> Session {
+    if session.agent_id == "kimi-code-cli"
+        && session.completion.as_ref().is_some_and(|c| c.detail == "session state updatedAt")
+    {
+        session.completion = None;
+        session.ended_at = None;
+        session.status = "unknown".into();
+    }
+    session
+}
+/// Up to 0.1.8 a fork that Kimi Code's older engine made was stored under the id of the session it came from, which
+/// was refused then. A Kimi Code file is about one session, so when it has another id now, what was stored from this
+/// very file under the old one is the same session. It goes only if this reading has every message of it, also of
+/// what another file added. Otherwise both stay.
+fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<()> {
+    let [now] = &batch.sessions[..] else { return Ok(()) };
+    if batch.source.adapter_id != "kimi-code-cli" {
+        return Ok(());
+    }
+    let mut held = tx.prepare("SELECT session_id FROM source_sessions WHERE source_key=?1 AND session_id<>?2")?;
+    let held: Vec<String> = held.query_map(params![key, now.session.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for id in held {
+        let Some(old) = stored_session(tx, &id)?.filter(|old| old.provenance.key() == key) else { continue };
+        let fewer_tokens = now.session.usage.input_tokens < old.usage.input_tokens
+            || now.session.usage.output_tokens < old.usage.output_tokens;
+        if !fewer_tokens && holds_messages(&now.messages, &load_messages(tx, &id)?) {
+            drop_session(tx, &id)?;
+        }
+    }
+    Ok(())
+}
+fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    clear_index(tx, id)?;
+    tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
+    tx.run("DELETE FROM source_sessions WHERE session_id=?1", params![id])?;
+    tx.run("DELETE FROM sessions WHERE id=?1", params![id])?;
+    Ok(())
 }
 /// Up to 0.1.2 a tool call of GitHub Copilot CLI came in without its name, input and files, and had the type
 /// of its event as the name. Any tool call says at least as much.

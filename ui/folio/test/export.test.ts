@@ -5,6 +5,22 @@ import { screen, renderFolio, user } from "./helpers";
 
 const { refactor, debugging, planning } = mockSessions;
 
+const toolOnly = {
+  ...refactor,
+  messages: [],
+  toolCalls: [
+    {
+      session_id: refactor.session.id,
+      seq: 1,
+      name: "search_code",
+      input_summary: "tool-only-needle",
+      result_summary: "finished",
+      files: [],
+      status: "ok" as const,
+    },
+  ],
+};
+
 describe("session duration", () => {
   it("shows unknown duration for a finished session with no end in the reader and both exports", () => {
     const source = { ...refactor, session: { ...refactor.session, status: "done" as const, ended_at: null } };
@@ -111,6 +127,19 @@ describe("export to a self contained HTML file", () => {
     });
     expect(out).toContain("&lt;script&gt;");
     expect(out).not.toContain("<script>alert(1)</script>");
+  });
+});
+
+describe("tool-only sessions", () => {
+  it("keeps tool notes in the Markdown export", () => {
+    const out = exportMarkdown(toolOnly);
+    expect(out).toContain("[note] search_code: tool-only-needle (finished)");
+  });
+
+  it("keeps tool notes in the HTML export", () => {
+    const out = exportHtml(toolOnly);
+    expect(out).toContain("tool-only-needle");
+    expect(out).toContain("data-marginalia");
   });
 });
 
