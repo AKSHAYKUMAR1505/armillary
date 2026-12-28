@@ -641,10 +641,11 @@ fn fuzz_whole_messages_returning_ids_and_rewinds() {
                 failures += 1;
                 continue;
             }
-            // Session model: the first live gemini message with a model, in conversation order.
-            let want_model = expected_ids.iter().find_map(|id| {
-                let m = &loader.map[*id];
-                (m.role == "gemini" && !m.model.is_empty()).then(|| m.model.clone())
+            // Session model: the engine takes the first record with a model key in row order,
+            // whatever its role, and the row order of the live messages is the loader's order.
+            let want_model = loader.order.iter().find_map(|id| {
+                let m = &loader.map[id];
+                (!m.model.is_empty()).then(|| m.model.clone())
             });
             if conv.model != want_model {
                 eprintln!("seed {seed} variant {variant}: model {:?} != {want_model:?}", conv.model);
@@ -704,16 +705,10 @@ fn random_msg(rng: &mut Rng, id: &str, step: i64, seed: u64, variant: u64) -> Va
 }
 
 fn mutate(rng: &mut Rng, _id: &str, m: &mut LMsg, step: i64, seed: u64, variant: u64) {
+    // Words stay non-empty and unique per id: an empty content part still archives an empty text
+    // block, and two ids must never come to share a word.
     if rng.below(10) < 3 {
         m.words = format!("{}_c{step}", m.words);
-    }
-    if rng.below(10) == 0 {
-        // A blockless object: no words, no calls, no tokens, no model, so it never decides a
-        // session field the comparison checks.
-        m.words = String::new();
-        m.calls = vec![];
-        m.tokens = false;
-        m.model = String::new();
     }
     if rng.below(10) < 3 {
         m.t = step;
@@ -734,11 +729,5 @@ fn mutate(rng: &mut Rng, _id: &str, m: &mut LMsg, step: i64, seed: u64, variant:
         0 | 1 => m.calls = vec![format!("tc{seed}_{variant}_{step}")],
         2 => m.calls = vec![],
         _ => {}
-    }
-    // A blockless object carries no field the comparison checks: the engine archives no message
-    // for it, and it must not decide the session model or tokens either.
-    if m.words.is_empty() && m.calls.is_empty() {
-        m.tokens = false;
-        m.model = String::new();
     }
 }
