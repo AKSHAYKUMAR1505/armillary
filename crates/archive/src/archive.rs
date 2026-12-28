@@ -966,7 +966,10 @@ impl Archive {
     /// message time gets `SessionActivity::default()`). Unknown times are ignored, never zero.
     pub fn session_activity<S: AsRef<str>>(&self, ids: &[S]) -> Result<HashMap<String, SessionActivity>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT MIN(at), MAX(at) FROM messages WHERE session_id=?1")?;
+        let mut stmt = conn.prepare(
+            // Apart, each is one step in the index. Together they read every time of the session.
+            "SELECT (SELECT MIN(at) FROM messages WHERE session_id=?1),(SELECT MAX(at) FROM messages WHERE session_id=?1)",
+        )?;
         let mut out = HashMap::with_capacity(ids.len());
         for id in ids {
             let id = id.as_ref();

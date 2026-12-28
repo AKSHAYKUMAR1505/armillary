@@ -1266,6 +1266,13 @@ pub fn search(
     state: tauri::State<'_, CoreState>,
     input: SearchInput,
 ) -> Result<SearchPage, ApiError> {
+    // With the first letter, so that most of it is read when the word is typed.
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let archive = state.archive.clone();
+        // If it fails, the first search is slower.
+        std::thread::spawn(move || archive.read_lengths());
+    });
     let result = search_core(&state.archive, &input);
     trace_result("search", &result, |p| {
         format!("items={} has_more={}", p.items.len(), p.has_more)

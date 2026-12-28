@@ -1155,6 +1155,7 @@ fn a_search_reads_only_the_rows_of_its_page() {
     let a = many_hits(&path);
     let page = SearchFilter { limit: Some(5), ..Default::default() };
     let first = a.search("lantern", &page).unwrap();
+    a.read_lengths().unwrap();
     let newest = a.search_ranking("lantern", &page, 0).unwrap().hits;
     // Reading any other row is an error now.
     let shown: Vec<String> = first.iter().chain(&newest).map(|h| format!("'{}'", h.message_id)).collect();

@@ -9,6 +9,11 @@ use std::collections::HashMap;
 /// nearly everywhere have next to no rank, so the newest sessions come first.
 const RANKED: u32 = 200_000;
 
+/// The score of a hit needs the length of its text. All lengths are 25 MB for 1.4 million texts, spread over the whole
+/// file, and the next letter needs the same ones. The usual 2 MB would read them again each time. Only what is read
+/// takes memory, so a small archive stays small. The end of an import sets the usual size again.
+const SEARCHING: &str = "PRAGMA cache_size=-65536";
+
 /// The columns of a hit in the order that `hit` reads them.
 const HIT: &str = "session_id,message_id,seq,block_index,kind,at";
 const FILTER: &str = "(?2 IS NULL OR agent_id=?2) AND (?3 IS NULL OR project_root=?3) AND (?4 IS NULL OR at>=?4) AND (?5 IS NULL OR at<=?5)";
@@ -53,6 +58,7 @@ impl Archive {
         let limit = f.limit.unwrap_or(20).clamp(1, 201) as usize;
         let offset = f.offset.unwrap_or(0) as usize;
         let conn = self.conn.lock().unwrap();
+        conn.execute_batch(SEARCHING)?;
         // Several statements, one state of the archive: another connection may be writing.
         let tx = conn.unchecked_transaction()?;
         let found: u32 = tx.query_row(
@@ -68,6 +74,24 @@ impl Archive {
         };
         hits.drain(..offset.min(hits.len()));
         Ok(SearchHits { hits, newest_first })
+    }
+
+    /// Reads the lengths of all texts, which the first ranking after a start would wait for: about a second for a
+    /// million messages. In small steps, so that a search that comes meanwhile does not wait for the rest.
+    pub fn read_lengths(&self) -> Result<()> {
+        const STEP: i64 = 20_000;
+        let last: Option<i64> =
+            self.conn.lock().unwrap().query_row("SELECT max(id) FROM search_index_docsize", [], |r| r.get(0))?;
+        for first in (0..=last.unwrap_or(0)).step_by(STEP as usize) {
+            self.conn.lock().unwrap().query_row(
+                "SELECT sum(length(sz)) FROM search_index_docsize WHERE id BETWEEN ?1 AND ?2",
+                params![first, first + STEP - 1],
+                |_| Ok(()),
+            )?;
+            // Without a pause this thread could take the lock again before the one that waits for it.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
     }
 
     /// The columns of the sessions, without their records: these hold the usage of every message.
@@ -95,9 +119,9 @@ struct Rows {
     last: i64,
 }
 
-/// The sessions that can have a hit under the filter, newest first. A session with messages on both sides of a date
-/// is among them, so the date of each hit is checked too.
-fn sessions(conn: &Connection, f: &SearchFilter) -> Result<Vec<Rows>> {
+/// Goes through the sessions that can have a hit under the filter, newest first, until `each` has enough. A session
+/// with messages on both sides of a date is among them, so the date of each hit is checked too.
+fn sessions(conn: &Connection, f: &SearchFilter, mut each: impl FnMut(Rows) -> Result<bool>) -> Result<()> {
     let mut s = conn.prepare(
         "SELECT id,(SELECT min(rowid) FROM search_rows WHERE session_id=s.id) AS first,
                 (SELECT max(rowid) FROM search_rows WHERE session_id=s.id) FROM sessions s
@@ -106,10 +130,13 @@ fn sessions(conn: &Connection, f: &SearchFilter) -> Result<Vec<Rows>> {
            AND (?4 IS NULL OR (SELECT at FROM messages WHERE session_id=s.id AND at IS NOT NULL ORDER BY at LIMIT 1)<=?4)
          ORDER BY started_at DESC,id",
     )?;
-    let rows = s.query_map(params![f.agent, f.project, f.from, f.to], |r| {
-        Ok(Rows { session: r.get(0)?, first: r.get(1)?, last: r.get(2)? })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = s.query(params![f.agent, f.project, f.from, f.to])?;
+    while let Some(r) = rows.next()? {
+        if each(Rows { session: r.get(0)?, first: r.get(1)?, last: r.get(2)? })? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn hit(r: &rusqlite::Row<'_>, score: f64) -> rusqlite::Result<SearchResult> {
@@ -133,7 +160,13 @@ fn snippet() -> String {
 fn best(conn: &Connection, terms: &str, f: &SearchFilter, wanted: usize) -> Result<Vec<SearchResult>> {
     let filtered = f.agent.is_some() || f.project.is_some() || f.from.is_some() || f.to.is_some();
     // Where a hit can be at all, so that few rows are read for the filter.
-    let mut areas = if filtered { sessions(conn, f)? } else { vec![] };
+    let mut areas = Vec::new();
+    if filtered {
+        sessions(conn, f, |rows| {
+            areas.push(rows);
+            Ok(false)
+        })?;
+    }
     areas.sort_unstable_by_key(|rows| rows.first);
     let mut scored: Vec<(f64, i64)> = Vec::new();
     {
@@ -192,12 +225,9 @@ fn newest(conn: &Connection, terms: &str, f: &SearchFilter, wanted: usize) -> Re
          ORDER BY rowid DESC LIMIT ?9",
         snippet()
     ))?;
-    let mut hits = Vec::new();
-    for rows in sessions(conn, f)? {
+    let mut hits: Vec<SearchResult> = Vec::new();
+    sessions(conn, f, |rows| {
         let left = (wanted - hits.len()) as i64;
-        if left == 0 {
-            break;
-        }
         let more = read.query_map(
             params![terms, f.agent, f.project, f.from, f.to, rows.first, rows.last, rows.session, left],
             |r| hit(r, 0.0),
@@ -205,6 +235,7 @@ fn newest(conn: &Connection, terms: &str, f: &SearchFilter, wanted: usize) -> Re
         for one in more {
             hits.push(one?);
         }
-    }
+        Ok(hits.len() == wanted)
+    })?;
     Ok(hits)
 }
