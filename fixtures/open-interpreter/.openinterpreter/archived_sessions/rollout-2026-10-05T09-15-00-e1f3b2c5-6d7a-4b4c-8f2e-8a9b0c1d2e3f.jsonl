@@ -1,0 +1,7 @@
+{"timestamp":"2026-10-05T09:15:00.000Z","type":"session_meta","payload":{"session_id":"e1f3b2c5-6d7a-4b4c-8f2e-8a9b0c1d2e3f","id":"e1f3b2c5-6d7a-4b4c-8f2e-8a9b0c1d2e3f","timestamp":"2026-10-05T09:15:00.000Z","cwd":"/Users/demo/cache-service","originator":"codex_cli_rs","cli_version":"0.0.71","source":"cli","model_provider":"openai","base_instructions":null,"history_mode":"legacy"}}
+{"timestamp":"2026-10-05T09:15:01.000Z","type":"turn_context","payload":{"cwd":"/Users/demo/cache-service","model":"gpt-5-codex"}}
+{"timestamp":"2026-10-05T09:15:05.000Z","type":"event_msg","payload":{"type":"user_message","message":"Which cache tests are slow?"}}
+{"timestamp":"2026-10-05T09:15:08.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cargo test cache\"}","call_id":"call_1"}}
+{"timestamp":"2026-10-05T09:15:12.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"eviction ... ok (2.1s)"}}
+{"timestamp":"2026-10-05T09:15:15.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Only the eviction test, it takes 2.1 seconds."}}
+{"timestamp":"2026-10-05T09:15:16.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":640,"output_tokens":85},"last_token_usage":{"input_tokens":640,"output_tokens":85}}}}

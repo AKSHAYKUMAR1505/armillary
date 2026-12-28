@@ -1,10 +1,10 @@
 [
   {
     "session": {
-      "id": "70862af73166593f0390544b699969d7386ff32cd7a535c9568ca94e753e2381",
+      "id": "275903619530f5cff321b698d84f4d07958941b6600639012e12349e2731fe55",
       "agent_id": "open-interpreter",
       "installation_id": null,
-      "native_id": "oi-thread-4821",
+      "native_id": "e1f3b2c5-6d7a-4b4c-8f2e-8a9b0c1d2e3f",
       "provenance": {
         "store": {
           "id": "79501dc0dee378c5e81b9bd8dd6cf55931a7dd6be476289912b0e36663e1230e",
@@ -14,15 +14,131 @@
         },
         "source_id": "openinterpreter-rollouts",
         "adapter_id": "open-interpreter",
-        "adapter_version": "0.1.0-unverified",
+        "adapter_version": "0.2.0-unverified",
+        "source_path": ".openinterpreter/archived_sessions/rollout-2026-10-05T09-15-00-e1f3b2c5-6d7a-4b4c-8f2e-8a9b0c1d2e3f.jsonl",
+        "file_identity": "synthetic:.openinterpreter/archived_sessions/rollout-2026-10-05T09-15-00-e1f3b2c5-6d7a-4b4c-8f2e-8a9b0c1d2e3f.jsonl",
+        "generation": 1,
+        "checkpoint": {
+          "revision": 1,
+          "offset": 1368,
+          "records": 7,
+          "digest": "d9950fa089d53cd00758a86627df0beb3de5e38f15ecc60e41fc197bd7f1c1b1"
+        }
+      },
+      "project_root": "/Users/demo/cache-service",
+      "title": null,
+      "started_at": 1791191700000,
+      "ended_at": null,
+      "model": "gpt-5-codex",
+      "status": "unknown",
+      "completion": null,
+      "turns": 1,
+      "usage": {
+        "semantics": "cumulative",
+        "input_tokens": 640,
+        "output_tokens": 85,
+        "observations": [
+          {
+            "event_id": "21b20fd1a9c27cfbc2dd2b15dbe3f809f10403cec19ce2b3b25a456a5bc8092a",
+            "semantics": "cumulative",
+            "input_tokens": 640,
+            "output_tokens": 85,
+            "at": 1791191716000
+          }
+        ]
+      },
+      "parent_id": null,
+      "native_parent_id": null
+    },
+    "messages": [
+      {
+        "id": "0c03a4aa8645875c4087819ca1e6f500a562ff0495162bb6f3f760631d3b2c98",
+        "session_id": "275903619530f5cff321b698d84f4d07958941b6600639012e12349e2731fe55",
+        "native_id": null,
+        "seq": 3,
+        "role": "user",
+        "at": 1791191705000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Which cache tests are slow?"
+          }
+        ]
+      },
+      {
+        "id": "407b07af67d4d6f6694cf1bb2eaee5d2c14e19383f2286e80001da2b77d5bb66",
+        "session_id": "275903619530f5cff321b698d84f4d07958941b6600639012e12349e2731fe55",
+        "native_id": null,
+        "seq": 4,
+        "role": "assistant",
+        "at": 1791191708000,
+        "blocks": [
+          {
+            "type": "tool_call",
+            "call_id": "call_1",
+            "native_id": "call_1",
+            "name": "exec_command",
+            "input": "{\"cmd\":\"cargo test cache\"}",
+            "files": []
+          }
+        ]
+      },
+      {
+        "id": "a45185e4c6c51bfddaf99e05c26d880ab5013c83197e43bc54b3d87f391f4a50",
+        "session_id": "275903619530f5cff321b698d84f4d07958941b6600639012e12349e2731fe55",
+        "native_id": null,
+        "seq": 5,
+        "role": "tool",
+        "at": 1791191712000,
+        "blocks": [
+          {
+            "type": "tool_result",
+            "call_id": "call_1",
+            "output": "eviction ... ok (2.1s)",
+            "is_error": null
+          }
+        ]
+      },
+      {
+        "id": "d648c3f4eb8a7325ce3b695aba7427813f1fb669f9bb26965d76483776c1d6a9",
+        "session_id": "275903619530f5cff321b698d84f4d07958941b6600639012e12349e2731fe55",
+        "native_id": null,
+        "seq": 6,
+        "role": "assistant",
+        "at": 1791191715000,
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Only the eviction test, it takes 2.1 seconds."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "session": {
+      "id": "57798d0f53b0370f27ef82f16211964cb6f28f61ba08c9e629e36179593558a8",
+      "agent_id": "open-interpreter",
+      "installation_id": null,
+      "native_id": "d8e2a1b4-5c6f-4a3b-9e1d-7f8a9b0c1d2e",
+      "provenance": {
+        "store": {
+          "id": "79501dc0dee378c5e81b9bd8dd6cf55931a7dd6be476289912b0e36663e1230e",
+          "namespace": "open-interpreter",
+          "canonical_root": "fixture://open-interpreter",
+          "profile_id": "synthetic"
+        },
+        "source_id": "openinterpreter-rollouts",
+        "adapter_id": "open-interpreter",
+        "adapter_version": "0.2.0-unverified",
         "source_path": ".openinterpreter/sessions/2026/10/06/rollout-2026-10-06T11-30-00-d8e2a1b4-5c6f-4a3b-9e1d-7f8a9b0c1d2e.jsonl",
         "file_identity": "synthetic:.openinterpreter/sessions/2026/10/06/rollout-2026-10-06T11-30-00-d8e2a1b4-5c6f-4a3b-9e1d-7f8a9b0c1d2e.jsonl",
         "generation": 1,
         "checkpoint": {
           "revision": 1,
-          "offset": 952,
+          "offset": 1055,
           "records": 6,
-          "digest": "143de0ae1f094a14d7e7e4fc2bb8f31e02e411efda5e3fc971a23ebaff2756c6"
+          "digest": "18d5fba140d3ed7037a8a3cbde112aa38c4fa6a92eb71c678fbeaaeddb1b0353"
         }
       },
       "project_root": "/Users/demo/cache-service",
@@ -34,13 +150,13 @@
       "completion": null,
       "turns": 1,
       "usage": {
-        "semantics": "delta",
+        "semantics": "cumulative",
         "input_tokens": 1250,
         "output_tokens": 310,
         "observations": [
           {
-            "event_id": "10427eb7608e67d316b78261d9141be0c162489e16a5dbfc19a829c1f1fb3315",
-            "semantics": "delta",
+            "event_id": "9d35b54c8074dbf66bfd07e954d0dc483ace639d73f3b8490acd745d4b3ecff6",
+            "semantics": "cumulative",
             "input_tokens": 1250,
             "output_tokens": 310,
             "at": 1791286222000
@@ -52,8 +168,8 @@
     },
     "messages": [
       {
-        "id": "de447f08a790158b266dcce9619a3d046d94c879d63f17d04104683553a69a8d",
-        "session_id": "70862af73166593f0390544b699969d7386ff32cd7a535c9568ca94e753e2381",
+        "id": "1f9847633e4498584661e2715124ef36bef1c96a2ce20737781aee5c790262d4",
+        "session_id": "57798d0f53b0370f27ef82f16211964cb6f28f61ba08c9e629e36179593558a8",
         "native_id": null,
         "seq": 3,
         "role": "user",
@@ -66,8 +182,8 @@
         ]
       },
       {
-        "id": "fb366f34d43024658280b0dcce2f9d5a859594d7fd7b2649d85a87f05b53d2f0",
-        "session_id": "70862af73166593f0390544b699969d7386ff32cd7a535c9568ca94e753e2381",
+        "id": "e50c5e5edb53eac4f49a7440f7ade1f81cb26dff3f128dfacc905e7a23f490d7",
+        "session_id": "57798d0f53b0370f27ef82f16211964cb6f28f61ba08c9e629e36179593558a8",
         "native_id": null,
         "seq": 4,
         "role": "assistant",
@@ -75,8 +191,8 @@
         "blocks": [
           {
             "type": "tool_call",
-            "call_id": "3cfcc8fab01d4dfbb7172e2ec0045ab18442370955ac14190ea86865890b53d8",
-            "native_id": null,
+            "call_id": "call_1",
+            "native_id": "call_1",
             "name": "write_file",
             "input": "{\"path\":\"src/cache.rs\"}",
             "files": []
@@ -84,8 +200,8 @@
         ]
       },
       {
-        "id": "440b2fd535d5d9868f53a4cf7064e82df477f3ee3c657c1568855961d950eeb7",
-        "session_id": "70862af73166593f0390544b699969d7386ff32cd7a535c9568ca94e753e2381",
+        "id": "4777b707b29c483dccb4a461d55acebb8d3bc90cd61e8544e6374ae26ea51774",
+        "session_id": "57798d0f53b0370f27ef82f16211964cb6f28f61ba08c9e629e36179593558a8",
         "native_id": null,
         "seq": 5,
         "role": "assistant",

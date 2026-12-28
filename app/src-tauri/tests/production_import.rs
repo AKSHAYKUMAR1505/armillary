@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use armillary_model::stable_id;
+use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::env::{MockEnvironment, MockFileSystem, SystemFileSystem, TargetOs};
 use orrery_adapters::path_expansion::expand_path;
 use orrery_archive::{Archive, SessionFilter};
@@ -1878,4 +1879,377 @@ fn an_unreadable_copy_is_tried_once_per_import_until_it_can_restore() {
     lab.write(backup, &[&one, &two]);
     assert!(lab.import().is_empty());
     assert_eq!(lab.archive.stats().unwrap().messages, 2);
+}
+
+/// Tool outputs of Continue came with version 1.1.0 of its reader. An archive from before takes them, also
+/// when a backup of the session lies next to it, and no message is kept twice.
+#[test]
+fn current_continue_tool_outputs_come_into_an_existing_archive() {
+    let id = "12345678-1234-4123-8123-123456789abc";
+    let ask = serde_json::json!({"message":{"role":"user","content":"Question"},"contextItems":[]});
+    let call = serde_json::json!({"id":"call_a","type":"function","function":{"name":"Read","arguments":"{\"filepath\":\"blue.txt\"}"}});
+    let state = serde_json::json!({"toolCallId":"call_a","toolCall":call,"status":"done","parsedArgs":{"filepath":"blue.txt"},
+        "output":[{"content":"Cerulean","name":"Tool Result","description":"Tool execution result"}]});
+    let used = serde_json::json!({"message":{"role":"assistant","content":"","toolCalls":[call]},"contextItems":[],"toolCallStates":[state]});
+    let answer = serde_json::json!({"message":{"role":"assistant","content":"Answer"},"contextItems":[]});
+    let session = |history: &[&serde_json::Value]| serde_json::json!({"sessionId":id,"title":"Blue","workspaceDirectory":"/work","history":history});
+    let whole = session(&[&ask, &used, &answer]);
+    let part = session(&[&ask, &used]);
+    // Saved while the tool was at work.
+    let mut early = session(&[&ask, &used]);
+    early["history"][1]["toolCallStates"][0].as_object_mut().unwrap().remove("output");
+    // The files of the session, by name: those the version before read, whether they are gone since, and those
+    // that came.
+    for (first, gone, second) in [
+        (vec![("a", &whole)], false, vec![]),
+        (vec![("a", &whole), ("b", &whole)], false, vec![]),
+        (vec![("a", &whole), ("b", &part)], false, vec![]),
+        (vec![("a", &part), ("b", &whole)], false, vec![]),
+        (vec![("b", &whole)], false, vec![("a", &part)]),
+        (vec![("b", &whole)], false, vec![("a", &early)]),
+        (vec![("b", &whole)], false, vec![("a", &whole)]),
+        (vec![("b", &part)], false, vec![("a", &whole)]),
+        (vec![("b", &part)], true, vec![("a", &whole)]),
+        (vec![("b", &part)], true, vec![("b", &whole)]),
+        (vec![("a", &early)], false, vec![("a", &whole), ("b", &early)]),
+    ] {
+        let case = format!("{first:?} {gone} {second:?}");
+        let lab = Lab::empty("continue");
+        let write = |files: &[(&str, &serde_json::Value)]| for (name, session) in files {
+            lab.write(&format!(".continue/sessions/{name}.json"), &[&session.to_string()]);
+        };
+        write(&first);
+        // What the version before read: the same without the list of outputs.
+        let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+        let targets = discover_targets(&env, &SystemFileSystem);
+        let mut adapter = targets.into_iter().find(|t| t.adapter.id == "continue").unwrap().adapter;
+        adapter.adapter_version = "1.0.0".into();
+        lab.archive.register_agent(&armillary_model::Agent {
+            id: "continue".into(), name: "Continue".into(), vendor: "v".into(), family: "f".into(), kind: "cli".into(),
+        }).unwrap();
+        let store = importer::store_identity(&adapter, &lab.home.join(".continue/sessions"));
+        let context = orrery_adapters::engine::SourceContext {
+            approved_roots: vec![PathBuf::from(&store.canonical_root)], store, installation_id: None, generation: 1, revision: 1,
+        };
+        for mut batch in AdapterEngine::source_batches(&adapter, &adapter.history_sources[0], &context, &env).unwrap() {
+            for m in batch.sessions.iter_mut().flat_map(|s| &mut s.messages) {
+                m.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
+            }
+            lab.archive.import_batch(&batch).unwrap();
+        }
+        assert!(lab.archive.search("Cerulean", &Default::default()).unwrap().is_empty());
+        if gone {
+            fs::rename(lab.home.join(".continue/sessions"), lab.home.join("gone")).unwrap();
+        }
+        write(&second);
+        for run in 1..=2 {
+            assert_eq!(lab.import(), [""; 0], "{case}, run {run}");
+            assert_eq!(lab.sessions().len(), 1, "{case}, run {run}");
+            for word in ["Question", "Cerulean", "Answer"] {
+                assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word} in {case}, run {run}");
+            }
+        }
+    }
+}
+
+#[test]
+fn current_codex_archive_compress_and_resume_keep_one_history() {
+    let lab = Lab::empty("codex-cli");
+    let id = "12345678-1234-4123-8123-123456789abc";
+    let name = format!("rollout-2026-12-01T12-00-00-{id}.jsonl");
+    let active = lab.home.join(".codex/sessions/2026/12/01").join(&name);
+    let archived = lab.home.join(".codex/archived_sessions").join(&name);
+    let cold = archived.with_extension("jsonl.zst");
+    let header = serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":"session_meta",
+        "payload":{"id":id,"session_id":id,"timestamp":"2026-12-01T12:00:00.000Z","cwd":"/blue",
+        "originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","model_provider":"openai"}});
+    let prompt = r#"{"timestamp":"2026-12-01T12:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"Cerulean","images":null,"text_elements":[],"local_images":[]}}"#;
+    let usage = r#"{"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3,"cached_input_tokens":0,"reasoning_output_tokens":0,"total_tokens":15}}}}"#;
+    let log = format!("{header}\n{prompt}\n{usage}\n");
+    let check = |n| {
+        for _ in 0..2 {
+            assert_eq!(lab.import(), [""; 0]);
+            assert_eq!(lab.sessions(), [(id.to_string(), n, Some(12), Some(3))]);
+            assert_eq!(lab.archive.search("Cerulean", &Default::default()).unwrap().len(), 1);
+        }
+    };
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::write(&cold, zstd::encode_all(log.as_bytes(), 3).unwrap()).unwrap();
+    check(1);
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
+    fs::write(&active, &log).unwrap();
+    fs::remove_file(&cold).unwrap();
+    check(1);
+    fs::rename(&active, &archived).unwrap();
+    check(1);
+    fs::rename(&archived, &active).unwrap();
+    let answer = r#"{"timestamp":"2026-12-01T12:00:03.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Blue"}}"#;
+    fs::write(&active, format!("{log}{answer}\n")).unwrap();
+    check(2);
+}
+
+#[test]
+fn current_codex_cold_storage_keeps_the_previous_reading() {
+    let lab = Lab::staged("codex-cli");
+    let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+    let mut targets = discover_targets(&env, &SystemFileSystem);
+    let codex = targets.iter_mut().find(|t| t.adapter.id == "codex-cli").unwrap();
+    codex.adapter.adapter_version = "1.1.0".into();
+    Importer::new(lab.archive.clone()).run_with_env(&targets, Some("codex-cli"), &env, &|_| {}).unwrap();
+    let old = lab.sessions();
+    assert_eq!(old.len(), 1);
+    let plain = lab.home.join(".codex/sessions/2026/10/12/rollout-2026-10-12T14-00-00-abc123.jsonl");
+    let cold = plain.with_extension("jsonl.zst");
+    let bytes = fs::read(&plain).unwrap();
+    fs::write(&cold, zstd::encode_all(bytes.as_slice(), 3).unwrap()).unwrap();
+    fs::remove_file(&plain).unwrap();
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        assert_eq!(lab.sessions(), old);
+    }
+    fs::write(&plain, &bytes).unwrap();
+    fs::remove_file(&cold).unwrap();
+    assert_eq!(lab.import(), [""; 0]);
+    assert_eq!(lab.sessions(), old);
+}
+
+#[test]
+fn current_codex_home_keeps_unrelated_stores_apart() {
+    let lab = Lab::empty("codex-cli");
+    let id = "12345678-1234-4123-8123-123456789abc";
+    for (folder, text) in [(".codex", "Blue"), ("second", "Green")] {
+        let header = serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":id,"session_id":id,"timestamp":"2026-12-01T12:00:00.000Z","cwd":"/work",
+            "originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","model_provider":"openai"}});
+        let turn = serde_json::json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"event_msg",
+            "payload":{"type":"user_message","message":text,"local_images":[],"text_elements":[]}});
+        lab.write(&format!("{folder}/archived_sessions/rollout-2026-12-01T12-00-00-{id}.jsonl"),
+            &[&header.to_string(), &turn.to_string()]);
+    }
+    let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap())
+        .with_var("CODEX_HOME", lab.home.join("second").to_str().unwrap());
+    let targets = discover_targets(&env, &SystemFileSystem);
+    for _ in 0..2 {
+        Importer::new(lab.archive.clone()).run_with_env(&targets, Some("codex-cli"), &env, &|_| {}).unwrap();
+        assert_eq!(lab.sessions().len(), 2);
+        for text in ["Blue", "Green"] {
+            assert_eq!(lab.archive.search(text, &Default::default()).unwrap().len(), 1);
+        }
+    }
+}
+
+/// How version 0.1.0-unverified read a rollout of Open Interpreter.
+const FIRST_OPEN_INTERPRETER: &str = r#"
+[session]
+id = "/payload/session_id"
+project_root = "/payload/cwd"
+model = "/payload/model"
+title = "/payload/thread_name"
+[records]
+type_pointer = "/type"
+[records.messages]
+match_type = "event_msg"
+item_type_pointer = "/payload/type"
+text_pointer = "/payload/message"
+timestamp_pointer = "/timestamp"
+timestamp_format = "iso8601"
+[records.messages.role_map]
+user_message = "user"
+agent_message = "assistant"
+[records.tool_calls]
+match_type = "response_item"
+item_type_pointer = "/payload/type"
+tool_types = ["function_call"]
+name_pointer = "/payload/name"
+input_pointer = "/payload/arguments"
+[records.usage]
+semantics = "delta"
+match_type = "event_msg"
+usage_filter_pointer = "/payload/type"
+usage_filter_value = "token_count"
+tokens_in_pointer = "/payload/info/last_token_usage/input_tokens"
+tokens_out_pointer = "/payload/info/last_token_usage/output_tokens"
+"#;
+
+/// What version 0.1.0 of the reader put into the archive.
+fn import_as_first_open_interpreter(lab: &Lab) {
+    let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+    let mut adapter = importer::builtin_adapters().into_iter().find(|a| a.id == lab.agent).unwrap();
+    let store = importer::store_identity(&adapter, &lab.home.join(".openinterpreter/sessions"));
+    // No reader knows this name, so the records are taken as they are.
+    adapter.id = "before".into();
+    adapter.history_sources[0].mapping = Some(toml::from_str(FIRST_OPEN_INTERPRETER).unwrap());
+    lab.archive.register_agent(&armillary_model::Agent {
+        id: lab.agent.into(), name: "o".into(), vendor: "v".into(), family: "f".into(), kind: "cli".into(),
+    }).unwrap();
+    let context = orrery_adapters::engine::SourceContext {
+        approved_roots: vec![PathBuf::from(&store.canonical_root)], store, installation_id: None, generation: 1, revision: 1,
+    };
+    for mut batch in AdapterEngine::source_batches(&adapter, &adapter.history_sources[0], &context, &env).unwrap() {
+        batch.source.adapter_id = lab.agent.into();
+        batch.source.adapter_version = "0.1.0-unverified".into();
+        for s in &mut batch.sessions {
+            s.session.agent_id = lab.agent.into();
+            s.session.provenance = batch.source.clone();
+        }
+        lab.archive.import_batch(&batch).unwrap();
+    }
+}
+
+#[test]
+fn current_open_interpreter_threads_come_into_an_existing_archive() {
+    let id = |end: &str| format!("12345678-1234-4123-8123-123456789{end}");
+    let name = |end: &str| format!("rollout-2026-12-01T12-00-00-{}.jsonl", id(end));
+    let line = |kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":kind,"payload":payload}).to_string()
+    };
+    // A thread that was started by another one has the session_id of that one.
+    let header = |end: &str, session: &str| line("session_meta", serde_json::json!({"session_id":id(session),"id":id(end),
+        "timestamp":"2026-12-01T12:00:00.000Z","cwd":"/work","originator":"codex_cli_rs","cli_version":"0.0.71","source":"cli",
+        "model_provider":"openai","base_instructions":null,"history_mode":"legacy"}));
+    let said = |kind: &str, text: &str| line("event_msg", serde_json::json!({"type":kind,"message":text}));
+    let used = |total: u64| line("event_msg", serde_json::json!({"type":"token_count","info":{
+        "total_token_usage":{"input_tokens":total,"output_tokens":total / 10},"last_token_usage":{"input_tokens":100,"output_tokens":10}}}));
+    let call = line("response_item", serde_json::json!({"type":"function_call","name":"exec_command","arguments":"{}","call_id":"call_a"}));
+    let result = line("response_item", serde_json::json!({"type":"function_call_output","call_id":"call_a","output":"Cerulean"}));
+    let thread = [header("abc", "abc"), said("user_message", "Question"), call, result, used(100), used(200), used(200), said("agent_message", "Answer")];
+    let worker = [header("def", "abc"), said("user_message", "Errand"), used(100)];
+    let write = |lab: &Lab, path: &str, lines: &[String]| lab.write(path, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+
+    // How the archive came to know them: the thread first, only the worker, or neither.
+    for before in [&["abc", "def"][..], &["def"], &[]] {
+        let lab = Lab::empty("open-interpreter");
+        let folder = ".openinterpreter/sessions/2026/12/01";
+        write(&lab, &format!("{folder}/{}", name("def")), &worker);
+        if before.contains(&"abc") {
+            write(&lab, &format!("{folder}/{}", name("abc")), &thread);
+        }
+        if !before.is_empty() {
+            import_as_first_open_interpreter(&lab);
+            assert_eq!(lab.sessions().len(), 1, "both were taken for one");
+        }
+        // The thread was archived meanwhile, and its file compressed.
+        let _ = fs::remove_file(lab.home.join(folder).join(name("abc")));
+        let cold = lab.home.join(".openinterpreter/archived_sessions").join(format!("{}.zst", name("abc")));
+        fs::create_dir_all(cold.parent().unwrap()).unwrap();
+        let text: String = thread.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&cold, zstd::encode_all(text.as_bytes(), 3).unwrap()).unwrap();
+        let check = |run: &str| {
+            assert_eq!(lab.import(), [""; 0], "{before:?}, {run}");
+            let expected = [(id("abc"), 4, Some(200), Some(20)), (id("def"), 1, Some(100), Some(10))];
+            assert_eq!(lab.sessions(), expected, "{before:?}, {run}");
+            for word in ["Question", "Cerulean", "Answer", "Errand"] {
+                assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word}, {before:?}, {run}");
+            }
+        };
+        check("archived");
+        check("again");
+        fs::remove_file(&cold).unwrap();
+        write(&lab, &format!("{folder}/{}", name("abc")), &thread);
+        check("opened again");
+        check("the last time");
+    }
+}
+
+/// A thread and the one that it started were taken for one session when no two of their messages had the same number.
+#[test]
+fn a_started_open_interpreter_thread_leaves_the_session_of_the_first() {
+    let id = |end: &str| format!("12345678-1234-4123-8123-123456789{end}");
+    let name = |end: &str| format!("rollout-2026-12-01T12-00-00-{}.jsonl", id(end));
+    let line = |second: u32, kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp":format!("2026-12-01T12:00:{second:02}.000Z"),"type":kind,"payload":payload}).to_string()
+    };
+    let header = |end: &str| line(0, "session_meta", serde_json::json!({"session_id":id("abc"),"id":id(end),
+        "timestamp":"2026-12-01T12:00:00.000Z","cwd":format!("/{end}"),"originator":"codex_cli_rs","cli_version":"0.0.71","source":"cli",
+        "model_provider":"openai","base_instructions":null,"history_mode":"legacy"}));
+    let said = |n: u32, kind: &str, text: &str| line(n, "event_msg", serde_json::json!({"type":kind,"message":text}));
+    let used = |n: u32, input: u64| line(n, "event_msg", serde_json::json!({"type":"token_count","info":{
+        "total_token_usage":{"input_tokens":input,"output_tokens":1},"last_token_usage":{"input_tokens":input,"output_tokens":1}}}));
+    let call = line(4, "response_item", serde_json::json!({"type":"function_call","name":"exec_command","arguments":"{}","call_id":"call_a"}));
+    let result = line(5, "response_item", serde_json::json!({"type":"function_call_output","call_id":"call_a","output":"Cerulean"}));
+    let turn = |n: u32| line(n, "turn_context", serde_json::json!({"cwd":"/work","model":"blue-1"}));
+    let first = [header("abc"), said(1, "user_message", "Question"), turn(2), turn(3), call, result, said(6, "agent_message", "Answer"), used(7, 100)];
+    // Its messages are between those of the first one, or all behind them.
+    let between = vec![header("def"), turn(1), said(12, "user_message", "Errand"), said(13, "agent_message", "Finding"), turn(14), used(15, 40)];
+    let behind = [vec![header("def")], (1..8).map(turn).collect(), vec![said(12, "user_message", "Errand"), said(13, "agent_message", "Finding"), used(15, 40)]].concat();
+    let folder = ".openinterpreter/sessions/2026/12/01";
+    let write = |lab: &Lab, path: &str, lines: &[String]| lab.write(path, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+
+    for started in [&between, &behind] {
+        // Before the update both files stayed, or were archived and compressed, or the started one was deleted or went on.
+        for since in ["", "first", "started", "both", "deleted", "went on"] {
+            let lab = Lab::empty("open-interpreter");
+            write(&lab, &format!("{folder}/{}", name("abc")), &first);
+            write(&lab, &format!("{folder}/{}", name("def")), started);
+            import_as_first_open_interpreter(&lab);
+            assert_eq!(lab.sessions(), [(id("abc"), 5, Some(140), Some(2))], "both were taken for one");
+            for (end, moved) in [("abc", ["first", "both"]), ("def", ["started", "both"])] {
+                let file = lab.home.join(folder).join(name(end));
+                if moved.contains(&since) {
+                    let cold = lab.home.join(".openinterpreter/archived_sessions").join(format!("{}.zst", name(end)));
+                    fs::create_dir_all(cold.parent().unwrap()).unwrap();
+                    fs::write(&cold, zstd::encode_all(&fs::read(&file).unwrap()[..], 3).unwrap()).unwrap();
+                    fs::remove_file(&file).unwrap();
+                }
+            }
+            if since == "deleted" {
+                fs::remove_file(lab.home.join(folder).join(name("abc"))).unwrap();
+            }
+            let mut words = vec!["Question", "Answer", "Errand", "Finding"];
+            let mut of_started = 2;
+            if since == "went on" {
+                let more = [&started[..], &[said(20, "agent_message", "Later")]].concat();
+                write(&lab, &format!("{folder}/{}", name("def")), &more);
+                words.push("Later");
+                of_started = 3;
+            }
+            for run in ["first", "second"] {
+                let place = format!("{since}, {run} run, {} lines", started.len());
+                assert_eq!(lab.import(), [""; 0], "{place}");
+                assert_eq!(lab.sessions(), [(id("abc"), if since == "deleted" { 3 } else { 4 }, Some(100), Some(1)),
+                    (id("def"), of_started, Some(40), Some(1))], "{place}");
+                for word in &words {
+                    assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word}, {place}");
+                }
+                for s in lab.archive.sessions_query(&SessionFilter::default()).unwrap().items {
+                    let own = s.native_id.as_deref().unwrap();
+                    assert!(s.provenance.source_path.contains(own), "{place}: {own} from {}", s.provenance.source_path);
+                    assert_eq!(s.turns, 1, "{place}");
+                    // The old session had only the folder that was read last. A file that is there says it again.
+                    if since != "deleted" {
+                        assert_eq!(s.project_root.as_deref(), Some(if own == id("abc") { "/abc" } else { "/def" }), "{place}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the archive has beyond the file of the started thread stays where it is.
+#[test]
+fn a_started_open_interpreter_thread_that_lost_words_takes_nothing_away() {
+    let id = |end: &str| format!("12345678-1234-4123-8123-123456789{end}");
+    let file = |end: &str| format!(".openinterpreter/sessions/2026/12/01/rollout-2026-12-01T12-00-00-{}.jsonl", id(end));
+    let line = |kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":kind,"payload":payload}).to_string()
+    };
+    let write = |lab: &Lab, end: &str, words: &[&str]| {
+        let mut lines = vec![line("session_meta", serde_json::json!({"session_id":id("abc"),"id":id(end),"cwd":"/work"}))];
+        lines.extend(words.iter().map(|w| match *w {
+            "" => line("turn_context", serde_json::json!({"cwd":"/work"})),
+            w => line("event_msg", serde_json::json!({"type":"user_message","message":w})),
+        }));
+        lab.write(&file(end), &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    };
+    let lab = Lab::empty("open-interpreter");
+    write(&lab, "abc", &["Question"]);
+    write(&lab, "def", &["", "Errand", "Finding"]);
+    import_as_first_open_interpreter(&lab);
+    write(&lab, "def", &["", "Errand", "Another"]);
+    for _ in 0..2 {
+        lab.import();
+        for word in ["Question", "Finding", "Another"] {
+            assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word}");
+        }
+    }
 }
