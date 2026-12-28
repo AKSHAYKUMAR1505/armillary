@@ -1409,14 +1409,13 @@ fn run_heal_seed(seed: u64) -> std::result::Result<(), String> {
     }
 
     // Every word must still be findable: in the session, and in the copy if damaged.
+    // Before healing: between `copies` (all healed) and `copies * 2` (all damaged) docs.
     for c in &selected {
         for w in c.words {
             let docs = distinct_sessions_with(&a, w);
-            if docs == 0 {
-                return Err(format!("seed={}: word '{}' lost (0 docs)", seed, w));
-            }
-            if docs > copies + 1 {
-                return Err(format!("seed={}: word '{}' doubled ({} docs, max {})", seed, w, docs, copies + 1));
+            if docs < copies || docs > copies * 2 {
+                return Err(format!("seed={}: word '{}' in {} docs, expected {}..={}",
+                    seed, w, docs, copies, copies * 2));
             }
         }
     }
