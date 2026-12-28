@@ -8,28 +8,109 @@ on:
 
 permissions: {}
 
+concurrency:
+  # A new push to a pull request stops the run of the push before it. Runs on main are never stopped.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # Test failures still name the file and line, but cargo writes far less debug data.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
-  test:
-    name: test
-    runs-on: macos-latest
-    timeout-minutes: 60
+  # Nothing in the web tests depends on macOS, so they run on Linux, which starts sooner.
+  web:
+    name: web tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-
       - name: Install workspace dependencies
         run: npm ci
+      - name: Run the web tests
+        run: bash tools/test-all.sh test-logs web || { status=$?; cat test-logs/*.txt; exit $status; }
 
-      - name: Run all test suites
-        run: bash tools/test-all.sh || { status=$?; for f in test-logs/vitest-app.txt test-logs/cargo-workspace.txt test-logs/cargo-app.txt; do echo "--- $f"; cat "$f"; done; exit $status; }
+  crates:
+    name: crate tests
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the crate and release script tests
+        run: bash tools/test-all.sh test-logs crates release || { status=$?; cat test-logs/*.txt; exit $status; }
+
+  app:
+    name: app tests ${{ matrix.part }}/${{ strategy.job-total }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name the compiler for the cache
+        id: rust
+        run: echo "version=$(rustc -V | tr -d '() ' )" >> "$GITHUB_OUTPUT"
+      # The compiled dependencies. Only main saves them, so a pull request can read them and never change them.
+      - name: Restore compiled dependencies
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            app/src-tauri/target
+          key: app-${{ matrix.part }}-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+      # Cargo goes by file times. This way changed code always counts as newer than the restored build.
+      - name: Make the checked out files newer than the restored build
+        run: git ls-files -z | xargs -0 touch -c
+      - name: Run part ${{ matrix.part }} of the app tests
+        env:
+          ARMILLARY_APP_PART: ${{ matrix.part }}/${{ strategy.job-total }}
+        run: bash tools/test-all.sh test-logs app || { status=$?; cat test-logs/*.txt; exit $status; }
+      - name: Save compiled dependencies
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            app/src-tauri/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # One name to look at, and to require, however many jobs there are.
+  test:
+    name: test
+    needs: [web, crates, app]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: All jobs passed
+        env:
+          WEB: ${{ needs.web.result }}
+          CRATES: ${{ needs.crates.result }}
+          APP: ${{ needs.app.result }}
+        run: test "$WEB $CRATES $APP" = "success success success"

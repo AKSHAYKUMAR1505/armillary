@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { Orrery } from '../src/orrery';
 import { FrameGovernor } from '../src/animation';
 import { createRecordingCanvas, makeSession, PROJECT } from './helpers';
@@ -29,13 +29,13 @@ describe('one injectable clock: source scan', () => {
     for (const file of walk(srcDir)) {
       const code = stripComments(readFileSync(file, 'utf8'));
       const count = (code.match(/\b(Date\.now|performance\.now)\s*\(/g) || []).length;
-      const base = file.split('/').pop()!;
-      if (base === 'OrreryComponent.tsx') {
+      const sourcePath = relative(srcDir, file);
+      if (sourcePath === 'OrreryComponent.tsx') {
         componentCount = count;
         continue;
       }
-      if (base === 'demo.tsx') continue;
-      if (count > 0) offenders.push(`${base}: ${count}`);
+      if (sourcePath === 'demo.tsx') continue;
+      if (count > 0) offenders.push(`${sourcePath}: ${count}`);
     }
     expect(offenders).toEqual([]);
     expect(componentCount).toBe(1);
