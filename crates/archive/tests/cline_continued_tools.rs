@@ -2,10 +2,10 @@
 //! itself writes them (cline/cline@9989d14 for the session side and the migration, tag v3.89.2 for
 //! the old task files; file and line references are in the report arm-cline-2.md).
 //!
-//! Three tests: a diagnostic that prints what the archive holds, a fault test that expects one
-//! document per conversation with every word once (it fails on the old source, which stores every
-//! task word twice beside a saved copy), and a guard that divergent sessions stay two documents.
-//! Every fixture is invented; no real session folder is read.
+//! Tests: a diagnostic that prints what the archive holds, fault tests that expect one document per
+//! conversation with every word once (they fail on the old source, which stores words twice or keeps
+//! the wrong copy), and guards that divergent sessions stay two documents. Every fixture is invented;
+//! no real session folder is read.
 mod common;
 
 use common::agent;
@@ -414,4 +414,243 @@ fn a_divergent_session_stays_beside_the_task() {
         }
         println!("[guard] {name}: sessions={} messages={}", stats.sessions, stats.messages);
     }
+}
+
+/// The continued session of a task that stopped right after a tool result. `followup` is the content of
+/// the user message the sanitizer builds from the environment details and the resume warning
+/// (initial-message-sanitizer.ts:165-177 at cline/cline@9989d14): ordinarily two text blocks in one
+/// message, which the readers join into one text with a newline.
+fn stopped_session(followup: &str) -> String {
+    format!(r#"{{"version":1,"updated_at":"2026-10-11T10:20:00.000Z","agent":"lead","sessionId":"conv-stop","origin":"vscode","messages":[
+ {{"id":"msg_s1","role":"user","content":[{{"type":"text","text":"stopone fix the bug in main.ts"}}],"ts":1791800000000}},
+ {{"id":"msg_s2","role":"assistant","content":[{{"type":"text","text":"stoptwo I will read the file."}},{{"type":"tool_use","id":"toolu_s1","name":"read_file","input":{{"path":"main.ts"}}}}],"ts":1791800001000}},
+ {{"id":"msg_s3_tool_toolu_s1","role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_s1","name":"","content":"stopthree result: line 42 is broken"}}],"ts":1791800002000}},
+ {{"id":"msg_s3","role":"user","content":{followup},"ts":1791800002000}},
+ {{"id":"msg_s4","role":"user","content":[{{"type":"text","text":"stopfive now fix it please"}}],"ts":1791800005000}},
+ {{"id":"msg_s5","role":"assistant","content":[{{"type":"text","text":"stopsix fixed it."}}],"ts":1791800006000}}
+]}}"#)
+}
+
+/// The follow-up message of a continued task that stopped right after a tool result, as the sanitizer
+/// writes it: the environment details and the resume warning as two text blocks in one message.
+fn stopped_followup(warning: &str) -> String {
+    format!(r#"[{{"type":"text","text":"stopfour <environment_details>main.ts is open</environment_details>"}},{{"type":"text","text":"{warning}"}}]"#)
+}
+
+/// A task that stopped right after a tool result, before the next answer, and the session that continues
+/// it. The task's last message is the user message with the tool result and the environment details; the
+/// session carries the resume warning merged into that text.
+fn stopped_conv() -> Conv {
+    Conv {
+        id: "conv-stop",
+        words: &["stopone", "stoptwo", "stopthree", "stopfour", "stopfive", "stopsix"],
+        new_words: &["stopfive", "stopsix"],
+        task_api: r#"[
+ {"role":"user","content":[{"type":"text","text":"stopone fix the bug in main.ts"}],"ts":1791800000000},
+ {"role":"assistant","content":[{"type":"text","text":"stoptwo I will read the file."},{"type":"tool_use","id":"toolu_s1","name":"read_file","input":{"path":"main.ts"}}],"ts":1791800001000},
+ {"role":"user","content":[
+   {"type":"tool_result","tool_use_id":"toolu_s1","call_id":"call_s1","content":"stopthree result: line 42 is broken"},
+   {"type":"text","text":"stopfour <environment_details>main.ts is open</environment_details>"}
+ ],"ts":1791800002000}
+]"#,
+        task_ui: r#"[
+ {"ts":1791800000000,"type":"say","say":"text","text":"stopone fix the bug in main.ts"},
+ {"ts":1791800001000,"type":"say","say":"text","text":"stoptwo I will read the file."}
+]"#,
+        session_messages: stopped_session(&stopped_followup(WARNING)),
+    }
+}
+
+/// One document for a single conversation in the given import order, the continued session, every word
+/// once, and the warning word stored once.
+fn check_one_conv(a: &Archive, label: &str, c: &Conv) {
+    check_one_document(a, label, std::slice::from_ref(c));
+    assert_eq!(hits(a, "legacy"), 1, "{label}: the warning word is stored once");
+}
+
+/// A task that stopped right after a tool result comes in as one document in every import order. Without
+/// the warning merge being recognised, the comparison fails and the task is kept beside the session as a
+/// saved copy, with the old words stored twice.
+#[test]
+fn stopped_after_tool_result_is_one_document() {
+    let c = stopped_conv();
+    // Whole import: task and continued session present at once.
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), &c);
+    write_session(dir.path(), &c);
+    let a = Archive::in_memory().unwrap();
+    scan(&a, dir.path(), "cline");
+    check_one_conv(&a, "full", &c);
+
+    // In steps, the task first, then the continued session appears.
+    let dir2 = tempfile::tempdir().unwrap();
+    write_task(dir2.path(), &c);
+    let b = Archive::in_memory().unwrap();
+    scan(&b, dir2.path(), "cline");
+    write_session(dir2.path(), &c);
+    scan(&b, dir2.path(), "cline");
+    check_one_conv(&b, "steps-task-first", &c);
+
+    // In steps, the session first, then the task files are found.
+    let dir3 = tempfile::tempdir().unwrap();
+    write_session(dir3.path(), &c);
+    let d = Archive::in_memory().unwrap();
+    scan(&d, dir3.path(), "cline");
+    write_task(dir3.path(), &c);
+    scan(&d, dir3.path(), "cline");
+    check_one_conv(&d, "steps-session-first", &c);
+}
+
+/// The warning merge is recognised only in its exact shape: the last shared text of the task, a user
+/// text, with the session's text reading as that text, a newline and Cline's exact warning. Anything
+/// else stays two documents, with no word lost. This holds on the old source too; it guards the fix
+/// against merging too much.
+#[test]
+fn warning_merge_keeps_divergent_sessions_apart() {
+    let base = stopped_conv();
+    let changed_warning = WARNING.replacen("legacy", "legacyy", 1);
+    let variants: Vec<(&str, String)> = vec![
+        (
+            "an extra word after the warning",
+            stopped_session(&stopped_followup(&format!("{WARNING} please confirm"))),
+        ),
+        (
+            "a changed word in the warning",
+            stopped_session(&stopped_followup(&changed_warning)),
+        ),
+        (
+            "the warning joined with a space",
+            stopped_session(&format!(
+                r#"[{{"type":"text","text":"stopfour <environment_details>main.ts is open</environment_details> {WARNING}"}}]"#
+            )),
+        ),
+    ];
+    for (name, session_messages) in variants {
+        assert_ne!(session_messages, base.session_messages, "{name}: the variant must change the session");
+        let dir = tempfile::tempdir().unwrap();
+        write_task(dir.path(), &base);
+        write_session(dir.path(), &base);
+        write(dir.path(), &format!("sessions/{0}/{0}.messages.json", base.id), &session_messages);
+        let a = Archive::in_memory().unwrap();
+        scan(&a, dir.path(), "cline");
+        let stats = a.stats().unwrap();
+        assert_eq!(stats.sessions, 2, "{name}: both documents are kept");
+        for w in base.words {
+            assert!(hits(&a, w) >= 1, "{name}: word {w} is lost");
+        }
+        println!("[guard] {name}: sessions={} messages={}", stats.sessions, stats.messages);
+    }
+
+    // The warning merged into a text that is not the task's last word stays two documents too.
+    let all = convs();
+    let first = &all[0];
+    let m3_before = r#" {"id":"msg_m3","role":"user","content":[{"type":"text","text":"alfafour <environment_details>main.ts is open</environment_details>"}],"ts":1791800002000},"#;
+    let m3_after = format!(r#" {{"id":"msg_m3","role":"user","content":[{{"type":"text","text":"alfafour <environment_details>main.ts is open</environment_details>"}},{{"type":"text","text":"{WARNING}"}}],"ts":1791800002000}},"#);
+    let m5_line = format!(r#" {{"id":"msg_m5","role":"user","content":[{{"type":"text","text":"{WARNING}"}}],"ts":1791800004000}},"#);
+    assert!(first.session_messages.contains(m3_before), "the msg_m3 line must match the fixture");
+    assert!(first.session_messages.contains(m5_line.as_str()), "the msg_m5 line must match the fixture");
+    let merged = first.session_messages.replace(m3_before, &m3_after).replace(m5_line.as_str(), "");
+    assert_ne!(merged, first.session_messages, "merged warning: the variant must change the session");
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), first);
+    write_session(dir.path(), first);
+    write(dir.path(), &format!("sessions/{0}/{0}.messages.json", first.id), &merged);
+    let a = Archive::in_memory().unwrap();
+    scan(&a, dir.path(), "cline");
+    let stats = a.stats().unwrap();
+    assert_eq!(stats.sessions, 2, "merged warning at a middle text: both documents are kept");
+    for w in first.words {
+        assert!(hits(&a, w) >= 1, "merged warning at a middle text: word {w} is lost");
+    }
+    println!("[guard] merged warning at a middle text: sessions={} messages={}", stats.sessions, stats.messages);
+}
+
+/// A made-up task whose four parallel tool results stand in four user messages of their own, and the
+/// session the sanitizer writes for it: the results consolidated into one message, so the session has
+/// fewer messages than the task while holding every one of its words. Message counts must not pick
+/// which copy wins.
+fn count_conv() -> Conv {
+    Conv {
+        id: "conv-count",
+        words: &[
+            "countone", "counttwo", "countthree", "countfour", "countfive", "countsix", "countseven",
+            "counteight",
+        ],
+        new_words: &[],
+        task_api: r#"[
+ {"role":"user","content":[{"type":"text","text":"countone check all four files"}],"ts":1791800000000},
+ {"role":"assistant","content":[
+   {"type":"text","text":"counttwo I will read them."},
+   {"type":"tool_use","id":"toolu_k1","name":"read_file","input":{"path":"a.rs"}},
+   {"type":"tool_use","id":"toolu_k2","name":"read_file","input":{"path":"b.rs"}},
+   {"type":"tool_use","id":"toolu_k3","name":"read_file","input":{"path":"c.rs"}},
+   {"type":"tool_use","id":"toolu_k4","name":"read_file","input":{"path":"d.rs"}}
+ ],"ts":1791800001000},
+ {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_k1","call_id":"call_k1","content":"countthree result: a.rs is fine"}],"ts":1791800002000},
+ {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_k2","call_id":"call_k2","content":"countfour result: b.rs is fine"}],"ts":1791800002100},
+ {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_k3","call_id":"call_k3","content":"countfive result: c.rs is fine"}],"ts":1791800002200},
+ {"role":"user","content":[
+   {"type":"tool_result","tool_use_id":"toolu_k4","call_id":"call_k4","content":"countsix result: d.rs is fine"},
+   {"type":"text","text":"countseven <environment_details>four files are open</environment_details>"}
+ ],"ts":1791800002300},
+ {"role":"assistant","content":[{"type":"text","text":"counteight all four are fine."}],"ts":1791800003000}
+]"#,
+        task_ui: r#"[
+ {"ts":1791800000000,"type":"say","say":"text","text":"countone check all four files"},
+ {"ts":1791800001000,"type":"say","say":"text","text":"counttwo I will read them."},
+ {"ts":1791800003000,"type":"say","say":"text","text":"counteight all four are fine."}
+]"#,
+        session_messages: format!(r#"{{"version":1,"updated_at":"2026-10-11T10:20:00.000Z","agent":"lead","sessionId":"conv-count","origin":"vscode","messages":[
+ {{"id":"msg_k1","role":"user","content":[{{"type":"text","text":"countone check all four files"}}],"ts":1791800000000}},
+ {{"id":"msg_k2","role":"assistant","content":[
+   {{"type":"text","text":"counttwo I will read them."}},
+   {{"type":"tool_use","id":"toolu_k1","name":"read_file","input":{{"path":"a.rs"}}}},
+   {{"type":"tool_use","id":"toolu_k2","name":"read_file","input":{{"path":"b.rs"}}}},
+   {{"type":"tool_use","id":"toolu_k3","name":"read_file","input":{{"path":"c.rs"}}}},
+   {{"type":"tool_use","id":"toolu_k4","name":"read_file","input":{{"path":"d.rs"}}}}
+ ],"ts":1791800001000}},
+ {{"id":"msg_k3","role":"user","content":[
+   {{"type":"tool_result","tool_use_id":"toolu_k1","name":"","content":"countthree result: a.rs is fine"}},
+   {{"type":"tool_result","tool_use_id":"toolu_k2","name":"","content":"countfour result: b.rs is fine"}},
+   {{"type":"tool_result","tool_use_id":"toolu_k3","name":"","content":"countfive result: c.rs is fine"}},
+   {{"type":"tool_result","tool_use_id":"toolu_k4","name":"","content":"countsix result: d.rs is fine"}}
+ ],"ts":1791800002000}},
+ {{"id":"msg_k4","role":"user","content":[{{"type":"text","text":"countseven <environment_details>four files are open</environment_details>"}}],"ts":1791800002300}},
+ {{"id":"msg_k5","role":"assistant","content":[{{"type":"text","text":"counteight all four are fine."}}],"ts":1791800003000}},
+ {{"id":"msg_k6","role":"user","content":[{{"type":"text","text":"{WARNING}"}}],"ts":1791800004000}}
+]}}"#),
+    }
+}
+
+/// The session wins even when it has fewer messages than the task, in every import order. Without the
+/// priority-based winner pick, the message counts keep the task and leave out the session with its
+/// warning message when the task was imported first.
+#[test]
+fn session_with_fewer_messages_wins() {
+    let c = count_conv();
+    // Whole import.
+    let dir = tempfile::tempdir().unwrap();
+    write_task(dir.path(), &c);
+    write_session(dir.path(), &c);
+    let a = Archive::in_memory().unwrap();
+    scan(&a, dir.path(), "cline");
+    check_one_conv(&a, "full", &c);
+
+    // In steps, the task first: the session arrives later with fewer messages than the stored task.
+    let dir2 = tempfile::tempdir().unwrap();
+    write_task(dir2.path(), &c);
+    let b = Archive::in_memory().unwrap();
+    scan(&b, dir2.path(), "cline");
+    write_session(dir2.path(), &c);
+    scan(&b, dir2.path(), "cline");
+    check_one_conv(&b, "steps-task-first", &c);
+
+    // In steps, the session first.
+    let dir3 = tempfile::tempdir().unwrap();
+    write_session(dir3.path(), &c);
+    let d = Archive::in_memory().unwrap();
+    scan(&d, dir3.path(), "cline");
+    write_task(dir3.path(), &c);
+    scan(&d, dir3.path(), "cline");
+    check_one_conv(&d, "steps-session-first", &c);
 }

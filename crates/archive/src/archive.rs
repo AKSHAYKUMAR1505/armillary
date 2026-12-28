@@ -2011,9 +2011,9 @@ fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession
     if !cline_session_continues_task(task, session) {
         return None;
     }
-    let longer = new.messages.len() > old.len();
-    let continued = new.messages.len() == old.len() && new.session.transcript_priority() == 2;
-    Some(if longer || continued { OtherFile::HasLess } else { OtherFile::HasAll { cleaned: vec![] } })
+    // The comparison above already showed the session has every word of the task, so the session wins
+    // whatever the message counts say: message boundaries do not count in it.
+    Some(if new.session.transcript_priority() == 2 { OtherFile::HasLess } else { OtherFile::HasAll { cleaned: vec![] } })
 }
 
 /// Compares the messages up to the end of the shorter list. Gives the accepted ones whose picture data the

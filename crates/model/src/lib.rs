@@ -508,11 +508,18 @@ pub fn session_continues_task(task: &[Message], session: &[Message]) -> bool {
     })
 }
 
+/// The warning Cline appends when an old task is continued (cline/cline@9989d14,
+/// apps/vscode/src/sdk/legacy-task-handling.ts:6-7). A task that stopped right after a tool result has it
+/// merged into its last text message by the initial message sanitizer (initial-message-sanitizer.ts:165-177
+/// there), and the readers join a message's text parts with a newline.
+const LEGACY_RESUME_WARNING: &str = "Warning: this is a legacy conversation, which means tool names may have changed. Please use the most up-to-date tools you are aware of.";
+
 /// Whether a Cline session goes on where a task ended after Cline rewrote the task's history into its own
 /// session shape: every tool result split into its own user message, a list result written as its JSON
 /// text, and a resume warning appended after the old words. The words must come in the same order with the
 /// same roles and the same tool calls and results; message boundaries, message ids and times do not count.
-/// Only the final assistant text of the task may have grown, as in `session_continues_task`.
+/// Only the final assistant text of the task may have grown, as in `session_continues_task`, and the final
+/// user text may carry the resume warning merged into it, when the task stopped right after a tool result.
 pub fn cline_session_continues_task(task: &[Message], session: &[Message]) -> bool {
     fn units(messages: &[Message]) -> Vec<(&str, &ContentBlock)> {
         let mut out = Vec::new();
@@ -540,10 +547,23 @@ pub fn cline_session_continues_task(task: &[Message], session: &[Message]) -> bo
         if blocks_same_words(a, b) {
             return true;
         }
-        i + 1 == task_units.len()
-            && growing
+        if i + 1 != task_units.len() {
+            return false;
+        }
+        // The final assistant text of the task may still have been growing when the task was read.
+        if growing {
+            if let (ContentBlock::Text { text: start }, ContentBlock::Text { text }) = (a, b) {
+                if text.starts_with(start) {
+                    return true;
+                }
+            }
+        }
+        // A task that stopped right after a tool result has the resume warning merged into its last text
+        // message, so the session's text there reads as the task's text, a newline and the warning.
+        *ra == "user"
             && matches!((a, b),
-                (ContentBlock::Text { text: start }, ContentBlock::Text { text }) if text.starts_with(start))
+                (ContentBlock::Text { text: start }, ContentBlock::Text { text })
+                    if text.strip_suffix(LEGACY_RESUME_WARNING).and_then(|rest| rest.strip_suffix('\n')) == Some(start.as_str()))
     })
 }
 
