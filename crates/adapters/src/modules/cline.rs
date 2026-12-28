@@ -15,10 +15,10 @@ use crate::adapter_spec::{AdapterDef, HistorySourceDef};
 use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
-use crate::model::{session_continues_task, ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
+use crate::model::{ContentBlock, ImportBatch, ImportMode, Message, ReadStatus};
 use chrono::DateTime;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -71,8 +71,6 @@ pub fn parse_batches(
         }
     }
 
-    let sessions = batches.len();
-
     // 2. Scan for VS Code extension tasks: tasks/<taskId>/
     for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
@@ -101,21 +99,8 @@ pub fn parse_batches(
         }
     }
 
-    // Leave out a task only when a session has all of its words. One that Cline has only started writing can
-    // miss some, and one that went another way after an edit says something else.
-    let (sessions, tasks) = batches.split_at(sessions);
-    let mut continued: HashMap<&str, Vec<&[Message]>> = HashMap::new();
-    for n in sessions.iter().map(|b| &b.sessions[0]).filter(|n| n.session.transcript_priority() == 2) {
-        continued.entry(&n.session.id).or_default().push(&n.messages);
-    }
-    let mut keep: Vec<bool> = vec![true; sessions.len()];
-    keep.extend(tasks.iter().map(|b| &b.sessions[0]).map(|task| {
-        !continued.get(task.session.id.as_str()).into_iter().flatten().any(|session| {
-            task.messages.len() <= session.len() && session_continues_task(&task.messages, session)
-        })
-    }));
-    let mut keep = keep.into_iter();
-    batches.retain(|_| keep.next().unwrap_or(true));
+    // A task and the session that continues it both go to the archive. It joins them, and keeps the times and
+    // tokens that only the task has.
 
     // Keep an empty manifest as a summary only when there is no transcript.
     let mut seen_ids: HashSet<_> = batches.iter().map(|b| &b.sessions[0])

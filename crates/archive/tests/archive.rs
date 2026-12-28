@@ -823,6 +823,88 @@ fn search_decodes_only_one_bounded_argument_container() {
     }
 }
 
+#[test]
+fn search_decodes_only_one_bounded_result_list() {
+    let rendered = |s: &str| ContentBlock::ToolResult {
+        call_id: "c".into(),
+        output: serde_json::json!(s),
+        is_error: None,
+    }
+    .search_text();
+    // A list that is not content parts keeps its text exactly as it is.
+    assert_eq!(rendered(r#"["a\nb", "c"]"#), r#"["a\nb", "c"]"#);
+    // A list of content parts as Cline writes it is indexed as the parts' own text, taken
+    // straight from the parsed strings: the line break becomes a real one, and a picture part
+    // gives no words.
+    let parts = rendered(
+        r#"[{"type":"text","text":"a\nb"},{"type":"image","source":{"type":"base64","data":"AA=="}}]"#,
+    );
+    assert_eq!(parts, "a\nb");
+    assert_eq!(
+        rendered(r#"[{"type":"image","source":{"type":"base64","data":"AA=="}}]"#),
+        ""
+    );
+    // A large picture result above 1 MiB still decodes, so the word after the line break is found.
+    let large = format!(
+        r#"[{{"type":"text","text":"firstline\nscreenshotword"}},{{"type":"image","source":{{"type":"base64","data":"{}"}}}}]"#,
+        "A".repeat(2 * 1024 * 1024)
+    );
+    assert!(rendered(&large).contains("firstline\nscreenshotword"));
+    // Every other string keeps its text exactly as it is, so no word is found less than on main:
+    // numbers and ids in any other JSON list, a list with one element that is not a content part,
+    // a text part with another key or a non-string text, an empty list, and anything not parseable
+    // or above either limit, where even a decodable shape keeps its text.
+    let mut over_bytes = String::from(r#"[{"type":"text","text":""#);
+    over_bytes.push_str(&"x".repeat(16 * 1024 * 1024 + 1));
+    over_bytes.push_str(r#""}]"#);
+    let mut over_structure = String::from(r#"[{"type":"text","text":""#);
+    over_structure.push_str(&"{".repeat(1_000_001));
+    over_structure.push_str(r#""}]"#);
+    for s in [
+        r#"[{"item":"tea","price":19.90}]"#.to_string(),
+        r#"[{"v":1.50}]"#.to_string(),
+        r#"[{"id":123456789012345678901234567890}]"#.to_string(),
+        r#"[{"type":"text","text":"a\nb"},"not a part"]"#.to_string(),
+        r#"[{"type":"text","text":"a\nb","extra":1}]"#.to_string(),
+        r#"[{"type":"text","text":42}]"#.to_string(),
+        r#"[{"type":"image","title":"Sunset","url":"https://example.com/a.png"}]"#.to_string(),
+        r#"[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]"#.to_string(),
+        r#"[{"type":"image","source":{"type":"base64","data":"AA==","title":"Sunset"}}]"#.to_string(),
+        r#"[]"#.to_string(),
+        r#"echo a\nb"#.to_string(),
+        r#"{"a": "b\nc"}"#.to_string(),
+        r#"[1, 2"#.to_string(),
+        format!("{}1{}", "[".repeat(150), "]".repeat(150)),
+        over_bytes,
+        over_structure,
+    ] {
+        assert_eq!(rendered(&s), s);
+    }
+}
+
+/// Numbers and ids in a tool result that is JSON text but not a list of content parts stay
+/// findable in Search exactly as on main, word for word.
+#[test]
+fn search_finds_number_words_in_plain_json_results() {
+    let a = archive();
+    let mut b = batch(2, 1, "p");
+    for (call, output) in [
+        ("c1", r#"[{"item":"tea","price":19.90}]"#),
+        ("c2", r#"[{"v":1.50}]"#),
+        ("c3", r#"[{"id":123456789012345678901234567890}]"#),
+    ] {
+        b.sessions[0].messages[1].blocks.push(ContentBlock::ToolResult {
+            call_id: call.into(),
+            output: serde_json::json!(output),
+            is_error: None,
+        });
+    }
+    a.import_batch(&b).unwrap();
+    for word in ["19.90", "1.50", "123456789012345678901234567890", "tea"] {
+        assert_eq!(hits(&a, word), 1, "{word}");
+    }
+}
+
 fn multiline_tool() -> ImportBatch {
     tool_batch("p")
 }

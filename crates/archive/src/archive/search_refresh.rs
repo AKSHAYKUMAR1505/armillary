@@ -1,5 +1,5 @@
-//! Repair the text of individual hits without replacing other hits or
-//! holding a writer while reading and decoding messages.
+//! Repair saved Cline copies one conversation at a time. Then refresh individual
+//! search hits without holding a writer while reading and decoding their messages.
 use super::{index_text, stored_session, writing, Archive, HAS_SEARCH_VERSION, SEARCH_TEXT_VERSION};
 use crate::{ArchiveError, ContentBlock, Message, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
@@ -103,7 +103,7 @@ impl Archive {
 
     fn refresh_step(
         &self,
-        worker: &mut Option<Connection>,
+        worker: &mut Option<(Connection, Vec<String>)>,
         cache: &mut MessageCache,
         after: i64,
         stopped: &mut impl FnMut() -> bool,
@@ -111,7 +111,7 @@ impl Archive {
         if self.imports.load(Ordering::SeqCst) != 0 {
             return Ok(Step::Retry);
         }
-        let Some(db) = worker else {
+        let Some((db, copies)) = worker else {
             let path = match self.conn.try_lock() {
                 Ok(guard) => guard.path().map(str::to_owned),
                 Err(TryLockError::WouldBlock) => return Ok(Step::Retry),
@@ -134,9 +134,32 @@ impl Archive {
                 }
                 tx.commit()?;
             }
-            *worker = Some(db);
+            // Old versions saved a second document for some continued Cline tasks. Their files
+            // need never change again, or even exist. Look for them off the launch and import paths.
+            db.pragma_update(None, "foreign_keys", true)?;
+            let copies = db.prepare(
+                "SELECT id FROM sessions WHERE agent_id='cline' AND native_id IS NULL AND title LIKE 'Saved copy of %'",
+            )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            *worker = Some((db, copies));
             return Ok(Step::Next(after));
         };
+        // One transaction per candidate. Recheck under the writer lock and keep the id on
+        // a busy retry. A stop or an import can intervene between any two conversations.
+        if let Some(id) = copies.last() {
+            let tx = writing(db)?;
+            let joined = stored_session(&tx, id).and_then(|copy| match copy {
+                Some(copy) if copy.id == *id => super::join_saved_copy(&tx, &copy),
+                _ => Ok(false),
+            });
+            match joined {
+                Ok(true) => tx.commit()?,
+                Err(err @ ArchiveError::Sqlite(_)) => return Err(err),
+                // An unreadable or uncertain copy stays. Dropping the transaction rolls it back.
+                _ => {}
+            }
+            copies.pop();
+            return Ok(Step::Next(after));
+        }
         let version = data_version(db)?;
         let page = prepare_page(db, after, version, cache, stopped)?;
         if page.last == after || stopped() {
