@@ -91,3 +91,68 @@ fn broken_kilo_part_cannot_replace_a_complete_snapshot() {
     assert_eq!(batches[0].read_status, ReadStatus::Failed);
     assert!(batches[0].sessions.is_empty());
 }
+
+/// SWE review fixture: interleaved durable rows (compaction, shell) keep their
+/// causal place in the merged transcript instead of landing behind it.
+#[test]
+fn interleaved_projection_rows_keep_causal_order() {
+    let root = tempfile::tempdir().unwrap();
+    let db = database(root.path());
+    // Session ses_a has V1 messages msg_a/msg_b and V2 rows at seq 1,2,5,6
+    // matching them, plus a compaction at seq 3 and a shell at seq 4 that
+    // exist only in session_message.
+    db.execute_batch(r#"
+        INSERT INTO session_message VALUES ('msg_a','ses_a','user',1,1796126400000,1796126400000,
+            '{"time":{"created":1796126400000},"text":"First","files":[],"agents":[]}');
+        INSERT INTO session_message VALUES ('msg_b','ses_a','assistant',2,1796126401000,1796126401000,
+            '{"time":{"created":1796126401000},"content":[{"type":"text","text":"Second"}]}');
+        INSERT INTO session_message VALUES ('msg_compact','ses_a','compaction',3,1796126402000,1796126402000,
+            '{"time":{"created":1796126402000},"reason":"manual","summary":"Summary so far"}');
+        INSERT INTO session_message VALUES ('msg_shell','ses_a','shell',4,1796126403000,1796126403000,
+            '{"time":{"created":1796126403000,"completed":1796126404000},"callID":"sh_1","command":"pwd","output":"/work"}');
+        INSERT INTO session_message VALUES ('msg_c','ses_a','user',5,1796126405000,1796126405000,
+            '{"time":{"created":1796126405000},"text":"Third","files":[],"agents":[]}');
+        INSERT INTO session_message VALUES ('msg_d','ses_a','assistant',6,1796126406000,1796126406000,
+            '{"time":{"created":1796126406000},"content":[{"type":"text","text":"Fourth"}]}');
+    "#).unwrap();
+    // V1 counterparts for msg_a and msg_b (same IDs, so the merge matches them).
+    db.execute_batch(r#"
+        INSERT INTO message VALUES ('msg_c','ses_a',1796126405000,1796126405000,'{"role":"user"}');
+        INSERT INTO part VALUES ('prt_c','msg_c','ses_a',1796126405000,1796126405000,'{"type":"text","text":"Third"}');
+        INSERT INTO message VALUES ('msg_d','ses_a',1796126406000,1796126406000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('prt_d','msg_d','ses_a',1796126406000,1796126406000,'{"type":"text","text":"Fourth"}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_a")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| {
+        match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }
+    }).collect();
+    // Causal order: First, Second, Summary so far, Third, Fourth.
+    // The shell row produces a ToolCall/ToolResult, not a Text block.
+    assert!(texts.contains(&"First"), "First missing: {:?}", texts);
+    assert!(texts.contains(&"Second"), "Second missing: {:?}", texts);
+    assert!(texts.contains(&"Summary so far"), "Summary missing: {:?}", texts);
+    assert!(texts.contains(&"Third"), "Third missing: {:?}", texts);
+    assert!(texts.contains(&"Fourth"), "Fourth missing: {:?}", texts);
+    // The summary must come before Third, not after Fourth.
+    let summary_pos = texts.iter().position(|t| *t == "Summary so far").unwrap();
+    let third_pos = texts.iter().position(|t| *t == "Third").unwrap();
+    let fourth_pos = texts.iter().position(|t| *t == "Fourth").unwrap();
+    assert!(summary_pos < third_pos, "Summary at {} should be before Third at {}", summary_pos, third_pos);
+    assert!(third_pos < fourth_pos, "Third at {} should be before Fourth at {}", third_pos, fourth_pos);
+    // The shell tool call must also appear before Third.
+    let shell_pos = ses.messages.iter().position(|m| {
+        m.blocks.iter().any(|b| matches!(b, ContentBlock::ToolCall { name, .. } if name == "shell"))
+    });
+    assert!(shell_pos.is_some(), "shell tool call missing");
+    let shell_msg_pos = shell_pos.unwrap();
+    let third_msg_pos = ses.messages.iter().position(|m| {
+        m.blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "Third"))
+    }).unwrap();
+    assert!(shell_msg_pos < third_msg_pos, "shell at msg {} should be before Third at msg {}", shell_msg_pos, third_msg_pos);
+}
