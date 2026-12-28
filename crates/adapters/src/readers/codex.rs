@@ -72,11 +72,13 @@ pub(crate) fn with_history(
         }
         // Collect every copy of the parent rollout, best first: the sessions
         // tree before archived_sessions, a plain file before its .zst sibling.
+        // Shadowed copies are still candidates here: the plain file may be
+        // corrupt while its compressed sibling is readable.
         let mut candidates: Vec<(&PathBuf, &str)> = files
             .iter()
             .filter_map(|file| {
                 let (thread, rollout) = rollout(file)?;
-                (rollout == id && !shadowed("codex-cli", file)).then_some((file, thread))
+                (rollout == id).then_some((file, thread))
             })
             .collect();
         candidates.sort_by_key(|(file, _)| {
