@@ -291,6 +291,12 @@
           "markdownDescription": "Enables the messages_page command without any pre-configured scope."
         },
         {
+          "description": "Enables the projects_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-projects-list",
+          "markdownDescription": "Enables the projects_list command without any pre-configured scope."
+        },
+        {
           "description": "Enables the pty_close command without any pre-configured scope.",
           "type": "string",
           "const": "allow-pty-close",
@@ -457,6 +463,12 @@
           "type": "string",
           "const": "deny-messages-page",
           "markdownDescription": "Denies the messages_page command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the projects_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-projects-list",
+          "markdownDescription": "Denies the projects_list command without any pre-configured scope."
         },
         {
           "description": "Denies the pty_close command without any pre-configured scope.",

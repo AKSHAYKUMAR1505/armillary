@@ -54,6 +54,7 @@ fn main() {
             pty::pty_close,
             archive_api::import_now,
             archive_api::sessions_query,
+            archive_api::projects_list,
             archive_api::session_get,
             archive_api::messages_page,
             archive_api::search,
