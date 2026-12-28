@@ -2260,7 +2260,7 @@ fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
          UNION ALL SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2
          UNION ALL SELECT 1 FROM messages WHERE session_id=?1 AND (source_key<>?2 OR source_generation<>?3 OR restored=1)
          UNION ALL SELECT 1 FROM live WHERE session_id=?1",
-    )?.exists(params![copy.id, copy.provenance.key(), copy.provenance.generation, serde_json::to_string(&copy.provenance)?])?;
+    )?.exists(params![copy.id, copy.provenance.key(), copy.provenance.generation as i64, serde_json::to_string(&copy.provenance)?])?;
     // A recovered tail from another file does not prove that the session itself has the task.
     if shared || tx.prepare_cached(
         "SELECT 1 FROM messages m JOIN sessions s ON s.id=m.session_id JOIN sources f USING(source_key)
