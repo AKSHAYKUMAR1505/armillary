@@ -654,3 +654,221 @@ fn session_with_fewer_messages_wins() {
     scan(&d, dir3.path(), "cline");
     check_one_conv(&d, "steps-session-first", &c);
 }
+
+// The session writer can give the migrated messages the time of the continuation.
+// Give the old task four distinct UI times so a shifted or missing time is visible.
+const FIRST: i64 = 1_791_800_000_000;
+const RESUMED: i64 = FIRST + 100_000;
+
+fn continued(root: &Path, c: &Conv, counts: Option<(u64, u64)>) {
+    write_task(root, c);
+    let times: Vec<_> = (0..4).map(|i| serde_json::json!({"ts": FIRST + i * 1000})).collect();
+    write(root, &format!("tasks/{}/ui_messages.json", c.id), &serde_json::to_string(&times).unwrap());
+    let mut body: serde_json::Value = serde_json::from_str(&c.session_messages).unwrap();
+    let messages = body["messages"].as_array_mut().unwrap();
+    for m in &mut *messages {
+        m["ts"] = RESUMED.into();
+    }
+    if let Some((input, output)) = counts {
+        messages.last_mut().unwrap()["metrics"] = serde_json::json!({"inputTokens": input, "outputTokens": output});
+    }
+    write(root, &format!("sessions/{0}/{0}.json", c.id), &serde_json::json!({
+        "session_id": c.id, "started_at": RESUMED, "prompt": c.words[0]
+    }).to_string());
+    write(root, &format!("sessions/{0}/{0}.messages.json", c.id), &body.to_string());
+}
+
+// As 0.1.8 stored the task when the session was imported first. The usage event
+// still names the original session. Only the document and message ids changed.
+fn saved_copy(mut b: ImportBatch) -> ImportBatch {
+    let n = &mut b.sessions[0];
+    let s = &mut n.session;
+    s.id = normalized_session_id(&b.source.store.id, None, &b.source.source_path);
+    s.native_id = None;
+    s.title = Some(format!("Saved copy of {}", s.title.as_deref().unwrap_or(&b.source.source_path)));
+    for m in &mut n.messages {
+        m.session_id.clone_from(&s.id);
+        m.id = normalized_message_id(&s.id, m.native_id.as_deref(), &b.source.key(), b.source.generation, m.seq);
+    }
+    b
+}
+
+fn doubled(db: &Path, root: &Path) {
+    let a = Archive::open(db).unwrap();
+    a.register_agent(&agent("cline")).unwrap();
+    for b in read(root, "cline") {
+        let b = if b.source.source_path.starts_with("tasks/") { saved_copy(b) } else { b };
+        assert!(a.import_batch(&b).unwrap().applied);
+    }
+}
+
+fn check_details(a: &Archive, c: &Conv, counts: (u64, u64)) -> (Session, Vec<Message>) {
+    let id = &a.search(c.words[0], &Default::default()).unwrap()[0].session_id;
+    let s = a.get_session(id).unwrap().unwrap();
+    assert_eq!(s.started_at, Some(FIRST));
+    assert_eq!((s.usage.input_tokens, s.usage.output_tokens), (Some(counts.0), Some(counts.1)));
+    let messages = a.session_messages(id).unwrap();
+    let mut times = vec![FIRST, FIRST + 1000, FIRST + 2000, FIRST + 2000];
+    if c.id == "conv-d" {
+        times.push(FIRST + 2000);
+    }
+    times.extend([FIRST + 3000, RESUMED, RESUMED, RESUMED]);
+    for (m, at) in messages.iter().zip(times) {
+        assert_eq!(m.at, Some(at), "{} message {}", c.id, m.seq);
+    }
+    for word in c.words {
+        let found = a.search(word, &Default::default()).unwrap();
+        assert_eq!(found.len(), 1, "{word}");
+        let m = messages.iter().find(|m| m.id == found[0].message_id).unwrap();
+        assert_eq!(found[0].at, m.at, "{word}");
+    }
+    (s, messages)
+}
+
+#[test]
+fn old_copies_heal_without_an_import_and_stay_healed() {
+    for gone in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archive.db");
+        let root = dir.path().join("cline");
+        let all = convs();
+        for c in &all {
+            continued(&root, c, Some((10, 5)));
+        }
+        doubled(&db, &root);
+        if gone {
+            fs::remove_dir_all(&root).unwrap();
+        }
+        let a = Archive::open(&db).unwrap();
+        let before = a.stats().unwrap();
+        assert_eq!((before.sessions, before.messages), (8, 49));
+        // Stop between two transactions. The completed task is whole, the others untouched.
+        a.refresh_search(|| a.stats().unwrap().sessions < 8).unwrap();
+        let midway = a.stats().unwrap();
+        assert_eq!((midway.sessions, midway.messages), (7, 45));
+        drop(a);
+        let a = Archive::open(&db).unwrap();
+        a.refresh_search(|| false).unwrap();
+        assert_eq!(a.stats().unwrap().messages, 33);
+        check_one_document(&a, "healed", &all);
+        let details = |a: &Archive| all.iter().map(|c| check_details(a, c, (120, 30))).collect::<Vec<_>>();
+        let expected = (a.stats().unwrap(), details(&a));
+        drop(a);
+        let a = Archive::open(&db).unwrap();
+        for _ in 0..2 {
+            if !gone {
+                scan(&a, &root, "cline");
+            }
+            a.refresh_search(|| false).unwrap();
+            assert_eq!((a.stats().unwrap(), details(&a)), expected);
+            assert!(a.recent_diagnostics(10).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn task_times_and_running_totals_survive_in_either_order() {
+    let c = convs().remove(0);
+    for counts in [None, Some((10, 5)), Some((200, 60))] {
+        for task_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let a = Archive::in_memory().unwrap();
+            continued(root, &c, counts);
+            if task_first {
+                a.register_agent(&agent("cline")).unwrap();
+                let task = read(root, "cline").into_iter().find(|b| b.source.source_path.starts_with("tasks/")).unwrap();
+                a.import_batch(&task).unwrap();
+            }
+            let expected = counts.unwrap_or_default().max((120, 30));
+            scan(&a, root, "cline");
+            let before = check_details(&a, &c, expected);
+            scan(&a, root, "cline");
+            assert_eq!(check_details(&a, &c, expected), before);
+            fs::remove_dir_all(root.join("tasks")).unwrap();
+            let path = root.join("sessions/conv-a/conv-a.messages.json");
+            let mut body: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            body["messages"].as_array_mut().unwrap().push(serde_json::json!({
+                "role":"user", "content":"followuplater", "ts":RESUMED + 1000
+            }));
+            fs::write(&path, body.to_string()).unwrap();
+            for _ in 0..2 {
+                scan(&a, root, "cline");
+                assert_eq!(hits(&a, "followuplater"), 1);
+                assert_eq!(&check_details(&a, &c, expected).1[..8], &before.1);
+            }
+        }
+    }
+}
+
+#[test]
+fn uncertain_saved_copies_stay_even_when_the_titles_match() {
+    let c = convs().remove(0);
+    for case in ["word", "other", "overridden", "unknown", "backup", "roo-code", "counts"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archive.db");
+        let root = dir.path().join("cline");
+        continued(&root, &c, Some(if case == "counts" { (200, 5) } else { (10, 5) }));
+        let meta = "tasks/conv-a/task_metadata.json";
+        match case {
+            "word" => write(&root, "tasks/conv-a/api_conversation_history.json", &c.task_api.replace("broken", "different")),
+            "other" => {
+                write(&root, meta, r#"{"taskId":"other","task":"alfaone","tokensIn":120}"#);
+                fs::rename(root.join("tasks/conv-a"), root.join("tasks/other")).unwrap();
+            }
+            "overridden" => write(&root, meta, r#"{"taskId":"other","task":"alfaone","tokensIn":120}"#),
+            "unknown" => write(&root, meta, r#"{"task":"alfaone"}"#),
+            _ => {}
+        }
+        let a = Archive::open(&db).unwrap();
+        a.register_agent(&agent("cline")).unwrap();
+        a.register_agent(&agent("roo-code")).unwrap();
+        for mut b in read(&root, "cline") {
+            if b.source.source_path.starts_with("tasks/") {
+                if case == "backup" {
+                    b.source.source_path = b.source.source_path.replace("tasks/", "tasks-backup/");
+                }
+                if case == "roo-code" {
+                    b.source.adapter_id = case.into();
+                    b.sessions[0].session.agent_id = case.into();
+                }
+                b.sessions[0].session.provenance = b.source.clone();
+                b = saved_copy(b);
+            }
+            assert!(a.import_batch(&b).unwrap().applied);
+        }
+        let before = a.sessions_query(&Default::default()).unwrap();
+        a.refresh_search(|| false).unwrap();
+        assert_eq!(a.sessions_query(&Default::default()).unwrap(), before, "{case}");
+        assert_eq!(hits(&a, "alfaone"), 2, "{case}");
+        assert_eq!(hits(&a, "different"), usize::from(case == "word"));
+    }
+}
+
+#[test]
+fn an_interrupted_repair_leaves_both_documents_intact() {
+    let c = convs().remove(0);
+    for write in ["INSERT ON earlier_usage", "UPDATE ON messages", "INSERT ON source_sessions",
+                  "UPDATE ON sessions", "DELETE ON search_rows", "INSERT ON search_rows",
+                  "DELETE ON messages", "DELETE ON source_sessions", "DELETE ON sessions"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archive.db");
+        let root = dir.path().join("cline");
+        continued(&root, &c, None);
+        doubled(&db, &root);
+        let a = Archive::open(&db).unwrap();
+        let snapshot = || {
+            let docs = a.sessions_query(&Default::default()).unwrap().items;
+            let rows: Vec<_> = docs.iter().map(|s| a.session_messages(&s.id).unwrap()).collect();
+            (a.stats().unwrap(), docs, rows, a.search("alfaone", &Default::default()).unwrap())
+        };
+        let before = snapshot();
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        sql.execute_batch(&format!("CREATE TRIGGER interrupted AFTER {write} BEGIN SELECT RAISE(ABORT,'interrupted'); END")).unwrap();
+        assert!(a.refresh_search(|| false).unwrap_err().to_string().contains("interrupted"), "{write}");
+        assert_eq!(snapshot(), before, "{write}");
+        sql.execute_batch("DROP TRIGGER interrupted").unwrap();
+        a.refresh_search(|| false).unwrap();
+        check_details(&a, &c, (120, 30));
+    }
+}

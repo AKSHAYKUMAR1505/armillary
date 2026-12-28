@@ -153,7 +153,7 @@ fn an_old_cline_task_that_was_continued_is_not_a_conflicting_copy() {
     fs::write(dir.path().join("tasks/s/api_conversation_history.json"), messages("whole").to_string()).unwrap();
     let a = Archive::in_memory().unwrap();
     a.register_agent(&agent("cline")).unwrap();
-    assert_eq!(import_all(&a, "cline", dir.path()).len(), 1);
+    assert_eq!(import_all(&a, "cline", dir.path()).len(), 2);
     assert_eq!(a.stats().unwrap().sessions, 1);
 }
 

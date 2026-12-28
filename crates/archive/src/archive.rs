@@ -230,14 +230,6 @@ impl Archive {
             }
             tx.commit()?;
         }
-        let copies = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='copies_to_check'";
-        if !conn.prepare(copies)?.exists([])? {
-            let tx = writing(&mut conn)?;
-            if !tx.prepare(copies)?.exists([])? {
-                tx.execute_batch(schema::COPIES_TO_CHECK)?;
-            }
-            tx.commit()?;
-        }
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
@@ -281,7 +273,6 @@ impl Archive {
         Ok(out)
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
-        while self.check_next_copy()? {}
         let key = batch.source.key();
         let mut conn = self.conn.lock().unwrap();
         let tx = writing(&mut conn)?;
@@ -334,31 +325,6 @@ impl Archive {
             tx.commit()?;
         }
         result
-    }
-    /// Looks at one of the saved copies that an earlier version left beside a continued Cline task, in a transaction
-    /// of its own. Each is looked at once. False when none waits.
-    fn check_next_copy(&self) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
-        let next = "SELECT session_id FROM copies_to_check LIMIT 1";
-        if !conn.prepare_cached(next)?.exists([])? {
-            return Ok(false);
-        }
-        let tx = writing(&mut conn)?;
-        // Another copy of the app can have been faster.
-        let Some(id) = tx.one(next, [], |r| r.get::<_, String>(0)).optional()? else {
-            return Ok(false);
-        };
-        tx.execute_batch("SAVEPOINT saved_copy")?;
-        let looked = stored_session(&tx, &id).and_then(|copy| copy.map_or(Ok(false), |copy| join_saved_copy(&tx, &copy)));
-        match looked {
-            Ok(_) => {}
-            Err(e @ ArchiveError::Sqlite(_)) => return Err(e),
-            // A copy that cannot be read stays as it is, and does not stop the import.
-            Err(_) => tx.execute_batch("ROLLBACK TO saved_copy")?,
-        }
-        tx.run("DELETE FROM copies_to_check WHERE session_id=?1", params![id])?;
-        tx.commit()?;
-        Ok(true)
     }
     fn apply_batch(
         tx: &Transaction<'_>,
@@ -633,7 +599,11 @@ impl Archive {
                         read_others_again(tx, &key, &session.id)?;
                     }
                     tx.run("DELETE FROM messages WHERE session_id=?1", params![session.id])?;
+                    let start = session.started_at;
                     keep_earlier(previous, &mut session);
+                    if session.transcript_priority() == 2 {
+                        session.started_at = session.started_at.into_iter().chain(start).min();
+                    }
                 } else if carried_on.contains(&session.id) {
                     // The new file has the messages, but not always the counts: Codex writes them as records of
                     // their own, and a backup can end before the last one. After an importer change the kept
@@ -2169,20 +2139,27 @@ fn with_task_times(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<I
     {
         return Ok(None);
     }
-    let mut messages = now.messages.clone();
-    if take_times(&load_messages(tx, &stored.id)?, &mut messages, start).is_empty() {
+    let old = load_messages(tx, &stored.id)?;
+    if is_cline_task(&stored) && !cline_session_continues_task(&old, &now.messages) {
         return Ok(None);
     }
     let mut dated = batch.clone();
-    dated.sessions[0].messages = messages;
-    dated.sessions[0].session.started_at = stored.started_at.or(start);
+    if take_times(&old, &mut dated.sessions[0].messages, start).is_empty() {
+        return Ok(None);
+    }
+    if stored.started_at < start || start.is_none() {
+        dated.sessions[0].session.started_at = stored.started_at.or(start);
+    }
     Ok(Some(dated))
 }
 /// Joins a task with the stored session that continues it. The session has every word already. What only the task
 /// has goes to it: the times of its messages, its start, its tokens, and details the session does not name. False
 /// when the session does not have every word, or when the tokens of the two cannot be compared. Then nothing changes.
 fn take_in_task(tx: &Transaction<'_>, id: &str, mut task: Session, words: &[Message]) -> Result<bool> {
-    let Some(mut session) = stored_session(tx, id)?.filter(|s| s.transcript_priority() == 2) else {
+    let Some(mut session) = stored_session(tx, id)?.filter(|s| {
+        s.transcript_priority() == 2 && s.agent_id == "cline" && s.id == id
+            && s.provenance.store == task.provenance.store && s.native_id == task.native_id
+    }) else {
         return Ok(false);
     };
     let mut messages = load_messages(tx, id)?;
@@ -2216,8 +2193,11 @@ fn take_in_task(tx: &Transaction<'_>, id: &str, mut task: Session, words: &[Mess
     }
     // From here on the task is another file of this session. It is read again when the session loses words.
     tx.run("INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)", params![key, id])?;
+    let start = session.started_at;
     keep_earlier(task, &mut session);
-    finish_session(tx, &mut session)?;
+    session.started_at = session.started_at.into_iter().chain(start).min();
+    write_session(tx, &session)?;
+    index_session(tx, &session, &messages)?;
     Ok(true)
 }
 /// The saved copy of the task with the id of this session, if there is one.
@@ -2243,15 +2223,26 @@ fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
     task.native_id = Some(folder.to_owned());
     let Some(title) = copy.title.as_deref().and_then(|t| t.strip_prefix("Saved copy of ")) else { return Ok(false) };
     task.title = (title != path).then(|| title.to_owned());
-    if copy.native_id.is_some() || copy.id != copy_id(copy) || !is_cline_task(&task) || task.transcript_priority() != 1 {
+    if copy.agent_id != "cline" || copy.native_id.is_some() || copy.id != copy_id(copy)
+        || !is_cline_task(&task) || task.transcript_priority() != 1
+    {
+        return Ok(false);
+    }
+    let id = stable_session_id(&copy.provenance.store.id, folder);
+    // task_metadata.json can override the folder's id. A saved copy has no native id any more,
+    // but the reader named its count with the original one. Without that evidence leave it alone.
+    // When the API or UI file was primary, the reader always used the folder name.
+    if path.ends_with("/task_metadata.json") && !matches!(&copy.usage.observations[..],
+        [o] if o.event_id == stable_id("usage-summary", &[&id]) && o.semantics == UsageSemantics::Cumulative)
+    {
         return Ok(false);
     }
     let shared = tx.prepare_cached(
-        "SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2
-         UNION ALL SELECT 1 FROM messages WHERE session_id=?1 AND source_key<>?2
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key=?2)
+         UNION ALL SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2
+         UNION ALL SELECT 1 FROM messages WHERE session_id=?1 AND (source_key<>?2 OR source_generation<>?3 OR restored=1)
          UNION ALL SELECT 1 FROM live WHERE session_id=?1",
-    )?.exists(params![copy.id, copy.provenance.key()])?;
-    let id = stable_session_id(&copy.provenance.store.id, folder);
+    )?.exists(params![copy.id, copy.provenance.key(), copy.provenance.generation])?;
     if shared || !take_in_task(tx, &id, task, &load_messages(tx, &copy.id)?)? {
         return Ok(false);
     }
