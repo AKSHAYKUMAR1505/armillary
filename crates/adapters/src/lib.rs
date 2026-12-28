@@ -20,3 +20,4 @@ pub use engine::AdapterEngine;
 pub use env::{Environment, FileSystem, MockEnvironment, MockFileSystem, TargetOs};
 pub use harness::GoldenHarness;
 pub use model::*;
+pub use readers::codex::keeps_rollouts;

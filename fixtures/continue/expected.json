@@ -14,7 +14,7 @@
         },
         "source_id": "continue-history",
         "adapter_id": "continue",
-        "adapter_version": "1.0.0",
+        "adapter_version": "1.1.0",
         "source_path": "sessions/6c7a8b9c-0123-4567-89ab-cdef01234567.json",
         "file_identity": "synthetic:sessions/6c7a8b9c-0123-4567-89ab-cdef01234567.json",
         "generation": 1,

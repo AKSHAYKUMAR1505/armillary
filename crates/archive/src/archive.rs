@@ -454,6 +454,18 @@ impl Archive {
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
         }
+        // Turns that this file says were taken back do not stay in the conversation. The rules below then
+        // compare what is left. A refused file has moved nothing.
+        tx.execute_batch("SAVEPOINT apart")?;
+        let refuse = |id: &str, seq: u32| {
+            tx.execute_batch("ROLLBACK TO apart")?;
+            conflicting_sequence(tx, &batch.source, id, seq)
+        };
+        let set_apart = if replay || !matches!(batch.mode, ImportMode::Snapshot) {
+            BTreeSet::new()
+        } else {
+            set_taken_back_apart(tx, &key, &batch.sessions)?
+        };
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
         // or copied. The file that has more of the session is the one it is kept from.
         let mut held_elsewhere = HashMap::new();
@@ -463,9 +475,17 @@ impl Archive {
         let mut restore = HashMap::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
+                if has_only_what_was_taken_back(tx, &key, normalized, &batch.sessions)? {
+                    held_elsewhere.insert(normalized.session.id.clone(), vec![]);
+                    continue;
+                }
                 match against_other_file(tx, &key, normalized, replay)? {
                     Some(OtherFile::Conflict(seq)) => {
-                        return conflicting_sequence(tx, &batch.source, &normalized.session.id, seq);
+                        return refuse(&normalized.session.id, seq);
+                    }
+                    // This file knows more of the session, although it is not longer.
+                    Some(OtherFile::HasAll { .. }) if set_apart.contains(&normalized.session.id) => {
+                        moved_here.insert(normalized.session.id.clone());
                     }
                     Some(OtherFile::Restore { common }) => {
                         restore.insert(normalized.session.id.clone(), common);
@@ -532,7 +552,7 @@ impl Archive {
                     {
                         continue;
                     }
-                    return conflicting_sequence(tx, &batch.source, &normalized.session.id, message.seq);
+                    return refuse(&normalized.session.id, message.seq);
                 }
             }
         }
@@ -543,6 +563,7 @@ impl Archive {
         }
         if !replay && matches!(batch.mode, ImportMode::Snapshot) {
             drop_fork_under_another_id(tx, &key, batch)?;
+            take_out_started_thread(tx, batch)?;
         }
         if !replay {
             tx.run("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
@@ -1307,8 +1328,9 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
 }
 // Older builds name all three columns on insert. Leave the archive schema version alone:
 // their writes get NULL. Version 1 still escaped string-encoded function arguments.
-// Version 2 could include NULs, which truncate parts of FTS5 snippets.
-const SEARCH_TEXT_VERSION: i64 = 3;
+// Version 2 could include NULs, which truncate parts of FTS5 snippets. Version 3 wrote numbers in
+// string-encoded function arguments in another way than the agent did.
+const SEARCH_TEXT_VERSION: i64 = 4;
 const HAS_SEARCH_VERSION: &str =
     "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
 
@@ -1626,7 +1648,8 @@ fn keep_earlier(previous: Session, session: &mut Session) {
 /// Whether a file that took the place of an earlier one (a new generation) goes on where that one was: it
 /// still holds every message accepted from it, unchanged and at its place, and only the ids differ. Those
 /// of messages without a native id name the generation, so they change whenever a file is replaced: by an
-/// agent that saves a new file and renames it, or by a copy that a backup brought back.
+/// agent that saves a new file and renames it, or by a copy that a backup brought back. A call can have got
+/// its answer since, or a reader that knows more finds it now.
 fn renumbered_only(
     tx: &Transaction<'_>,
     key: &str,
@@ -1646,7 +1669,7 @@ fn renumbered_only(
         };
         renumbered |= old.id != now.id;
         old.id.clone_from(&now.id);
-        if !Accepted::new(&old).is(|old| old == *now) {
+        if !Accepted::new(&old).is(|old| old == *now || adds_answers(old, now)) {
             return Ok(false);
         }
     }
@@ -1866,6 +1889,68 @@ fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBat
     }
     Ok(())
 }
+/// Up to 0.1.8 a thread that Open Interpreter started was stored under the id of the thread that a session began
+/// with, together with it if no two of their messages had the same number. What was stored there from this very
+/// file goes, if this reading has every message of it at the same place. The file is known by its name, because
+/// it can have been archived or compressed since. The other thread keeps its own messages and tokens.
+fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<()> {
+    let [now] = &batch.sessions[..] else { return Ok(()) };
+    if batch.source.adapter_id != "open-interpreter" {
+        return Ok(());
+    }
+    let name = batch.source.source_path.rsplit('/').next().unwrap_or_default();
+    let mut held = tx.prepare(
+        "SELECT o.session_id,s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+         WHERE s.store_id=?1 AND o.session_id<>?2 AND substr('/'||s.source_path,-length(?3)-1)='/'||?3",
+    )?;
+    let held: Vec<(String, String)> = held
+        .query_map(params![batch.source.store.id, now.session.id, name.trim_end_matches(".zst")], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let places: HashMap<_, _> = now.messages.iter().map(|m| (m.seq, m)).collect();
+    for (id, file) in held {
+        let file: SourceProvenance = serde_json::from_str(&file)?;
+        let key = file.key();
+        let mut stored = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq")?;
+        let mut stored: Vec<Message> = decode_rows(&mut stored, params![id, key])?;
+        let is_here = |old: &mut Message| {
+            old.session_id.clone_from(&now.session.id);
+            places.get(&old.seq).is_some_and(|m| Accepted::new(old).is(|old| same_message(old, m) || adds_answers(old, m)))
+        };
+        if stored.is_empty() || !stored.iter_mut().all(is_here) {
+            continue;
+        }
+        tx.run("DELETE FROM messages WHERE session_id=?1 AND source_key=?2", params![id, key])?;
+        tx.run("DELETE FROM source_sessions WHERE session_id=?1 AND source_key=?2", params![id, key])?;
+        let left = load_messages(tx, &id)?;
+        let Some(mut other) = stored_session(tx, &id)?.filter(|_| !left.is_empty()) else {
+            drop_session(tx, &id)?;
+            continue;
+        };
+        // That version named a count after the file and the number of the record.
+        let of_file: BTreeSet<_> = (1..=file.checkpoint.records as u32)
+            .map(|n| normalized_usage_id(&id, None, &key, file.generation, n))
+            .collect();
+        other.usage.observations.retain(|o| !of_file.contains(&o.event_id));
+        other.usage = Usage::from_observations(other.usage.observations).map_err(ArchiveError::Invalid)?;
+        if other.provenance.key() == key {
+            // The file that is named after the thread, if there is one.
+            let own: String = tx.one(
+                "SELECT s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+                 WHERE o.session_id=?1 ORDER BY instr(s.source_path,?2)=0,s.source_path LIMIT 1",
+                params![id, other.native_id],
+                |r| r.get(0),
+            )?;
+            other.provenance = serde_json::from_str(&own)?;
+            other.started_at = left.iter().filter_map(|m| m.at).min();
+        }
+        if let Some(mut earlier) = EarlierUsage::load(tx, &key, &id)? {
+            earlier.observations.retain(|o| !of_file.contains(&o.event_id));
+            earlier.save(tx, &other.provenance.key(), &id)?;
+        }
+        finish_session(tx, &mut other)?;
+    }
+    Ok(())
+}
 fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
     clear_index(tx, id)?;
     tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
@@ -1960,6 +2045,13 @@ fn against_other_file(
     let branches = keeps_branches(&normalized.session.provenance);
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
+        // One of the two can have been read, or written, before the tools it called had answered.
+        if !recovering && has_answers_too(&normalized.messages, &accepted) {
+            return Ok(Some(OtherFile::HasLess));
+        }
+        if !recovering && has_answers_too(&accepted, &normalized.messages) {
+            return Ok(Some(OtherFile::HasAll { cleaned: vec![] }));
+        }
         // A backup made while the last reply was being written has nothing of its own.
         if branches && holds_words(&accepted, &normalized.messages) {
             return Ok(Some(OtherFile::HasAll { cleaned: vec![] }));
@@ -2063,6 +2155,85 @@ fn loses_words(tx: &Transaction<'_>, id: &str, new: &NormalizedSession) -> Resul
 /// Whether `all` starts with every message of `part`, whose last reply can still have been growing.
 fn holds_words(all: &[Message], part: &[Message]) -> bool {
     part.len() <= all.len() && session_continues_task(part, all)
+}
+
+/// Tells whether a message of one reading of a session is in `list`, another reading or what was taken back in it.
+/// Without an id of its own it has to be at the same place. That is looked up first, because a message can be long.
+fn is_in(list: &[Message]) -> impl Fn(&Message) -> bool + '_ {
+    let ids: BTreeSet<_> = list.iter().filter_map(|m| m.native_id.as_deref()).collect();
+    let places: HashMap<_, _> = list.iter().filter(|m| m.native_id.is_none()).map(|m| (m.seq, m)).collect();
+    let plain = |m: &Message| {
+        let mut m = without_ids(m);
+        m.session_id.clear();
+        m
+    };
+    move |m| match m.native_id.as_deref() {
+        Some(id) => ids.contains(id),
+        None => places.get(&m.seq).is_some_and(|other| {
+            let other = plain(other);
+            Accepted::new(m).is(|m| plain(m) == other)
+        }),
+    }
+}
+/// Moves the messages that a file says were taken back out of the conversation, together with their tokens.
+/// They come back below in the session for them. When another file has the conversation, only if nothing else
+/// differs. Gives the conversations that changed.
+fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedSession]) -> Result<BTreeSet<String>> {
+    let mut changed = BTreeSet::new();
+    for back in sessions {
+        let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
+        let id = &now.session.id;
+        let Some(mut stored) = stored_session(tx, id)? else { continue };
+        let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?.into_iter().partition(is_in(&back.messages));
+        let covers = || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();
+        if gone.is_empty() || (stored.provenance.key() != key && !covers()) {
+            continue;
+        }
+        for m in &gone {
+            tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
+        }
+        let without = |all: &[UsageObservation]| {
+            let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
+            let mut taken: Vec<_> = back.session.usage.observations.iter().map(count).collect();
+            let mut all = all.to_vec();
+            all.retain(|o| taken.iter().position(|c| *c == count(o)).map(|i| taken.swap_remove(i)).is_none());
+            all
+        };
+        if let Some(mut earlier) = EarlierUsage::load(tx, key, id)? {
+            earlier.observations = without(&earlier.observations);
+            earlier.save(tx, key, id)?;
+        }
+        stored.usage = Usage::from_observations(without(&stored.usage.observations)).map_err(ArchiveError::Invalid)?;
+        write_session(tx, &stored)?;
+        changed.insert(id.clone());
+    }
+    Ok(changed)
+}
+fn is_taken_back_in(back: &Session, conversation: &Session) -> bool {
+    conversation.native_id.is_some()
+        && back.native_parent_id == conversation.native_id
+        && back.native_id == conversation.native_id.as_deref().map(taken_back_id)
+}
+/// Whether this is an older copy of a conversation: all it has beyond the other file was taken back there since.
+fn has_only_what_was_taken_back(
+    tx: &Transaction<'_>,
+    key: &str,
+    copy: &NormalizedSession,
+    sessions: &[NormalizedSession],
+) -> Result<bool> {
+    let session = &copy.session;
+    let Some(native_id) = &session.native_id else { return Ok(false) };
+    if sessions.iter().any(|n| is_taken_back_in(&n.session, session)) {
+        return Ok(false);
+    }
+    let back = load_messages(tx, &stable_session_id(&session.provenance.store.id, &taken_back_id(native_id)))?;
+    if back.is_empty() || stored_session(tx, &session.id)?.is_none_or(|s| s.provenance.key() == key) {
+        return Ok(false);
+    }
+    let taken_back = is_in(&back);
+    let left: Vec<_> = copy.messages.iter().filter(|m| !taken_back(m)).cloned().collect();
+    let accepted = load_messages(tx, &session.id)?;
+    Ok(left.len() < copy.messages.len() && left.len() <= accepted.len() && same_start(&accepted, &left).is_ok())
 }
 
 /// Keep the old branch as a document identified by its original file. Its
@@ -2317,6 +2488,42 @@ fn same_start(accepted: &[Message], now: &[Message]) -> std::result::Result<Vec<
         cleaned.extend(stored.cleaned().cloned());
     }
     Ok(cleaned)
+}
+/// Whether `all` has every message of `part` at its place, and what it has more up to there are only calls and
+/// answers of tools: an earlier version of a reader did not know them, or the tool had not answered yet.
+fn has_answers_too(all: &[Message], part: &[Message]) -> bool {
+    let Some(end) = part.last().map(|m| m.seq) else { return true };
+    let mut all = all.iter();
+    let whole = part.iter().all(|p| {
+        all.by_ref().find(|m| m.seq == p.seq || !m.blocks.iter().all(of_tool)).is_some_and(|m| {
+            m.seq == p.seq && Accepted::new(p).is(|p| same_message(p, m) || adds_answers(p, m))
+        })
+    });
+    whole && all.take_while(|m| m.seq <= end).next().is_none()
+}
+/// Whether `now` is the message `old` with more calls or answers of tools. An earlier version of a reader may not
+/// have known the id of a call.
+fn adds_answers(old: &Message, now: &Message) -> bool {
+    let block = |b: &ContentBlock| {
+        let mut b = b.clone();
+        match &mut b {
+            ContentBlock::ToolCall { call_id, native_id, .. } => {
+                call_id.clear();
+                *native_id = None;
+            }
+            ContentBlock::ToolResult { call_id, .. } => call_id.clear(),
+            _ => {}
+        }
+        b
+    };
+    let mut old_blocks = old.blocks.iter().map(block).peekable();
+    let only_more = now.blocks.iter().all(|b| old_blocks.next_if_eq(&block(b)).is_some() || of_tool(b));
+    only_more
+        && old_blocks.next().is_none()
+        && (&old.native_id, &old.role, old.at, old.seq) == (&now.native_id, &now.role, now.at, now.seq)
+}
+fn of_tool(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })
 }
 /// The files agree up to the end of the shorter one. Leave the owner's provenance
 /// and message ids alone. Another copy may already have filled some gaps.

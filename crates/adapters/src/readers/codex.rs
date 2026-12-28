@@ -7,8 +7,13 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// The agents that keep Codex rollouts. Open Interpreter is a fork with a home folder of its own.
+pub fn keeps_rollouts(agent: &str) -> bool {
+    matches!(agent, "codex-cli" | "open-interpreter")
+}
+
 pub(crate) fn shadowed(agent: &str, file: &Path) -> bool {
-    agent == "codex-cli" && file.extension().is_some_and(|e| e == "zst")
+    keeps_rollouts(agent) && file.extension().is_some_and(|e| e == "zst")
         && file.with_extension("").is_file()
 }
 
