@@ -440,8 +440,9 @@ fn push_row(sql: &mut String, rows: &mut Vec<GenRow>, mut r: GenRow, uids_json: 
 
 /// Build one random current-schema history: logical messages whose copies follow the shapes
 /// Hermes leaves behind (a live row, a compaction clone, a summary carrier, a rewind, a rewind
-/// after a clone, a compacted original whose carrier was rewound), with repeated provider
-/// tool-call ids and per-occurrence uids.
+/// after a clone, a compacted original whose carrier was rewound, two live rows behind an archived
+/// copy), with repeated provider tool-call ids and per-occurrence uids. A copy has the calls of the
+/// message it was made from, now and then with shortened arguments, as a prune leaves them.
 fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
     let mut sql = String::new();
     let _ = write!(sql, "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL, ended_at REAL, model TEXT, cwd TEXT, title TEXT, input_tokens INTEGER, output_tokens INTEGER, status TEXT);\n");
@@ -458,14 +459,15 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
         };
         let identity = if rng.chance(4, 5) { Some(g as u32 + 1) } else { None };
         // The generations of this logical message, in id order: (active, compacted) per copy.
-        let shape = rng.below(6);
+        let shape = rng.below(7);
         let copies: Vec<(i64, i64)> = match shape {
             0 => vec![(1, 0)],
             1 => vec![(0, 0), (1, 0)],
             2 => vec![(0, 1), (1, 0)],
             3 => vec![(0, 0)],
             4 => vec![(0, 0), (0, 0)],
-            _ => vec![(0, 1), (0, 0)],
+            5 => vec![(0, 1), (0, 0)],
+            _ => vec![(0, 1), (1, 0), (1, 0)],
         };
         // Clones are byte-exact copies and share the timestamp (the protected tail is copied
         // into each generation: same role/content/timestamp); a carrier has a content and a
@@ -479,8 +481,9 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
             _ => None,
         };
         let role: &'static str = if rng.chance(1, 2) { "user" } else { "assistant" };
+        let mut first_calls: Vec<GenCall> = Vec::new();
         for (copy_index, (active, compacted)) in copies.iter().enumerate() {
-            let is_clone = shape == 1 || shape == 4;
+            let is_clone = shape == 1 || shape == 4 || shape == 6;
             let content = if copies.len() > 1 && !is_clone {
                 text(rng)
             } else {
@@ -493,7 +496,14 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
             };
             // Tool calls on assistant rows, with provider ids from a small pool so they repeat.
             let mut calls = Vec::new();
-            if role == "assistant" && rng.chance(1, 4) {
+            if is_clone && copy_index > 0 {
+                calls.clone_from(&first_calls);
+                for call in &mut calls {
+                    if rng.chance(1, 3) {
+                        call.input = "{}".into();
+                    }
+                }
+            } else if role == "assistant" && rng.chance(1, 4) {
                 let n = 1 + rng.below(2);
                 for k in 0..n {
                     calls.push(GenCall {
@@ -507,6 +517,9 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
                         input: format!("{{\"path\":\"{}\"}}", text(rng)),
                     });
                 }
+            }
+            if copy_index == 0 {
+                first_calls.clone_from(&calls);
             }
             let uids_json = tool_call_uids_json(&calls, rng);
             push_row(
@@ -566,10 +579,13 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
 /// _display_dedupe_key, 1052-1069; display set in messages_sql.py:53) and not from the reader.
 /// Rows in id order; copies of one logical message share the display key inputs (role, content,
 /// timestamp, tool_call_id, tool_calls, tool_name) or a message_uid with equal content (role,
-/// content, tool_calls); a summary carrier with other words is a message of its own. A removed
+/// content, and the ids of the tool calls, because a prune shortens their arguments); a summary
+/// carrier with other words is a message of its own. A removed
 /// row (active = 0, compacted = 0) never shows and hides its logical message when it is the
 /// newest copy; a message shows once, the live row first, then the newest, ordered by its first
-/// copy's display_order (else id). Returns the native ids of the conversation and of the taken
+/// copy's display_order (else id). Several live rows of one message_uid all show, and the first
+/// stands for the archived copies. Beyond Hermes: when the copies differ, the longest one that is
+/// not another live row shows, because it has what was really said. Returns the native ids of the conversation and of the taken
 /// back turns, in display order.
 fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
     let removed = |r: &GenRow| r.active == 0 && r.compacted == 0;
@@ -616,26 +632,34 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
         )
     };
 
-    // The content key: role, content and tool calls must be equal for uid-sharing rows to be
-    // copies. A summary carrier with other words is not folded onto the original.
+    // The content key: rows that share a uid are copies when role, content and the ids of the tool
+    // calls are equal. A summary carrier with other words is not folded onto the original.
     let content_key = |r: &GenRow| -> String {
-        let tool_calls_json = if r.calls.is_empty() {
-            None
-        } else {
-            Some(
-                r.calls
-                    .iter()
-                    .map(|c| {
-                        serde_json::json!({
-                            "id": c.provider_id,
-                            "type": "function",
-                            "function": {"name": c.name, "arguments": c.input}
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        };
-        format!("{}:{}:{:?}", r.role, r.content, tool_calls_json)
+        let ids: Vec<&str> = r.calls.iter().map(|c| c.provider_id.as_str()).collect();
+        format!("{}:{}:{:?}", r.role, r.content, ids)
+    };
+
+    // What a row says, and the copy of a message that says the most (the first of equals).
+    let said = |i: usize| -> String {
+        let calls: Vec<(&str, &str, &str)> =
+            rows[i].calls.iter().map(|c| (c.provider_id.as_str(), c.name.as_str(), c.input.as_str())).collect();
+        format!("{}:{calls:?}", rows[i].content)
+    };
+    let size = |i: usize| -> usize {
+        rows[i].content.len() + rows[i].calls.iter().map(|c| c.name.len() + c.input.replace('"', "??").len()).sum::<usize>()
+    };
+    let most = |group: &[usize], shown: usize| -> usize {
+        let mut best = shown;
+        for &i in group.iter().filter(|&&i| rows[i].active == 0) {
+            if said(i) != said(best) && (size(i) > size(best) || (size(i) == size(best) && i < best)) {
+                best = i;
+            }
+        }
+        // Of equal copies that are longer than the shown one, the first.
+        if best != shown {
+            best = *group.iter().find(|&&i| rows[i].active == 0 && said(i) == said(best)).unwrap();
+        }
+        best
     };
 
     // Union-find: rows that share the display key, or a message_uid with equal content, are
@@ -705,14 +729,23 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
                 .iter()
                 .max_by_key(|&&i| (in_display(&rows[i]), rows[i].active == 1, rows[i].id))
                 .unwrap();
-            back.push((position, first_id, rows[pick].id.to_string()));
+            back.push((position, first_id, rows[most(g, pick)].id.to_string()));
         } else {
             let shown = *g
                 .iter()
                 .filter(|&&i| !removed(&rows[i]))
                 .max_by_key(|&&i| (rows[i].active == 1, rows[i].id))
                 .unwrap();
-            conv.push((position, first_id, rows[shown].id.to_string()));
+            let lives: Vec<usize> = g
+                .iter()
+                .copied()
+                .filter(|&i| rows[i].active == 1 && rows[i].uid.is_some() && rows[i].uid == rows[shown].uid)
+                .collect();
+            for &i in lives.iter().skip(1) {
+                conv.push((rows[i].display_order.unwrap_or(rows[i].id), rows[i].id, rows[i].id.to_string()));
+            }
+            let shown = lives.first().copied().unwrap_or(shown);
+            conv.push((position, first_id, rows[most(g, shown)].id.to_string()));
         }
     }
     conv.sort();
