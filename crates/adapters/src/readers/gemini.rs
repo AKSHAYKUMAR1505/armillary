@@ -58,7 +58,8 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                 i += 1;
                 continue;
             };
-            let restated: HashSet<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
+            let msgs: Vec<Value> = messages.into_iter().filter(|m| m["id"].is_string()).collect();
+            let restated: HashSet<&str> = msgs.iter().filter_map(|m| m["id"].as_str()).collect();
             let mut kept = Vec::with_capacity(live.len());
             for turn in live.drain(..) {
                 if restated.contains(turn.id.as_str()) {
@@ -67,11 +68,39 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                     turn.records.iter().for_each(|r| gone[*r] = true);
                 }
             }
-            live = kept;
+            // The writer rebuilds its message map in the checkpoint's order, and what follows (a
+            // rewind above all) goes by that order, so live takes it too. A restated turn keeps its
+            // records; a turn named for the first time starts empty and fills from its own row below.
+            let mut seen = HashSet::new();
+            let mut ordered: Vec<Turn> = Vec::with_capacity(msgs.len());
+            for (n, m) in msgs.iter().enumerate() {
+                let id = m["id"].as_str().unwrap_or_default();
+                if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                if let Some(at) = kept.iter().position(|t| t.id == id) {
+                    ordered.push(kept.remove(at));
+                } else {
+                    let by = match m["type"].as_str() {
+                        Some("user") => Some(true),
+                        Some("gemini") => Some(false),
+                        _ => None,
+                    };
+                    ordered.push(Turn {
+                        id: id.to_owned(),
+                        records: vec![],
+                        since: i + 1 + n,
+                        by,
+                        said: Said::default(),
+                    });
+                }
+            }
+            ordered.append(&mut kept);
+            live = ordered;
             places = places_of(&live);
             // The checkpoint's messages are records of their own (the writer appends them as
             // MessageRecords too); read them where the checkpoint stands, as the rows that follow.
-            for (n, m) in messages.into_iter().filter(|m| m["id"].is_string()).enumerate() {
+            for (n, m) in msgs.into_iter().enumerate() {
                 rows.insert(i + 1 + n, m);
                 gone.insert(i + 1 + n, false);
             }
