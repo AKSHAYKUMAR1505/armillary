@@ -13,9 +13,8 @@ homepage = "https://geminicli.com"
 docs_url = "https://geminicli.com/docs/"
 
 # Still "unverified" as a whole (session cwd/model and the user message shape have not been checked
-# against real files); 0.2.0 only corrects the tool call fields below (RV-ADP). 0.5.0 reads the legacy
-# $set.messages full-history checkpoints that Gemini CLI v0.44.0 to v0.63.0 wrote.
-adapter_version = "0.5.0-unverified"
+# against real files); 0.2.0 only corrects the tool call fields below (RV-ADP).
+adapter_version = "0.4.0-unverified"
 
 [detection]
 binaries = ["gemini"]
