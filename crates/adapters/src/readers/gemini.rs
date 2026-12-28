@@ -35,6 +35,7 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
     let mut live: Vec<Turn> = Vec::new();
     let mut places = HashMap::new();
     let mut last_patch = 0;
+    let mut checkpointed = false;
     let mut i = 0;
     while i < rows.len() {
         if let Some(id) = rows[i]["$rewindTo"].as_str() {
@@ -58,6 +59,7 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                 i += 1;
                 continue;
             };
+            checkpointed = true;
             let msgs: Vec<Value> = messages.into_iter().filter(|m| m["id"].is_string()).collect();
             // What each checkpoint message says, so a restated turn whose words did not change
             // needs no row of its own: the turn already has one. Only a changed turn has its last
@@ -165,8 +167,8 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
     // what follows it) gives them, ahead of the rows that were taken back, which keep their own
     // order. Non-message rows (header, $set, $patch, $rewindTo) keep their relative order too.
     // Record numbers move with their rows; the archive compares readings by generation and
-    // revision, not by these numbers.
-    {
+    // revision, not by these numbers. Files without a legacy checkpoint keep their original rows.
+    if checkpointed {
         let mut row_key: HashMap<usize, (usize, usize)> = HashMap::new();
         for (t, turn) in live.iter().enumerate() {
             for (r, &record) in turn.records.iter().enumerate() {

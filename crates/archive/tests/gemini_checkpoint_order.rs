@@ -202,6 +202,30 @@ fn changed_checkpoint_order_then_rewind() {
     assert_eq!(words_of(&held, &back), vec!["ordC_u1", "ordC_a1", "ordC_a2"]);
 }
 
+// Files without a legacy checkpoint keep their original record numbers, including when the writer
+// interleaves metadata-only $set records after every message.
+#[test]
+fn metadata_only_set_records_keep_ordinary_message_sequence_numbers() {
+    let sid = "seqA";
+    let lines = vec![
+        header(sid),
+        user("m1", 1, "seq_m1"),
+        json!({"$set": {"lastUpdated": iso(1)}}),
+        reply("m2", 2, "seq_m2", 10, 1),
+        json!({"$set": {"lastUpdated": iso(2)}}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    chat(dir.path(), sid, &lines);
+    let archive = gemini_archive();
+    assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
+
+    let sessions = archive.sessions_query(&SessionFilter::default()).unwrap().items;
+    assert_eq!(sessions.len(), 1);
+    let messages = archive.session_messages(&sessions[0].id).unwrap();
+    assert_eq!(messages.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2, 4]);
+    assert_eq!(words_of(&read_held(&archive), sid), vec!["seq_m1", "seq_m2"]);
+}
+
 // Must 2: a valid long checkpointed chat is read, not refused. The review's proof input was
 // 53,413,735 bytes with 200 checkpoints of 2,000 small writer-shaped messages each. The old reader
 // spliced every checkpoint message into rows (about 400,000) and normalization refused the batch
