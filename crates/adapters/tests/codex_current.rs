@@ -236,3 +236,78 @@ fn missing_parent_reads_child_alone_without_losing_its_messages() {
     assert_eq!(n.messages.len(), 1);
     assert!(matches!(&n.messages[0].blocks[0], ContentBlock::Text { text } if text == "Only fork"));
 }
+
+/// SWE review Must 1: a readable parent exists but the child's frozen boundary
+/// does not fit it (beyond the end, or not at a line break). The child's own
+/// rows still come in as a complete batch, but the shortened reading is named
+/// with one diagnostic; an absent parent stays silent.
+#[test]
+fn codex_fork_boundary_that_does_not_fit_is_reported() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&sessions).unwrap();
+    let parent = "12345678-1234-4123-8123-123456789abc";
+    let fork = "12345678-1234-4123-8123-123456789def";
+    let time = "2026-12-01T12:00:00.000Z";
+    let header = |id: &str, ordinal: u64| json!({"timestamp":time,"ordinal":ordinal,"type":"session_meta",
+        "payload":{"id":id,"session_id":id,"timestamp":time,"cwd":"/work","originator":"codex_cli_rs",
+        "cli_version":"0.180.0","source":"cli","model_provider":"openai","history_mode":"paginated"}});
+    let said = |id: &str, ordinal: u64, text: &str| json!({"timestamp":time,"ordinal":ordinal,"type":"event_msg",
+        "payload":{"type":"item_completed","thread_id":id,"turn_id":"t","item":{"type":"UserMessage",
+        "id":format!("m{ordinal}"),"content":[{"type":"text","text":text,"text_elements":[]}]}}});
+    let prefix = format!("{}\n{}\n", header(parent, 0), said(parent, 1, "Shared"));
+    let parent_path = sessions.join(NAME);
+    fs::write(&parent_path, &prefix).unwrap();
+    let mut child = header(fork, 2);
+    child["payload"]["forked_from_id"] = json!(parent);
+    let child_path = sessions.join(NAME.replace(parent, fork));
+    let mut child_file = |offset: usize| {
+        child["payload"]["history_base"] =
+            json!({"thread_id":parent,"end_ordinal_exclusive":2,"end_byte_offset":offset});
+        format!("{child}\n{}\n", said(fork, 3, "Only fork"))
+    };
+    fn fork_batch<'a>(batches: &'a [ImportBatch], fork: &str) -> &'a ImportBatch {
+        batches
+            .iter()
+            .find(|b| b.sessions.iter().any(|s| s.session.native_id.as_deref() == Some(fork)))
+            .expect("child batch")
+    }
+
+    // One byte past the parent end: the boundary does not fit.
+    fs::write(&child_path, child_file(prefix.len() + 1)).unwrap();
+    let batches = read(temp.path());
+    let batch = fork_batch(&batches, fork);
+    assert_eq!(batch.read_status, ReadStatus::Complete);
+    assert_eq!(batch.sessions[0].messages.len(), 1, "the child's own rows still come in");
+    assert!(matches!(&batch.sessions[0].messages[0].blocks[0], ContentBlock::Text { text } if text == "Only fork"));
+    assert!(
+        batch.diagnostics.iter().any(|d| d.code == "fork_boundary"),
+        "a readable parent whose boundary does not fit must be said: {:?}",
+        batch.diagnostics
+    );
+
+    // Not at a line break: the offset lands inside the last record.
+    fs::write(&child_path, child_file(prefix.len() - 1)).unwrap();
+    let batches = read(temp.path());
+    let batch = fork_batch(&batches, fork);
+    assert_eq!(batch.read_status, ReadStatus::Complete);
+    assert!(
+        batch.diagnostics.iter().any(|d| d.code == "fork_boundary"),
+        "a boundary that is not at a line break must be said: {:?}",
+        batch.diagnostics
+    );
+
+    // An absent parent stays as it is now: read alone, nothing said.
+    fs::remove_file(&parent_path).unwrap();
+    fs::write(&child_path, child_file(prefix.len())).unwrap();
+    let batches = read(temp.path());
+    let batch = fork_batch(&batches, fork);
+    assert_eq!(batch.read_status, ReadStatus::Complete);
+    assert_eq!(batch.sessions[0].messages.len(), 1);
+    assert!(
+        batch.diagnostics.is_empty(),
+        "an absent parent stays silent: {:?}",
+        batch.diagnostics
+    );
+}

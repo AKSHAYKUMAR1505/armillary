@@ -96,7 +96,7 @@ tools/build-release.sh             # builds the app in ./build. Pass a folder na
 ## Tests
 
 ```sh
-tools/test-all.sh        # every suite, one total
+tools/test-all.sh        # every suite, one total (one suite: tools/test-all.sh test-logs web)
 ```
 
 This runs the Rust workspace (`crates/*`), the Tauri app crate (`app/src-tauri`) and vitest in `app`, `design`, `ui/orrery`, `ui/folio` and `ui/firstrun`. Passing tests do not certify the whole app; SPEC.md section 6 says so plainly.
