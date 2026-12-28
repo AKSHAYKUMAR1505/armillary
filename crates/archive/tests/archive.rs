@@ -207,6 +207,69 @@ fn sessions_query_paging() {
     assert_eq!((m.items[0].seq, m.total), (2, 3));
 }
 #[test]
+fn sessions_come_newest_first_then_by_id_then_those_without_a_time_on_any_page_size() {
+    let a = archive();
+    let mut want = Vec::new();
+    for i in 0..23 {
+        let mut b = batch(1, 1, &format!("p{i}"));
+        // Several share a start, and some have none.
+        b.sessions[0].session.started_at = (i % 5 != 0).then_some(1_700_000_000_000 + i % 4);
+        a.import_batch(&b).unwrap();
+        want.push((std::cmp::Reverse(b.sessions[0].session.started_at), b.sessions[0].session.id.clone()));
+    }
+    want.sort();
+    for size in [1, 4, 23, 200] {
+        let mut got = Vec::new();
+        for offset in (0..23).step_by(size as usize) {
+            let filter = SessionFilter { limit: Some(size), offset: Some(offset), ..Default::default() };
+            got.extend(a.sessions_query(&filter).unwrap().items.into_iter().map(|s| s.id));
+        }
+        assert_eq!(got, want.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>(), "pages of {size}");
+    }
+}
+#[test]
+fn an_older_archive_gets_the_indexes_of_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let b = batch(3, 1, "p");
+    let id = b.sessions[0].session.id.clone();
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    a.import_batch(&b).unwrap();
+    let before = (a.session_activity(&[&id]).unwrap(), a.session_messages(&id).unwrap());
+    drop(a);
+    let made = |db: &rusqlite::Connection| {
+        db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('idx_sessions_list','idx_messages_time')", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX IF EXISTS idx_messages_time; DROP INDEX IF EXISTS idx_sessions_list").unwrap();
+
+    // Another copy of the app writes just then: the archive opens all the same, and the next start makes them.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(before.0, a.session_activity(&[&id]).unwrap());
+    drop(a);
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(made(&db), 0);
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(made(&db), 2);
+    assert_eq!(before, (a.session_activity(&[&id]).unwrap(), a.session_messages(&id).unwrap()));
+    let plan = |sql: &str| {
+        let mut s = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let unset = vec![rusqlite::types::Null; s.parameter_count()];
+        s.query_row(rusqlite::params_from_iter(unset), |r| r.get::<_, String>(3)).unwrap()
+    };
+    let times = plan("SELECT MIN(at),MAX(at) FROM messages WHERE session_id='x'");
+    assert!(times.contains("COVERING INDEX idx_messages_time"), "{times}");
+    for what in ["count(*)", "id"] {
+        let list = plan(&format!(
+            "SELECT {what} FROM sessions WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR status=?4) AND (?5 IS NULL OR model=?5) ORDER BY started_at DESC,id LIMIT 200"
+        ));
+        assert!(list.contains("COVERING INDEX idx_sessions_list"), "{list}");
+    }
+    assert_eq!(a.schema_version().unwrap(), 5, "released versions still open it");
+}
+#[test]
 fn search_ranks_messages_with_snippets_and_position() {
     let a = archive();
     let b = batch(2, 1, "p");
