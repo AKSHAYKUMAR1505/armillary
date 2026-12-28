@@ -5601,18 +5601,18 @@ mod masking_round_13 {
     fn many_references_in_one_argument_are_read_in_linear_time() {
         // N40: `${V0}` .. `${V99999}` in one argument (888,890 bytes). Collecting the references
         // used to be quadratic here (~5e9 comparisons). This test catches that growth, not machine
-        // speed: it times n and 4n in the same run (best of three each) and requires clearly
+        // speed: it times n and 4n in the same run (best of five each) and requires clearly
         // sub-quadratic growth, with a generous absolute limit only as a net against a hang.
         let build = |n: usize| (0..n).map(|i| format!("${{V{i}}}")).collect::<String>();
         let small = build(25_000);
         let large = build(100_000);
         assert_eq!(large.len(), 888_890);
 
-        // One mask_args call, best-of-three wall time, with the correctness checks on every call.
+        // One mask_args call, best-of-five wall time, with the correctness checks on every call.
         // is_env_reference sits inside the timed region, as the old single-limit test had it, so
         // slow growth there is caught too.
         let time = |arg: &String, want_names: usize| {
-            (0..3)
+            (0..5)
                 .map(|_| {
                     let started = std::time::Instant::now();
                     let (out, names, _) = mask_args(&[arg.clone()]);

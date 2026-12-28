@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { buildBlocks, type FolioBlock, type MarginalNote } from "./blockify";
 import { Row } from "./components/Row";
+import { Marginalia } from "./components/Marginalia";
 import { EMPTY_FIND } from "./find";
 import { redact, redactionSummary, type RedactionLabel } from "./redact";
 import { FOLIO_CSS } from "./styles/stylesheet";
@@ -166,8 +167,10 @@ export function exportMarkdown(session: NormalizedSession, options: ExportOption
   const source = prepare(session, redaction);
   const plan = buildBlocks(source.messages, source.toolCalls);
   const notes = notesByAnchor(plan);
+  const unanchored = plan.marginalia.filter((note) => note.anchorIndex === null);
 
   const parts: string[] = [`# ${titleLabel(source.session)}`];
+  for (const note of unanchored) parts.push(noteMarkdown(note));
   for (const block of plan.blocks) {
     parts.push(blockMarkdown(block));
     for (const note of notes.get(block.index) ?? []) parts.push(noteMarkdown(note));
@@ -207,6 +210,7 @@ export function exportHtml(session: NormalizedSession, options: ExportOptions = 
   const source = prepare(session, redaction);
   const plan = buildBlocks(source.messages, source.toolCalls);
   const notes = notesByAnchor(plan);
+  const unanchored = plan.marginalia.filter((note) => note.anchorIndex === null);
 
   const page = renderToStaticMarkup(
     <div className="folio-shell folio-shell--no-rail" data-theme={theme}>
@@ -217,6 +221,22 @@ export function exportHtml(session: NormalizedSession, options: ExportOptions = 
         </div>
       </header>
       <article className="folio-page folio-page--static" data-surface="parchment" data-type-scale="folio">
+        {unanchored.length > 0 && (
+          <div className="folio-row" id="row-0">
+            <div className="folio-body" />
+            <div className="folio-margin">
+              {unanchored.map((note) => (
+                <Marginalia
+                  key={note.id}
+                  note={note}
+                  find={EMPTY_FIND}
+                  diffDefaultOpen
+                  interactiveDiffs={false}
+                />
+              ))}
+            </div>
+          </div>
+        )}
         {plan.blocks.map((block) => (
           <Row
             key={block.id}

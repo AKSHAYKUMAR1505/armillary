@@ -20,7 +20,7 @@ import {
 } from "../../api/archive";
 import { agents_list, type Agent } from "../../api/agents";
 import { useAccess } from "../../access";
-import { useProjectRoots } from "../../api/hooks";
+import { projectRootsOf, type ProjectRoot } from "../../api/hooks";
 import { useDisplayPath } from "../../api/paths";
 import { calculateVariableRange, useScrollWindow } from "./useVirtualList";
 import { DateRangePicker } from "./DateRangePicker";
@@ -277,9 +277,10 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
   const [loadError, setLoadError] = useState<string | null>(null);
   const [knownStatuses, setKnownStatuses] = useState<string[]>([]);
   const [knownModels, setKnownModels] = useState<string[]>([]);
+  /** From the first load, which has no filter, so the whole list is not read a second time for them. */
+  const [projectRoots, setProjectRoots] = useState<ProjectRoot[]>([]);
   /** Bumped when a load lands, so the days mount afresh and stagger in. */
   const [epoch, setEpoch] = useState(0);
-  const projectRoots = useProjectRoots();
 
   // Filter state
   const [selectedAgent, setSelectedAgent] = useState<string>("");
@@ -354,10 +355,35 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
       filter.to = localMidnight(toDate, 1) - 1;
     }
 
-    sessionsQueryAll(filter, ALMANAC_MAX_SESSIONS)
+    const show = (res: { items: Session[]; total: number }) => {
+      setFetched(res.items);
+      setArchiveTotal(res.total);
+      setLoading(false);
+      setLoaded(true);
+    };
+    // A fresh result starts at the top, and its first days stagger in.
+    const startAtTop = () => {
+      scrolledRef.current = false;
+      const el = containerRef.current;
+      if (el) {
+        el.scrollTop = 0;
+        syncFromElement();
+      }
+      setEpoch((e) => e + 1);
+    };
+    // The newest sessions show at once and the older ones follow below them, where the reader may be by then.
+    // Not with a status group, which is applied here: the first page alone could look as if nothing matched.
+    let begun = false;
+    const showFirst = (first: { items: Session[]; total: number }) => {
+      if (!active || selectedStatus) return;
+      begun = true;
+      show(first);
+      startAtTop();
+    };
+
+    sessionsQueryAll(filter, ALMANAC_MAX_SESSIONS, showFirst)
       .then((res) => {
-        if (!active) return;
-        setFetched(res.items);
+        // The choices of the filters come from whole reads only, also from one that a filter overtook.
         // Known statuses come from the unfiltered page, so a group keeps its raw members while a filter is on.
         setKnownStatuses((prev) => {
           const next = new Set(prev);
@@ -371,17 +397,10 @@ export const Almanac: React.FC<AlmanacProps> = ({ onOpenSession, virtualized = f
           });
           return next.size === prev.length ? prev : Array.from(next).sort();
         });
-        setArchiveTotal(res.total);
-        setLoading(false);
-        setLoaded(true);
-        // A fresh result starts at the top, and its first days stagger in.
-        scrolledRef.current = false;
-        const el = containerRef.current;
-        if (el) {
-          el.scrollTop = 0;
-          syncFromElement();
-        }
-        setEpoch((e) => e + 1);
+        if (Object.keys(filter).length === 0) setProjectRoots(projectRootsOf(res.items));
+        if (!active) return;
+        show(res);
+        if (!begun) startAtTop();
       })
       .catch((err: unknown) => {
         if (active) {
