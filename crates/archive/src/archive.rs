@@ -550,6 +550,7 @@ impl Archive {
         }
         if !replay && matches!(batch.mode, ImportMode::Snapshot) {
             drop_fork_under_another_id(tx, &key, batch)?;
+            take_out_started_thread(tx, batch)?;
         }
         if !replay {
             tx.run("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
@@ -1633,7 +1634,8 @@ fn keep_earlier(previous: Session, session: &mut Session) {
 /// Whether a file that took the place of an earlier one (a new generation) goes on where that one was: it
 /// still holds every message accepted from it, unchanged and at its place, and only the ids differ. Those
 /// of messages without a native id name the generation, so they change whenever a file is replaced: by an
-/// agent that saves a new file and renames it, or by a copy that a backup brought back.
+/// agent that saves a new file and renames it, or by a copy that a backup brought back. A call can have got
+/// its answer since, or a reader that knows more finds it now.
 fn renumbered_only(
     tx: &Transaction<'_>,
     key: &str,
@@ -1653,7 +1655,7 @@ fn renumbered_only(
         };
         renumbered |= old.id != now.id;
         old.id.clone_from(&now.id);
-        if !Accepted::new(&old).is(|old| old == *now) {
+        if !Accepted::new(&old).is(|old| old == *now || adds_answers(old, now)) {
             return Ok(false);
         }
     }
@@ -1873,6 +1875,68 @@ fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBat
     }
     Ok(())
 }
+/// Up to 0.1.8 a thread that Open Interpreter started was stored under the id of the thread that a session began
+/// with, together with it if no two of their messages had the same number. What was stored there from this very
+/// file goes, if this reading has every message of it at the same place. The file is known by its name, because
+/// it can have been archived or compressed since. The other thread keeps its own messages and tokens.
+fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<()> {
+    let [now] = &batch.sessions[..] else { return Ok(()) };
+    if batch.source.adapter_id != "open-interpreter" {
+        return Ok(());
+    }
+    let name = batch.source.source_path.rsplit('/').next().unwrap_or_default();
+    let mut held = tx.prepare(
+        "SELECT o.session_id,s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+         WHERE s.store_id=?1 AND o.session_id<>?2 AND substr('/'||s.source_path,-length(?3)-1)='/'||?3",
+    )?;
+    let held: Vec<(String, String)> = held
+        .query_map(params![batch.source.store.id, now.session.id, name.trim_end_matches(".zst")], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let places: HashMap<_, _> = now.messages.iter().map(|m| (m.seq, m)).collect();
+    for (id, file) in held {
+        let file: SourceProvenance = serde_json::from_str(&file)?;
+        let key = file.key();
+        let mut stored = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq")?;
+        let mut stored: Vec<Message> = decode_rows(&mut stored, params![id, key])?;
+        let is_here = |old: &mut Message| {
+            old.session_id.clone_from(&now.session.id);
+            places.get(&old.seq).is_some_and(|m| Accepted::new(old).is(|old| same_message(old, m) || adds_answers(old, m)))
+        };
+        if stored.is_empty() || !stored.iter_mut().all(is_here) {
+            continue;
+        }
+        tx.run("DELETE FROM messages WHERE session_id=?1 AND source_key=?2", params![id, key])?;
+        tx.run("DELETE FROM source_sessions WHERE session_id=?1 AND source_key=?2", params![id, key])?;
+        let left = load_messages(tx, &id)?;
+        let Some(mut other) = stored_session(tx, &id)?.filter(|_| !left.is_empty()) else {
+            drop_session(tx, &id)?;
+            continue;
+        };
+        // That version named a count after the file and the number of the record.
+        let of_file: BTreeSet<_> = (1..=file.checkpoint.records as u32)
+            .map(|n| normalized_usage_id(&id, None, &key, file.generation, n))
+            .collect();
+        other.usage.observations.retain(|o| !of_file.contains(&o.event_id));
+        other.usage = Usage::from_observations(other.usage.observations).map_err(ArchiveError::Invalid)?;
+        if other.provenance.key() == key {
+            // The file that is named after the thread, if there is one.
+            let own: String = tx.one(
+                "SELECT s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+                 WHERE o.session_id=?1 ORDER BY instr(s.source_path,?2)=0,s.source_path LIMIT 1",
+                params![id, other.native_id],
+                |r| r.get(0),
+            )?;
+            other.provenance = serde_json::from_str(&own)?;
+            other.started_at = left.iter().filter_map(|m| m.at).min();
+        }
+        if let Some(mut earlier) = EarlierUsage::load(tx, &key, &id)? {
+            earlier.observations.retain(|o| !of_file.contains(&o.event_id));
+            earlier.save(tx, &other.provenance.key(), &id)?;
+        }
+        finish_session(tx, &mut other)?;
+    }
+    Ok(())
+}
 fn drop_session(tx: &Transaction<'_>, id: &str) -> Result<()> {
     clear_index(tx, id)?;
     tx.run("DELETE FROM messages WHERE session_id=?1", params![id])?;
@@ -1967,6 +2031,13 @@ fn against_other_file(
     let branches = keeps_branches(&normalized.session.provenance);
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
+        // One of the two can have been read, or written, before the tools it called had answered.
+        if !recovering && has_answers_too(&normalized.messages, &accepted) {
+            return Ok(Some(OtherFile::HasLess));
+        }
+        if !recovering && has_answers_too(&accepted, &normalized.messages) {
+            return Ok(Some(OtherFile::HasAll { cleaned: vec![] }));
+        }
         // A backup made while the last reply was being written has nothing of its own.
         if branches && holds_words(&accepted, &normalized.messages) {
             return Ok(Some(OtherFile::HasAll { cleaned: vec![] }));
@@ -2403,6 +2474,42 @@ fn same_start(accepted: &[Message], now: &[Message]) -> std::result::Result<Vec<
         cleaned.extend(stored.cleaned().cloned());
     }
     Ok(cleaned)
+}
+/// Whether `all` has every message of `part` at its place, and what it has more up to there are only calls and
+/// answers of tools: an earlier version of a reader did not know them, or the tool had not answered yet.
+fn has_answers_too(all: &[Message], part: &[Message]) -> bool {
+    let Some(end) = part.last().map(|m| m.seq) else { return true };
+    let mut all = all.iter();
+    let whole = part.iter().all(|p| {
+        all.by_ref().find(|m| m.seq == p.seq || !m.blocks.iter().all(of_tool)).is_some_and(|m| {
+            m.seq == p.seq && Accepted::new(p).is(|p| same_message(p, m) || adds_answers(p, m))
+        })
+    });
+    whole && all.take_while(|m| m.seq <= end).next().is_none()
+}
+/// Whether `now` is the message `old` with more calls or answers of tools. An earlier version of a reader may not
+/// have known the id of a call.
+fn adds_answers(old: &Message, now: &Message) -> bool {
+    let block = |b: &ContentBlock| {
+        let mut b = b.clone();
+        match &mut b {
+            ContentBlock::ToolCall { call_id, native_id, .. } => {
+                call_id.clear();
+                *native_id = None;
+            }
+            ContentBlock::ToolResult { call_id, .. } => call_id.clear(),
+            _ => {}
+        }
+        b
+    };
+    let mut old_blocks = old.blocks.iter().map(block).peekable();
+    let only_more = now.blocks.iter().all(|b| old_blocks.next_if_eq(&block(b)).is_some() || of_tool(b));
+    only_more
+        && old_blocks.next().is_none()
+        && (&old.native_id, &old.role, old.at, old.seq) == (&now.native_id, &now.role, now.at, now.seq)
+}
+fn of_tool(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })
 }
 /// The files agree up to the end of the shorter one. Leave the owner's provenance
 /// and message ids alone. Another copy may already have filled some gaps.
