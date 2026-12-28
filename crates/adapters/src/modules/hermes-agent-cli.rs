@@ -373,21 +373,30 @@ struct HermRow {
     tool_call_uid: Option<String>,
 }
 
-/// The content of a row that must be equal for two rows sharing a message_uid to be copies of
-/// one logical message. Role, text and tool calls must match; a summary carrier with other
-/// words is a message of its own and is not folded onto the original.
-#[derive(PartialEq, Eq, Hash)]
-struct ContentKey {
-    role: Option<String>,
-    content: Option<String>,
-    tool_calls: Option<String>,
+/// What a row says: who, the words and the tool calls.
+fn said(row: &HermRow) -> (Option<&str>, Option<&str>, Option<&str>) {
+    (row.role.as_deref(), row.content.as_deref(), row.tool_calls_raw.as_deref())
 }
 
-fn content_key(row: &HermRow) -> ContentKey {
-    ContentKey {
-        role: row.role.clone(),
-        content: row.content.clone(),
-        tool_calls: row.tool_calls_raw.clone(),
+/// What two rows with one message_uid must share to be copies of one message. Hermes shortens old
+/// tool results and tool calls under their uid, so for those the ids of the calls decide. Every
+/// other row must say the same: a summary carrier has other words and is a message of its own.
+#[derive(PartialEq, Eq, Hash)]
+enum UidKey {
+    Result(String),
+    Calls(Option<String>, Vec<String>),
+    Said(Option<String>, Option<String>, Option<String>),
+}
+
+fn uid_key(row: &HermRow) -> UidKey {
+    if row.role.as_deref() == Some("tool") {
+        if let Some(call) = row.tool_call_id.as_ref().filter(|c| !c.is_empty()) {
+            return UidKey::Result(call.clone());
+        }
+    }
+    match display_key(row) {
+        DisplayKey::StableTool { content, call_ids, .. } => UidKey::Calls(content, call_ids),
+        DisplayKey::Full { role, content, tool_calls, .. } => UidKey::Said(role, content, tool_calls),
     }
 }
 
@@ -396,7 +405,8 @@ fn content_key(row: &HermRow) -> ContentKey {
 /// copies of one logical message, across segments and across uid backfills. The stored
 /// display_identity is the hash of these inputs; we compare the inputs directly. For an
 /// assistant row whose tool calls all carry an id, upstream uses the stable tool key
-/// (identity.py:97-109): the call ids instead of the arguments a prune rewrites.
+/// (identity.py:97-109): the call ids instead of the arguments a prune rewrites. We compare the
+/// words of such a row too, because a summary can be written into it.
 #[derive(PartialEq, Eq, Hash)]
 enum DisplayKey {
     Full {
@@ -408,6 +418,7 @@ enum DisplayKey {
         tool_name: Option<String>,
     },
     StableTool {
+        content: Option<String>,
         ts_bits: Option<u64>,
         tool_call_id: Option<String>,
         call_ids: Vec<String>,
@@ -425,6 +436,7 @@ fn display_key(row: &HermRow) -> DisplayKey {
                     .collect();
                 if !ids.is_empty() && ids.iter().all(|id| id.is_some()) {
                     return DisplayKey::StableTool {
+                        content: row.content.clone(),
                         ts_bits: row.ts.map(|t| t.to_bits()),
                         tool_call_id: row.tool_call_id.clone(),
                         call_ids: ids.into_iter().map(|id| id.unwrap()).collect(),
@@ -448,10 +460,11 @@ fn display_key(row: &HermRow) -> DisplayKey {
 /// (persistence/sqlite/conversation/_store/messages.py:1144-1216): rows come in id order; the
 /// display set is the active or compacted rows (messages_sql.py:53), and a removed row
 /// (active = 0, compacted = 0) never shows, it only hides its logical message when it is the
-/// newest copy. Copies of one logical message share the display key, or a message_uid with
-/// equal content; a summary carrier with other words is a message of its own and stays beside
-/// the original, so no stored words are lost. Copies with equal content show once, the live row
-/// first, then the newest, ordered by the first copy's display_order (else its id). Only a
+/// newest copy. Copies of one logical message share the display key, or a message_uid and what
+/// uid_key compares; a summary carrier with other words is a message of its own and stays beside
+/// the original, so no stored words are lost. Copies show once, the live row first, then the
+/// newest, ordered by the first copy's display_order (else its id); when Hermes shortened one of
+/// them, the full one shows. Several live rows with one message_uid all show, as in Hermes. Only a
 /// message whose newest copy is removed is really gone from the display; those turns are taken
 /// back. Returns the rows of the conversation and of the taken back turns, each in display order.
 fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, Vec<&HermRow>) {
@@ -463,7 +476,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     };
 
     // Union-find over the rows: copies of one logical message share the display key (across
-    // segments and uid backfills) or a message_uid with equal content (within one generation).
+    // segments and uid backfills) or a message_uid and what uid_key compares.
     let n = rows.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], x: usize) -> usize {
@@ -495,11 +508,11 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         }
     }
 
-    let mut by_uid: std::collections::HashMap<(String, ContentKey), usize> =
+    let mut by_uid: std::collections::HashMap<(String, UidKey), usize> =
         std::collections::HashMap::new();
     for (i, row) in rows.iter().enumerate() {
         if let Some(uid) = row.message_uid.as_deref().filter(|u| !u.is_empty()) {
-            let key = (uid.to_string(), content_key(row));
+            let key = (uid.to_string(), uid_key(row));
             match by_uid.get(&key) {
                 Some(&j) => union(&mut parent, i, j),
                 None => {
@@ -522,12 +535,22 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         }
     }
 
-    // Hermes shortens the arguments of old tool calls in the copies it writes. When the copies
-    // differ, the first row has what was really said, whatever row the display shows.
+    // Hermes shortens old tool results and the arguments of old calls. It writes the short form over
+    // the live row and puts the full one in an archived copy behind it, or carries the short form
+    // into a copy. So when the copies differ, the longest has what was really said. Another live
+    // row is shown for itself.
     fn fullest<'a>(group: &[&'a HermRow], shown: &'a HermRow) -> &'a HermRow {
-        let first = group[0];
-        let same = content_key(first) == content_key(shown);
-        if same { shown } else { first }
+        if group.iter().all(|r| said(r) == said(shown)) {
+            return shown;
+        }
+        let size = |r: &HermRow| {
+            r.content.as_ref().map_or(0, String::len) + r.tool_calls_raw.as_ref().map_or(0, String::len)
+        };
+        let copies = group.iter().copied().filter(|r| !live(r) || r.id == shown.id);
+        copies.min_by_key(|r| (std::cmp::Reverse(size(r)), r.id)).unwrap_or(shown)
+    }
+    fn live(row: &HermRow) -> bool {
+        row.active.unwrap_or(1) == 1
     }
     let mut conversation: Vec<(i64, &HermRow)> = Vec::new();
     let mut taken_back: Vec<(i64, &HermRow)> = Vec::new();
@@ -543,15 +566,22 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
             // display set first, then the live row, then the newest.
             let pick = group
                 .iter()
-                .max_by_key(|r| (in_display(r), r.active.unwrap_or(1) == 1, r.id))
+                .max_by_key(|r| (in_display(r), live(r), r.id))
                 .unwrap();
             taken_back.push((position, fullest(group, pick)));
         } else {
             let shown = group
                 .iter()
                 .filter(|r| !removed(r))
-                .max_by_key(|r| (r.active.unwrap_or(1) == 1, r.id))
+                .max_by_key(|r| (live(r), r.id))
                 .unwrap();
+            // Hermes shows every live row of a message_uid, also when there are several. The first
+            // of them stands for the archived copies.
+            let mut same_uid = group.iter().filter(|r| {
+                live(r) && r.message_uid.is_some() && r.message_uid == shown.message_uid
+            });
+            let shown = same_uid.next().unwrap_or(shown);
+            conversation.extend(same_uid.map(|r| (r.display_order.unwrap_or(r.id), *r)));
             conversation.push((position, fullest(group, shown)));
         }
     }

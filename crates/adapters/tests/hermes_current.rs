@@ -750,6 +750,60 @@ fn a_copy_with_shortened_arguments_does_not_replace_the_call() {
     assert_eq!(input["text"], "the whole letter");
 }
 
+/// Hermes writes the short form of an old tool result over the live row and puts the full one in an
+/// archived copy behind it (prune_rewrite.py, rewrite_pruned_rows). It is one answer, with all its words.
+#[test]
+fn a_shortened_tool_result_is_shown_once_and_in_full() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, active, compacted, display_order, message_uid) VALUES
+            ('s1', 'assistant', '', NULL, '[{{"id":"c1","type":"function","function":{{"name":"write","arguments":"{{\"text\":\"the...\"}}"}}}}]', NULL, 1001.0, 1, 0, 1, 'uid-1'),
+            ('s1', 'tool', '[cleared]', 'c1', NULL, 'write', 1002.0, 1, 0, 2, 'uid-2'),
+            ('s1', 'user', 'thanks', NULL, NULL, NULL, 1003.0, 1, 0, 3, 'uid-3'),
+            ('s1', 'tool', 'line one, line two', 'c1', NULL, 'write', 1002.0, 0, 1, 2, 'uid-2'),
+            ('s1', 'assistant', '', NULL, '[{{"id":"c1","type":"function","function":{{"name":"write","arguments":"{{\"text\":\"the whole letter\"}}"}}}}]', NULL, 1001.0, 0, 1, 1, 'uid-1');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(blocks(&sessions[0]), ["call:c1:write", "result:c1:\"line one, line two\":None", "text:thanks"]);
+    let ContentBlock::ToolCall { input, .. } = &sessions[0].messages[0].blocks[0] else { panic!("a tool call") };
+    assert_eq!(input["text"], "the whole letter");
+}
+
+/// Hermes shows every live row, also when several have one message_uid (uid_projection.py, choose).
+#[test]
+fn live_rows_with_one_uid_all_stay() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, message_uid) VALUES
+            ('s1', 'user', 'again', 1001.0, 0, 1, 'uid-1'),
+            ('s1', 'user', 'again', 1001.0, 1, 0, 'uid-1'),
+            ('s1', 'user', 'again', 1002.0, 1, 0, 'uid-1'),
+            ('s1', 'user', 'something else', 1003.0, 1, 0, 'uid-1');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(blocks(&sessions[0]), ["text:again", "text:again", "text:something else"]);
+}
+
+/// A summary written into a copy of a message with tool calls does not replace that message.
+#[test]
+fn a_summary_in_a_copy_of_a_tool_call_keeps_both() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, tool_calls, timestamp, active, compacted, message_uid) VALUES
+            ('s1', 'assistant', 'I look first', '[{{"id":"c1","type":"function","function":{{"name":"read","arguments":"{{}}"}}}}]', 1001.0, 0, 1, 'uid-1'),
+            ('s1', 'assistant', 'Summary of before', '[{{"id":"c1","type":"function","function":{{"name":"read","arguments":"{{}}"}}}}]', 1001.0, 1, 0, 'uid-1');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    let blocks = blocks(&sessions[0]);
+    assert!(blocks.contains(&"text:I look first".to_string()) && blocks.contains(&"text:Summary of before".to_string()));
+}
+
 /// A layout without the time of a message cannot tell a copy from the same words said twice.
 #[test]
 fn equal_texts_without_a_time_stay_two_messages() {
