@@ -1879,3 +1879,64 @@ fn an_unreadable_copy_is_tried_once_per_import_until_it_can_restore() {
     assert!(lab.import().is_empty());
     assert_eq!(lab.archive.stats().unwrap().messages, 2);
 }
+
+#[test]
+fn current_codex_archive_compress_and_resume_keep_one_history() {
+    let lab = Lab::empty("codex-cli");
+    let id = "12345678-1234-4123-8123-123456789abc";
+    let name = format!("rollout-2026-12-01T12-00-00-{id}.jsonl");
+    let active = lab.home.join(".codex/sessions/2026/12/01").join(&name);
+    let archived = lab.home.join(".codex/archived_sessions").join(&name);
+    let cold = archived.with_extension("jsonl.zst");
+    let header = serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":"session_meta",
+        "payload":{"id":id,"session_id":id,"timestamp":"2026-12-01T12:00:00.000Z","cwd":"/blue",
+        "originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","model_provider":"openai"}});
+    let prompt = r#"{"timestamp":"2026-12-01T12:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"Cerulean","images":null,"text_elements":[],"local_images":[]}}"#;
+    let usage = r#"{"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12,"output_tokens":3,"cached_input_tokens":0,"reasoning_output_tokens":0,"total_tokens":15}}}}"#;
+    let log = format!("{header}\n{prompt}\n{usage}\n");
+    let check = |n| {
+        for _ in 0..2 {
+            assert_eq!(lab.import(), [""; 0]);
+            assert_eq!(lab.sessions(), [(id.to_string(), n, Some(12), Some(3))]);
+            assert_eq!(lab.archive.search("Cerulean", &Default::default()).unwrap().len(), 1);
+        }
+    };
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::write(&cold, zstd::encode_all(log.as_bytes(), 3).unwrap()).unwrap();
+    check(1);
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
+    fs::write(&active, &log).unwrap();
+    fs::remove_file(&cold).unwrap();
+    check(1);
+    fs::rename(&active, &archived).unwrap();
+    check(1);
+    fs::rename(&archived, &active).unwrap();
+    let answer = r#"{"timestamp":"2026-12-01T12:00:03.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Blue"}}"#;
+    fs::write(&active, format!("{log}{answer}\n")).unwrap();
+    check(2);
+}
+
+#[test]
+fn current_codex_cold_storage_keeps_the_previous_reading() {
+    let lab = Lab::staged("codex-cli");
+    let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+    let mut targets = discover_targets(&env, &SystemFileSystem);
+    let codex = targets.iter_mut().find(|t| t.adapter.id == "codex-cli").unwrap();
+    codex.adapter.adapter_version = "1.1.0".into();
+    Importer::new(lab.archive.clone()).run_with_env(&targets, Some("codex-cli"), &env, &|_| {}).unwrap();
+    let old = lab.sessions();
+    assert_eq!(old.len(), 1);
+    let plain = lab.home.join(".codex/sessions/2026/10/12/rollout-2026-10-12T14-00-00-abc123.jsonl");
+    let cold = plain.with_extension("jsonl.zst");
+    let bytes = fs::read(&plain).unwrap();
+    fs::write(&cold, zstd::encode_all(bytes.as_slice(), 3).unwrap()).unwrap();
+    fs::remove_file(&plain).unwrap();
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        assert_eq!(lab.sessions(), old);
+    }
+    fs::write(&plain, &bytes).unwrap();
+    fs::remove_file(&cold).unwrap();
+    assert_eq!(lab.import(), [""; 0]);
+    assert_eq!(lab.sessions(), old);
+}

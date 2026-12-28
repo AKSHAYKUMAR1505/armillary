@@ -3,7 +3,7 @@ name = "OpenAI Codex CLI"
 vendor = "OpenAI"
 family = "OpenAI"
 kind = "cli"
-adapter_version = "1.1.0"
+adapter_version = "1.2.0"
 store_namespace = "codex-history"
 homepage = "https://chatgpt.com/codex"
 docs_url = "https://github.com/openai/codex"
@@ -16,7 +16,9 @@ version_args = ["--version"]
 [detection.paths.macos]
 data_folders = [
     "~/.codex/sessions",
-    "$CODEX_HOME/sessions"
+    "$CODEX_HOME/sessions",
+    "~/.codex/archived_sessions",
+    "$CODEX_HOME/archived_sessions"
 ]
 config_files = [
     "~/.codex/config.toml"
@@ -25,7 +27,9 @@ config_files = [
 [detection.paths.linux]
 data_folders = [
     "~/.codex/sessions",
-    "$CODEX_HOME/sessions"
+    "$CODEX_HOME/sessions",
+    "~/.codex/archived_sessions",
+    "$CODEX_HOME/archived_sessions"
 ]
 config_files = [
     "~/.codex/config.toml"
@@ -34,7 +38,9 @@ config_files = [
 [detection.paths.windows]
 data_folders = [
     "%USERPROFILE%\\.codex\\sessions",
-    "%CODEX_HOME%\\sessions"
+    "%CODEX_HOME%\\sessions",
+    "%USERPROFILE%\\.codex\\archived_sessions",
+    "%CODEX_HOME%\\archived_sessions"
 ]
 config_files = [
     "%USERPROFILE%\\.codex\\config.toml"
@@ -44,12 +50,39 @@ config_files = [
 id = "codex-sessions"
 format = "jsonl"
 source_unit = "file_per_session"
-fixture_paths = ["sessions/**/rollout-*.jsonl"]
+fixture_paths = ["sessions/**/rollout-*.jsonl", "sessions/**/rollout-*.jsonl.zst", "archived_sessions/rollout-*.jsonl", "archived_sessions/rollout-*.jsonl.zst"]
 
 [history_sources.paths]
-macos = ["~/.codex/sessions/**/rollout-*.jsonl"]
-linux = ["~/.codex/sessions/**/rollout-*.jsonl"]
-windows = ["%USERPROFILE%\\.codex\\sessions\\**\\rollout-*.jsonl"]
+macos = [
+    "~/.codex/sessions/**/rollout-*.jsonl",
+    "~/.codex/sessions/**/rollout-*.jsonl.zst",
+    "~/.codex/archived_sessions/rollout-*.jsonl",
+    "~/.codex/archived_sessions/rollout-*.jsonl.zst",
+    "$CODEX_HOME/sessions/**/rollout-*.jsonl",
+    "$CODEX_HOME/sessions/**/rollout-*.jsonl.zst",
+    "$CODEX_HOME/archived_sessions/rollout-*.jsonl",
+    "$CODEX_HOME/archived_sessions/rollout-*.jsonl.zst"
+]
+linux = [
+    "~/.codex/sessions/**/rollout-*.jsonl",
+    "~/.codex/sessions/**/rollout-*.jsonl.zst",
+    "~/.codex/archived_sessions/rollout-*.jsonl",
+    "~/.codex/archived_sessions/rollout-*.jsonl.zst",
+    "$CODEX_HOME/sessions/**/rollout-*.jsonl",
+    "$CODEX_HOME/sessions/**/rollout-*.jsonl.zst",
+    "$CODEX_HOME/archived_sessions/rollout-*.jsonl",
+    "$CODEX_HOME/archived_sessions/rollout-*.jsonl.zst"
+]
+windows = [
+    "%USERPROFILE%\\.codex\\sessions\\**\\rollout-*.jsonl",
+    "%USERPROFILE%\\.codex\\sessions\\**\\rollout-*.jsonl.zst",
+    "%USERPROFILE%\\.codex\\archived_sessions\\rollout-*.jsonl",
+    "%USERPROFILE%\\.codex\\archived_sessions\\rollout-*.jsonl.zst",
+    "%CODEX_HOME%\\sessions\\**\\rollout-*.jsonl",
+    "%CODEX_HOME%\\sessions\\**\\rollout-*.jsonl.zst",
+    "%CODEX_HOME%\\archived_sessions\\rollout-*.jsonl",
+    "%CODEX_HOME%\\archived_sessions\\rollout-*.jsonl.zst"
+]
 
 [history_sources.mapping.session]
 meta_filter_pointer = "/type"

@@ -284,6 +284,13 @@ fn infer_home_dir(targets: &[ImportTarget], base_env: &dyn Environment) -> Optio
 /// and imported archive sessions agree on store identity.
 pub fn store_identity(adapter: &AdapterDef, data_dir: &Path) -> armillary_model::StoreIdentity {
     let canonical_root = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    // The archive is a second directory of the same Codex store. Keep the
+    // existing sessions identity across archive, restore and app upgrades.
+    let canonical_root = if adapter.id == "codex-cli" && canonical_root.ends_with("archived_sessions") {
+        canonical_root.with_file_name("sessions")
+    } else {
+        canonical_root
+    };
     let canonical_root_str = canonical_root.to_string_lossy().to_string();
     let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
     armillary_model::StoreIdentity::new(
@@ -880,7 +887,8 @@ impl Importer {
                 }
 
                 let store = store_identity(&target.adapter, data_dir);
-                let canonical_root = PathBuf::from(&store.canonical_root);
+                let canonical_root = canonical_or_same(data_dir.clone());
+                let archived = target.adapter.id == "codex-cli" && canonical_root.ends_with("archived_sessions");
 
                 let context = orrery_adapters::engine::SourceContext {
                     store: store.clone(),
@@ -918,7 +926,14 @@ impl Importer {
                     let source_id = source.id.as_deref().unwrap_or(&source.format);
                     let files: Vec<PathBuf> = retry.iter().flat_map(|noted| noted.values())
                         .filter(|p| p.store.id == store.id && p.source_id == source_id)
-                        .map(|p| canonical_root.join(&p.source_path))
+                        .filter_map(|p| {
+                            let path = if archived {
+                                p.source_path.strip_prefix("archived_sessions/")?
+                            } else {
+                                &p.source_path
+                            };
+                            Some(canonical_root.join(path))
+                        })
                         .filter(|p| source.module.is_some() || p.is_file())
                         .collect();
                     if reread && files.is_empty() {

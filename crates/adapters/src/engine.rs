@@ -3,6 +3,7 @@ use crate::boundary::{digest, ReadBoundary, MAX_SOURCE_RECORDS};
 use crate::mapping::{parse_timestamp, resolve_pointer};
 use crate::model::*;
 use crate::readers::{
+    codex,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
     sqlite::read_sqlite_bounded,
@@ -84,6 +85,9 @@ impl AdapterEngine {
             }
             let files = select_files(&root, &patterns)?;
             for file in files {
+                if codex::shadowed(&adapter.id, &file) {
+                    continue;
+                }
                 let relative = file
                     .strip_prefix(&root)?
                     .to_string_lossy()
@@ -174,7 +178,18 @@ impl AdapterEngine {
             return Err("invalid store identity".into());
         }
         let boundary = ReadBoundary::new(&context.approved_roots)?;
-        let root = Path::new(&context.store.canonical_root).canonicalize()?;
+        // Codex moves a thread to a flat sibling directory on archive. It
+        // still belongs to the active store, even if that folder no longer
+        // exists. Read only the explicitly approved directory in this pass.
+        let archived = adapter.id == "codex-cli"
+            && context.approved_roots.len() == 1
+            && context.approved_roots[0].ends_with("archived_sessions")
+            && context.approved_roots[0].with_file_name("sessions") == Path::new(&context.store.canonical_root);
+        let root = if archived {
+            context.approved_roots[0].canonicalize()?
+        } else {
+            Path::new(&context.store.canonical_root).canonicalize()?
+        };
         if let Some(module_name) = &source.module {
             return crate::modules::dispatch_module_batches(
                 module_name,
@@ -197,6 +212,10 @@ impl AdapterEngine {
             if !matches_source(source, context, env, file)? {
                 return Err(format!("manifest path not declared by source: {relative}").into());
             }
+            if codex::shadowed(&adapter.id, file) {
+                continue;
+            }
+            let relative = if archived { format!("archived_sessions/{relative}") } else { relative };
             batches.push(Self::read_source(
                 adapter, source, context, &boundary, file, &relative,
             ));
@@ -249,7 +268,10 @@ impl AdapterEngine {
                 provenance.checkpoint.digest = checksum;
                 Raw::Rows(rows)
             } else {
-                let bytes = boundary.read(file)?;
+                let mut bytes = boundary.read(file)?;
+                if adapter.id == "codex-cli" && relative.ends_with(".jsonl.zst") {
+                    bytes.bytes = codex::decompress(&bytes.bytes)?;
+                }
                 provenance.file_identity = bytes.file_identity;
                 provenance.checkpoint.offset = bytes.bytes.len() as u64;
                 provenance.checkpoint.digest = digest(&bytes.bytes);
@@ -389,7 +411,11 @@ fn matches_source(
         return Err("source has no paths for this platform".into());
     };
     for pattern in patterns {
-        let expanded = crate::path_expansion::expand_path(pattern, env.os(), env)?;
+        let expanded = match crate::path_expansion::expand_path(pattern, env.os(), env) {
+            // An optional Codex home is additional to the default location.
+            Err(crate::path_expansion::PathError::UnresolvedEnv(name)) if name == "CODEX_HOME" => continue,
+            result => result?,
+        };
         let full = if expanded.is_absolute() {
             expanded
         } else {
