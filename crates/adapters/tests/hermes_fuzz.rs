@@ -441,7 +441,7 @@ fn push_row(sql: &mut String, rows: &mut Vec<GenRow>, mut r: GenRow, uids_json: 
 /// Build one random current-schema history: logical messages whose copies follow the shapes
 /// Hermes leaves behind (a live row, a compaction clone, a summary carrier, a rewind, a rewind
 /// after a clone, a compacted original whose carrier was rewound, two live rows behind an archived
-/// copy), with repeated provider tool-call ids and per-occurrence uids. A copy has the calls of the
+/// copy, the same words twice at one time), some copies with an id of their own as a backfill gives them, with repeated provider tool-call ids and per-occurrence uids. A copy has the calls of the
 /// message it was made from, now and then with shortened arguments, as a prune leaves them.
 fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
     let mut sql = String::new();
@@ -459,7 +459,7 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
         };
         let identity = if rng.chance(4, 5) { Some(g as u32 + 1) } else { None };
         // The generations of this logical message, in id order: (active, compacted) per copy.
-        let shape = rng.below(7);
+        let shape = rng.below(8);
         let copies: Vec<(i64, i64)> = match shape {
             0 => vec![(1, 0)],
             1 => vec![(0, 0), (1, 0)],
@@ -467,12 +467,14 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
             3 => vec![(0, 0)],
             4 => vec![(0, 0), (0, 0)],
             5 => vec![(0, 1), (0, 0)],
-            _ => vec![(0, 1), (1, 0), (1, 0)],
+            6 => vec![(0, 1), (1, 0), (1, 0)],
+            _ => vec![(1, 0), (1, 0)],
         };
         // Clones are byte-exact copies and share the timestamp (the protected tail is copied
         // into each generation: same role/content/timestamp); a carrier has a content and a
         // timestamp of its own.
         let shared = text(rng);
+        let own_ids = matches!(shape, 1 | 4 | 7) && rng.chance(1, 2);
         let first_id = rows.len() as i64 + 1;
         let shared_ts = 1000.0 + first_id as f64;
         let display_order = match rng.below(10) {
@@ -483,7 +485,7 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
         let role: &'static str = if rng.chance(1, 2) { "user" } else { "assistant" };
         let mut first_calls: Vec<GenCall> = Vec::new();
         for (copy_index, (active, compacted)) in copies.iter().enumerate() {
-            let is_clone = shape == 1 || shape == 4 || shape == 6;
+            let is_clone = matches!(shape, 1 | 4 | 6 | 7);
             let content = if copies.len() > 1 && !is_clone {
                 text(rng)
             } else {
@@ -529,7 +531,10 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
                     id: 0,
                     role,
                     content,
-                    uid: uid.clone(),
+                    uid: match &uid {
+                        Some(uid) if own_ids => Some(format!("{uid}_{copy_index}")),
+                        _ => uid.clone(),
+                    },
                     identity,
                     display_order,
                     active: *active,
@@ -583,8 +588,8 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
 /// carrier with other words is a message of its own. A removed
 /// row (active = 0, compacted = 0) never shows and hides its logical message when it is the
 /// newest copy; a message shows once, the live row first, then the newest, ordered by its first
-/// copy's display_order (else id). Several live rows of one message_uid all show, and the first
-/// stands for the archived copies. Beyond Hermes: when the copies differ, the longest one that is
+/// copy's display_order (else id). Several live rows of one message all show, each where it was
+/// written, and the first stands for the archived copies. Different ids are different messages. Beyond Hermes: when the copies differ, the longest one that is
 /// not another live row shows, because it has what was really said. Returns the native ids of the conversation and of the taken
 /// back turns, in display order.
 fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
@@ -661,8 +666,7 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
         best.unwrap()
     };
 
-    // Union-find: rows that share the display key, or a message_uid with equal content, are
-    // copies of one logical message.
+    // Union-find: rows that share a message_uid with equal content are copies of one message.
     let n = rows.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], x: usize) -> usize {
@@ -678,17 +682,6 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
         }
     }
 
-    let mut by_display: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        let k = display_key(r);
-        match by_display.get(&k) {
-            Some(&j) => union(&mut parent, i, j),
-            None => {
-                by_display.insert(k, i);
-            }
-        }
-    }
-
     let mut by_uid: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         if let Some(uid) = r.uid.as_deref().filter(|u| !u.is_empty()) {
@@ -699,6 +692,23 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
                     by_uid.insert(k, i);
                 }
             }
+        }
+    }
+
+    // Equal words at one time are copies too, but never when both messages have an id and the ids
+    // differ, except that a newer row replaces an older one that is removed as a whole.
+    let keys: Vec<String> = rows.iter().map(display_key).collect();
+    for i in 0..n {
+        let Some(j) = (0..i).rev().find(|&j| keys[j] == keys[i]) else { continue };
+        let (older, newer) = (find(&mut parent, j), find(&mut parent, i));
+        let all = |parent: &mut Vec<usize>, root: usize| -> Vec<usize> {
+            (0..n).filter(|&k| find(parent, k) == root).collect()
+        };
+        let (older_rows, newer_rows) = (all(&mut parent, older), all(&mut parent, newer));
+        let has_id = |group: &[usize]| group.iter().any(|&k| rows[k].uid.is_some());
+        let replaced = older_rows.iter().all(|&k| removed(&rows[k]) && k < i);
+        if !has_id(&older_rows) || !has_id(&newer_rows) || replaced {
+            union(&mut parent, j, i);
         }
     }
 
@@ -735,16 +745,20 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
                 .filter(|&&i| !removed(&rows[i]))
                 .max_by_key(|&&i| (rows[i].active == 1, rows[i].id))
                 .unwrap();
-            let lives: Vec<usize> = g
-                .iter()
-                .copied()
-                .filter(|&i| rows[i].active == 1 && rows[i].uid.is_some() && rows[i].uid == rows[shown].uid)
-                .collect();
-            for &i in lives.iter().skip(1) {
-                conv.push((rows[i].display_order.unwrap_or(rows[i].id), rows[i].id, rows[i].id.to_string()));
+            let lives: Vec<usize> = g.iter().copied().filter(|&i| rows[i].active == 1).collect();
+            let id_is_live_again = |i: usize| {
+                rows[i].uid.is_some()
+                    && rows.iter().any(|r| r.active == 1 && r.id != rows[i].id && r.uid == rows[i].uid)
+            };
+            if lives.len() < 2 && !lives.iter().any(|&i| id_is_live_again(i)) {
+                conv.push((position, first_id, rows[most(g, shown)].id.to_string()));
+                continue;
             }
-            let shown = lives.first().copied().unwrap_or(shown);
-            conv.push((position, first_id, rows[most(g, shown)].id.to_string()));
+            // Every live row has the place where it was written.
+            conv.push((rows[lives[0]].id, rows[lives[0]].id, rows[most(g, lives[0])].id.to_string()));
+            for &i in &lives[1..] {
+                conv.push((rows[i].id, rows[i].id, rows[i].id.to_string()));
+            }
         }
     }
     conv.sort();

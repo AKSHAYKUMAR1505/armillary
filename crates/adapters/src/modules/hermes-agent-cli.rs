@@ -460,11 +460,12 @@ fn display_key(row: &HermRow) -> DisplayKey {
 /// (persistence/sqlite/conversation/_store/messages.py:1144-1216): rows come in id order; the
 /// display set is the active or compacted rows (messages_sql.py:53), and a removed row
 /// (active = 0, compacted = 0) never shows, it only hides its logical message when it is the
-/// newest copy. Copies of one logical message share the display key, or a message_uid and what
-/// uid_key compares; a summary carrier with other words is a message of its own and stays beside
-/// the original, so no stored words are lost. Copies show once, the live row first, then the
+/// newest copy. Copies of one logical message share a message_uid and what uid_key compares, or the
+/// display key when their ids do not say otherwise. A copy with other words (a summary, or a text
+/// Hermes rewrote) is a message of its own here and stays beside the original, so no stored words
+/// are lost. Copies show once, the live row first, then the
 /// newest, ordered by the first copy's display_order (else its id); when Hermes shortened one of
-/// them, the full one shows. Several live rows with one message_uid all show, as in Hermes. Only a
+/// them, the full one shows. Several live rows of one message all show, as in Hermes. Only a
 /// message whose newest copy is removed is really gone from the display; those turns are taken
 /// back. Returns the rows of the conversation and of the taken back turns, each in display order.
 fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, Vec<&HermRow>) {
@@ -475,8 +476,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         r.active.unwrap_or(1) == 1 || (has_compacted && r.compacted.unwrap_or(0) == 1)
     };
 
-    // Union-find over the rows: copies of one logical message share the display key (across
-    // segments and uid backfills) or a message_uid and what uid_key compares.
+    // Union-find over the rows: first the copies that share a message_uid and what uid_key compares.
     let n = rows.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], x: usize) -> usize {
@@ -492,22 +492,6 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         }
     }
 
-    let mut by_display: std::collections::HashMap<DisplayKey, usize> =
-        std::collections::HashMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        // Without a time, two equal texts can just as well be said twice.
-        if row.ts.is_none() {
-            continue;
-        }
-        let key = display_key(row);
-        match by_display.get(&key) {
-            Some(&j) => union(&mut parent, i, j),
-            None => {
-                by_display.insert(key, i);
-            }
-        }
-    }
-
     let mut by_uid: std::collections::HashMap<(String, UidKey), usize> =
         std::collections::HashMap::new();
     for (i, row) in rows.iter().enumerate() {
@@ -518,6 +502,34 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
                 None => {
                     by_uid.insert(key, i);
                 }
+            }
+        }
+    }
+
+    // Then the display key, for copies written before Hermes gave rows an id, or given one each
+    // afterwards. Two different ids are two messages, also with equal words at one time, unless the
+    // older one is removed: that is the copy the newer row replaced.
+    let uid = |i: usize| rows[i].message_uid.as_deref().filter(|u| !u.is_empty());
+    // Per root: the id, whether every row is removed, and the last row.
+    let mut about: Vec<(Option<&str>, bool, usize)> =
+        (0..n).map(|i| (uid(i), removed(&rows[i]), i)).collect();
+    for i in 0..n {
+        let root = find(&mut parent, i);
+        about[root] = (uid(i), about[root].1 && removed(&rows[i]), i.max(about[root].2));
+    }
+    let mut by_display: std::collections::HashMap<DisplayKey, usize> =
+        std::collections::HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        // Without a time, two equal texts can just as well be said twice.
+        if row.ts.is_none() {
+            continue;
+        }
+        if let Some(j) = by_display.insert(display_key(row), i) {
+            let (old, new) = (find(&mut parent, j), find(&mut parent, i));
+            let (a, b) = (about[old], about[new]);
+            if a.0.is_none() || b.0.is_none() || (a.1 && a.2 < i) {
+                union(&mut parent, old, new);
+                about[new] = (b.0.or(a.0), a.1 && b.1, a.2.max(b.2));
             }
         }
     }
@@ -552,6 +564,13 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     fn live(row: &HermRow) -> bool {
         row.active.unwrap_or(1) == 1
     }
+    // How many live rows each id has, whatever they say.
+    let mut live_rows: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for i in (0..n).filter(|&i| live(&rows[i])) {
+        if let Some(uid) = uid(i) {
+            *live_rows.entry(uid).or_default() += 1;
+        }
+    }
     // With the display position and the id of the first copy, which decides between equal positions.
     let mut conversation: Vec<((i64, i64), &HermRow)> = Vec::new();
     let mut taken_back: Vec<((i64, i64), &HermRow)> = Vec::new();
@@ -577,14 +596,20 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
                 .filter(|r| !removed(r))
                 .max_by_key(|r| (live(r), r.id))
                 .unwrap();
-            // Hermes shows every live row of a message_uid, also when there are several. The first
-            // of them stands for the archived copies.
-            let mut same_uid = group.iter().filter(|r| {
-                live(r) && r.message_uid.is_some() && r.message_uid == shown.message_uid
-            });
-            let shown = same_uid.next().unwrap_or(shown);
-            conversation.extend(same_uid.map(|r| ((r.display_order.unwrap_or(r.id), r.id), *r)));
-            conversation.push((position, fullest(group, shown)));
+            // Hermes shows every live row. Several live rows of one message each keep the place
+            // where they were written, and the first of them stands for the archived copies.
+            let lives: Vec<_> = group.iter().copied().filter(|r| live(r)).collect();
+            let several = lives.len() > 1
+                || lives.first().and_then(|r| r.message_uid.as_deref())
+                    .is_some_and(|uid| live_rows.get(uid).is_some_and(|&count| count > 1));
+            if !several {
+                conversation.push((position, fullest(group, shown)));
+                continue;
+            }
+            for (i, row) in lives.into_iter().enumerate() {
+                let row_position = (row.id, row.id);
+                conversation.push((row_position, if i == 0 { fullest(group, row) } else { row }));
+            }
         }
     }
     conversation.sort_by_key(|(position, _)| *position);

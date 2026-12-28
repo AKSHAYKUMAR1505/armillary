@@ -788,6 +788,44 @@ fn live_rows_with_one_uid_all_stay() {
     assert_eq!(blocks(&sessions[0]), ["text:again", "text:again", "text:something else"]);
 }
 
+/// Different ids are different messages, also with the same words at the same time.
+#[test]
+fn equal_words_at_one_time_with_two_ids_stay_two_messages() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, message_uid) VALUES
+            ('s1', 'assistant', 'tick', 1001.0, 1, 0, 'uid-a'),
+            ('s1', 'assistant', 'tick', 1001.0, 1, 0, 'uid-b'),
+            ('s1', 'assistant', 'tock', 1002.0, 0, 1, 'uid-c'),
+            ('s1', 'assistant', 'tock', 1002.0, 1, 0, 'uid-d');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(blocks(&sessions[0]), ["text:tick", "text:tick", "text:tock", "text:tock"]);
+}
+
+/// Several live rows with one id each stay where they were written, with a shared display_order too
+/// (uid_projection.py, slot, and _store/messages.py, _dedupe_display_generations).
+#[test]
+fn live_rows_with_one_uid_keep_their_own_places() {
+    for orders in [[2, 2, 3, 4], [9, 9, 3, 9], [1, 1, 3, 1]] {
+        let [archived, first, between, second] = orders;
+        let sessions = read(&format!(
+            r#"{SCHEMA_UID}
+            INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+            INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_order, message_uid) VALUES
+                ('s1', 'user', 'again', 1001.0, 0, 1, {archived}, 'uid-1'),
+                ('s1', 'user', 'again', 1001.0, 1, 0, {first}, 'uid-1'),
+                ('s1', 'user', 'between', 1002.0, 1, 0, {between}, 'uid-2'),
+                ('s1', 'user', 'again, once more', 1003.0, 1, 0, {second}, 'uid-1');
+            "#
+        ));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(blocks(&sessions[0]), ["text:again", "text:between", "text:again, once more"]);
+    }
+}
+
 /// A summary written into a copy of a message with tool calls does not replace that message.
 #[test]
 fn a_summary_in_a_copy_of_a_tool_call_keeps_both() {
