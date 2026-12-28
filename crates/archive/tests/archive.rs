@@ -1052,3 +1052,131 @@ fn projects_of_an_agent_are_listed_once() {
     assert_eq!(projects, ["/x/one", "/x/two"]);
     assert!(a.projects_of_agent("nobody").unwrap().is_empty());
 }
+
+/// Sessions of two agents in two projects. Many hits are equal, so that their order comes from the session, message and block.
+fn many_hits(path: &std::path::Path) -> Archive {
+    let a = Archive::open(path).unwrap();
+    for (n, name) in ["one", "two"].into_iter().enumerate() {
+        a.register_agent(&agent(name)).unwrap();
+        for s in 0..6i64 {
+            let mut b = batch(8, 1, &format!("/{name}/{s}"));
+            b.source.adapter_id = name.into();
+            let session = &mut b.sessions[0].session;
+            session.agent_id = name.into();
+            session.project_root = Some(if s % 2 == 0 { "/even" } else { "/odd" }.into());
+            // Two sessions begin at the same time and one has no time.
+            session.started_at = (s > 0).then_some(1_700_000_000_000 + s / 2 * 1_000_000);
+            session.provenance = b.source.clone();
+            for (m, message) in b.sessions[0].messages.iter_mut().enumerate() {
+                let m = m as i64;
+                message.at = (m != 3).then_some(1_700_000_000_000 + s / 2 * 1_000_000 + m * 300_000);
+                let text = format!("lantern {}{}", "lantern ".repeat((m % 3) as usize), if m == n as i64 { "rare" } else { "fixture" });
+                message.blocks = vec![ContentBlock::Text { text: text.clone() }, ContentBlock::Text { text }];
+            }
+            assert!(a.import_batch(&b).unwrap().applied);
+        }
+    }
+    a
+}
+
+/// Every filter alone and together. The dates cut through sessions, and hits without a time are in the archive.
+fn filters() -> Vec<SearchFilter> {
+    let (from, to) = (1_700_001_000_000 + 600_000, 1_700_002_000_000 + 900_000);
+    let mut all = vec![];
+    for agent in [None, Some("one".to_string())] {
+        for project in [None, Some("/odd".to_string()), Some("/none".to_string())] {
+            for (from, to) in [(None, None), (Some(from), None), (None, Some(to)), (Some(from), Some(to))] {
+                all.push(SearchFilter { agent: agent.clone(), project: project.clone(), from, to, ..Default::default() });
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn search_gives_the_same_pages_as_sorting_every_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = many_hits(&dir.path().join("archive.db"));
+    let db = rusqlite::Connection::open(dir.path().join("archive.db")).unwrap();
+    let mut sorted = db.prepare(&format!(
+        "SELECT session_id,seq,block_index,at,snippet(search_index,0,'{HIT_START}','{HIT_END}',' ... ',12),-bm25(search_index)
+         FROM search_index WHERE search_index MATCH ?1 AND (?2 IS NULL OR agent_id=?2) AND (?3 IS NULL OR project_root=?3)
+           AND (?4 IS NULL OR at>=?4) AND (?5 IS NULL OR at<=?5)
+         ORDER BY bm25(search_index),session_id,seq,block_index")).unwrap();
+    for query in ["lantern", "rare", "lantern fixture", "missing"] {
+        for f in filters() {
+            let want: Vec<(String, u32, u32, Option<i64>, String, f64)> = sorted
+                .query_map(rusqlite::params![query, f.agent, f.project, f.from, f.to], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                }).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            for (limit, offset) in [(201, 0), (7, 0), (7, 5), (1, 500)] {
+                let page = SearchFilter { limit: Some(limit), offset: Some(offset), ..f.clone() };
+                let found = a.search_hits(query, &page).unwrap();
+                let got: Vec<_> = found.hits.into_iter()
+                    .map(|h| (h.session_id, h.seq, h.block_index, h.at, h.snippet, h.score)).collect();
+                let want: Vec<_> = want.iter().skip(offset as usize).take(limit as usize).cloned().collect();
+                assert!(!found.newest_first);
+                assert_eq!(got, want, "{query} {page:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn too_many_hits_to_rank_come_newest_first_and_are_the_same_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = many_hits(&dir.path().join("archive.db"));
+    for f in filters() {
+        let all = SearchFilter { limit: Some(201), ..f.clone() };
+        let ranked = a.search_ranking("lantern", &all, 192).unwrap();
+        assert!(!ranked.newest_first, "all 192 hits are ranked");
+        let listed = a.search_ranking("lantern", &all, 191).unwrap();
+        assert!(listed.newest_first);
+        let place = |h: &SearchResult| {
+            let started = a.get_session(&h.session_id).unwrap().unwrap().started_at;
+            (std::cmp::Reverse(started), h.session_id.clone(), std::cmp::Reverse((h.seq, h.block_index)))
+        };
+        let mut same = ranked.hits;
+        same.sort_by_key(place);
+        assert_eq!(listed.hits.iter().map(place).collect::<Vec<_>>(), same.iter().map(place).collect::<Vec<_>>(), "{f:?}");
+        for (listed, ranked) in listed.hits.iter().zip(&same) {
+            assert_eq!((&listed.message_id, listed.at, &listed.snippet), (&ranked.message_id, ranked.at, &ranked.snippet));
+        }
+        let page = SearchFilter { limit: Some(5), offset: Some(3), ..f };
+        let want: Vec<_> = listed.hits.into_iter().skip(3).take(5).collect();
+        assert_eq!(a.search_ranking("lantern", &page, 191).unwrap().hits, want);
+    }
+}
+
+#[test]
+fn a_search_reads_only_the_rows_of_its_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let a = many_hits(&path);
+    let page = SearchFilter { limit: Some(5), ..Default::default() };
+    let first = a.search("lantern", &page).unwrap();
+    let newest = a.search_ranking("lantern", &page, 0).unwrap().hits;
+    // Reading any other row is an error now.
+    let shown: Vec<String> = first.iter().chain(&newest).map(|h| format!("'{}'", h.message_id)).collect();
+    rusqlite::Connection::open(&path).unwrap().execute(&format!(
+        "DELETE FROM search_index_content WHERE id IN (SELECT rowid FROM search_rows WHERE message_id NOT IN ({}))",
+        shown.join(",")), []).unwrap();
+    assert_eq!(a.search("lantern", &page).unwrap(), first);
+    assert_eq!(a.search_ranking("lantern", &page, 0).unwrap().hits, newest);
+}
+
+#[test]
+fn session_heads_are_what_the_records_say() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = many_hits(&dir.path().join("archive.db"));
+    let sessions = a.sessions_query(&SessionFilter::default()).unwrap().items;
+    let mut ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    ids.push("missing");
+    let heads = a.session_heads(&ids).unwrap();
+    assert_eq!((sessions.len(), heads.len()), (12, 12));
+    for s in sessions {
+        let head = &heads[&s.id];
+        assert_eq!((&head.agent_id, &head.project_root, &head.title, head.started_at),
+            (&s.agent_id, &s.project_root, &s.title, s.started_at));
+    }
+}

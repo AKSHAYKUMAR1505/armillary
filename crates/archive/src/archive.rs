@@ -15,7 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod search;
 mod search_refresh;
+pub use search::{SearchHits, SessionHead};
 pub use search_refresh::ImportGuard;
 
 /// Private-use sentinels that wrap a hit inside an FTS snippet. Source text can legitimately
@@ -1047,50 +1049,6 @@ impl Archive {
             limit,
             offset,
         })
-    }
-    pub fn search(&self, query: &str, f: &SearchFilter) -> Result<Vec<SearchResult>> {
-        let terms = query
-            .split_whitespace()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if terms.is_empty() {
-            return Ok(vec![]);
-        }
-        let conn = self.conn.lock().unwrap();
-        let sql = format!("SELECT session_id,message_id,seq,block_index,kind,snippet(search_index,0,'{HIT_START}','{HIT_END}',' ... ',12),bm25(search_index),at FROM search_index WHERE search_index MATCH ?1 AND (?2 IS NULL OR agent_id=?2) AND (?3 IS NULL OR project_root=?3) AND (?4 IS NULL OR at>=?4) AND (?5 IS NULL OR at<=?5) ORDER BY bm25(search_index),session_id,seq,block_index LIMIT ?6 OFFSET ?7");
-        let mut s = conn.prepare(&sql)?;
-        let v = s
-            .query_map(
-                params![
-                    terms,
-                    f.agent,
-                    f.project,
-                    f.from,
-                    f.to,
-                    // 201 so a caller paging with limit 200 can ask for one extra row to learn has_more.
-                    f.limit.unwrap_or(20).clamp(1, 201),
-                    f.offset.unwrap_or(0)
-                ],
-                |r| {
-                    Ok(SearchResult {
-                        session_id: r.get(0)?,
-                        message_id: r.get(1)?,
-                        seq: r.get(2)?,
-                        block_index: r.get(3)?,
-                        kind: if r.get::<_, String>(4)? == "tool" {
-                            HitKind::Tool
-                        } else {
-                            HitKind::Message
-                        },
-                        snippet: r.get(5)?,
-                        score: -r.get::<_, f64>(6)?,
-                        at: r.get(7)?,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(v)
     }
     pub fn live_list(&self) -> Result<Vec<Live>> {
         let conn = self.conn.lock().unwrap();
