@@ -153,8 +153,9 @@ impl Archive {
             });
             match joined {
                 Ok(true) => tx.commit()?,
-                Err(err @ ArchiveError::Sqlite(_)) => return Err(err),
-                // An unreadable or uncertain copy stays. Dropping the transaction rolls it back.
+                Err(ArchiveError::Sqlite(e)) if !only_one_record(&e) => return Err(e.into()),
+                // An unreadable, damaged or uncertain copy stays, and the next start tries it again. Dropping the
+                // transaction rolls it back. The others go on.
                 _ => {}
             }
             copies.pop();
@@ -205,6 +206,15 @@ fn has_space(free: Option<u64>) -> bool {
 /// The size of the log's file. It can be a long one with few pages in it, when the log has just started again.
 fn log_bytes(db: &Connection) -> u64 {
     db.path().and_then(|path| std::fs::metadata(format!("{path}-wal")).ok()).map_or(0, |file| file.len())
+}
+
+/// Whether an error can come from the rows of one copy. Any other one, such as a locked, full or unreadable
+/// archive, would meet the other copies too.
+fn only_one_record(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        None | Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch | ErrorCode::DatabaseCorrupt)
+    )
 }
 
 fn data_version(db: &Connection) -> rusqlite::Result<i64> {
@@ -302,7 +312,7 @@ fn prepare_page(
     let (mut writes, mut bytes) = (0, 0);
     let mut hit = db.prepare_cached(
         "SELECT kind,block_index,
-                CASE WHEN (kind='tool' AND ?4<2) OR instr(text,char(0))>0 THEN text END
+                CASE WHEN (kind='tool' AND ?4<4) OR instr(text,char(0))>0 THEN text END
          FROM search_index
          WHERE rowid=?1 AND session_id=?2 AND message_id=?3",
     )?;
@@ -349,7 +359,7 @@ fn prepare_page(
             if !page.rows.is_empty() && bytes + old.len() > MAX_BYTES {
                 break;
             }
-            let new = if kind == "tool" && version < 2 {
+            let new = if kind == "tool" && version < 4 {
                 let block = cache
                     .get(&mut payload, db_version, sid, mid)?
                     .and_then(|m| m.blocks.get(index as usize));

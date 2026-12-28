@@ -1315,8 +1315,9 @@ fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
 }
 // Older builds name all three columns on insert. Leave the archive schema version alone:
 // their writes get NULL. Version 1 still escaped string-encoded function arguments.
-// Version 2 could include NULs, which truncate parts of FTS5 snippets.
-const SEARCH_TEXT_VERSION: i64 = 3;
+// Version 2 could include NULs, which truncate parts of FTS5 snippets. Version 3 wrote numbers in
+// string-encoded function arguments in another way than the agent did.
+const SEARCH_TEXT_VERSION: i64 = 4;
 const HAS_SEARCH_VERSION: &str =
     "SELECT 1 FROM pragma_table_info('search_rows') WHERE name='text_version'";
 
