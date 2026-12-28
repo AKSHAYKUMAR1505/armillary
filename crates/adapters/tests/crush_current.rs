@@ -130,6 +130,29 @@ fn a_message_of_only_shell_command_is_not_empty() {
     );
 }
 
+/// Crush writes created_at with one-second resolution and random UUID message ids. Upstream
+/// breaks ties by rowid (internal/db/sql/messages.sql:14-20), the insertion order. The old reader
+/// used the random id as the tiebreak, so a message written later in the same second could show
+/// first when its UUID sorts earlier.
+#[test]
+fn equal_times_are_ordered_by_insertion_not_random_id() {
+    let sql = SCHEMA.to_string() + r#"
+        INSERT INTO sessions VALUES ('s1', NULL, 'T', 2, 0, 0, 0.0, 2000, 1000);
+        INSERT INTO messages (id, session_id, role, parts, model, created_at, updated_at) VALUES
+            ('zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz', 's1', 'user', '[{"type":"text","data":{"text":"written first"}}]', NULL, 1001, 1001),
+            ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 's1', 'assistant', '[{"type":"text","data":{"text":"written second"}}]', NULL, 1001, 1001);
+    "#;
+    let sessions = read(&sql);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:written first",
+            "text:written second",
+        ]
+    );
+}
+
 /// Text, tool calls, tool results and code parts read the same as before.
 #[test]
 fn the_known_part_types_are_unchanged() {

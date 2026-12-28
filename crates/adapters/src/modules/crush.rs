@@ -171,13 +171,17 @@ pub fn read_from_snapshot(
                 "NULL"
             };
 
+            // Crush writes created_at with one-second resolution (internal/db/sql/messages.sql:35)
+            // and random UUID message ids (internal/message/message.go:325-327). Upstream breaks
+            // ties by rowid (internal/db/sql/messages.sql:14-20), the insertion order. Using the
+            // random id as the tiebreak can show a later message first.
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC, id ASC",
+                "SELECT id, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC, rowid ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_parts { "parts" } else { "NULL" },
                 if has_model { "model" } else { "NULL" },
                 m_created_col,
-                msg_cols.contains("created_at").then(|| "created_at").unwrap_or("id")
+                msg_cols.contains("created_at").then(|| "created_at").unwrap_or("rowid")
             );
 
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
