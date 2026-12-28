@@ -3,9 +3,9 @@
 # Usage: tools/test-all.sh [log-dir] [suite...]   (default log dir: ./test-logs under the repo root)
 # Set ARMILLARY_OFFLINE=1 to run cargo without network access (crates must already be cached).
 # Suites: crates (the Rust workspace, crates/*), app (the Tauri app crate, app/src-tauri, its own
-# workspace), web (vitest in app, design, ui/orrery, ui/folio and ui/firstrun) and release (the release
-# script). Without a suite all four run, one after the other. CI runs them on machines of their own, and the
-# app suite in two parts (ARMILLARY_APP_PART=1/2 and 2/2).
+# workspace), web (vitest in app, design and every package in ui/) and release (the release script).
+# Without a suite all four run, one after the other. CI runs them on machines of their own, and the app
+# suite in two parts (ARMILLARY_APP_PART=1/2 and 2/2).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOG="${1:-$ROOT/test-logs}"
@@ -54,7 +54,10 @@ if wants app; then
 fi
 
 if wants web; then
-  for p in app design ui/orrery ui/folio ui/firstrun; do
+  # Every package that names vitest, so a new one under ui/ is tested without a change here.
+  for d in "$ROOT/app" "$ROOT/design" "$ROOT"/ui/*; do
+    grep -qs '"vitest"' "$d/package.json" || continue
+    p="${d#"$ROOT"/}"
     name="vitest-$(echo "$p" | tr / -)"
     (cd "$ROOT/$p" && npx vitest run 2>&1) > "$LOG/$name.txt" || status=1
   done
