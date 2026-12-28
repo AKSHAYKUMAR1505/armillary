@@ -284,6 +284,13 @@ fn infer_home_dir(targets: &[ImportTarget], base_env: &dyn Environment) -> Optio
 /// and imported archive sessions agree on store identity.
 pub fn store_identity(adapter: &AdapterDef, data_dir: &Path) -> armillary_model::StoreIdentity {
     let canonical_root = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    // The archive is a second directory of the same Codex store. Keep the
+    // existing sessions identity across archive, restore and app upgrades.
+    let canonical_root = if adapter.id == "codex-cli" && canonical_root.ends_with("archived_sessions") {
+        canonical_root.with_file_name("sessions")
+    } else {
+        canonical_root
+    };
     let canonical_root_str = canonical_root.to_string_lossy().to_string();
     let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
     armillary_model::StoreIdentity::new(
@@ -871,6 +878,7 @@ impl Importer {
                 error,
             };
 
+            let mut visited_codex = std::collections::HashSet::new();
             for data_dir in &target.data_dirs {
                 if self.cancelled() {
                     return Err(IMPORT_CANCELLED.to_string());
@@ -881,10 +889,23 @@ impl Importer {
 
                 let store = store_identity(&target.adapter, data_dir);
                 let canonical_root = PathBuf::from(&store.canonical_root);
-
+                let codex = target.adapter.id == "codex-cli";
+                let approved_roots = if codex {
+                    // A fork can refer to a prefix in the other directory. Group
+                    // only roots already approved for this particular Codex home.
+                    if !visited_codex.insert(store.id.clone()) {
+                        continue;
+                    }
+                    target.data_dirs.iter()
+                        .filter(|dir| dir.exists() && store_identity(&target.adapter, dir).id == store.id)
+                        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+                        .collect()
+                } else {
+                    vec![canonical_root.clone()]
+                };
                 let context = orrery_adapters::engine::SourceContext {
                     store: store.clone(),
-                    approved_roots: vec![canonical_root.clone()],
+                    approved_roots,
                     installation_id: None,
                     generation: 1,
                     revision: 1,
@@ -919,7 +940,7 @@ impl Importer {
                     let files: Vec<PathBuf> = retry.iter().flat_map(|noted| noted.values())
                         .filter(|p| p.store.id == store.id && p.source_id == source_id)
                         .map(|p| canonical_root.join(&p.source_path))
-                        .filter(|p| source.module.is_some() || p.is_file())
+                        .filter(|p| codex || source.module.is_some() || p.is_file())
                         .collect();
                     if reread && files.is_empty() {
                         continue;
@@ -1117,7 +1138,7 @@ impl Importer {
                     let read = self.reading(|| {
                         // Plain file adapters can re-open only the noted manifest
                         // entries, with the same adapter and approved-root checks.
-                        if reread && source.module.is_none() {
+                        if reread && !codex && source.module.is_none() {
                             return AdapterEngine::read_manifest(&target.adapter, source, &context, env, &files)
                                 .map(|batches| { ended = import(batches); });
                         }

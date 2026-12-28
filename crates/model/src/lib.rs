@@ -31,6 +31,11 @@ pub fn normalized_session_id(store_id: &str, native_id: Option<&str>, source_pat
         None => stable_id("session-path", &[store_id, source_path]),
     }
 }
+/// The native id of the turns that a user or the agent took back in a session, see "Turns that were taken
+/// back" in CONTRACT.md.
+pub fn taken_back_id(native_id: &str) -> String {
+    format!("{native_id}#taken-back")
+}
 pub fn stable_message_id(session_id: &str, native_id: &str) -> String {
     stable_id("message", &[session_id, native_id])
 }

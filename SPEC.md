@@ -100,6 +100,10 @@ For these four agents the other copy is kept too, as a separate **Saved copy** t
 
 A file that got shorter and then goes on differently is refused, and the Field Guide names it, until it is as long as before. A Cline session whose messages have ids is refused until it agrees again. So are conflicting copies of the other agents, and a replacement of an agent's own file. Messages that only the rewritten file had are not kept when it is read again with as many messages as before.
 
+### Turns that were taken back
+
+An agent can leave turns in its file that the user or the agent took back with a rewind. They are not part of the conversation any more, but the user saw them, so they are kept in one session next to it, "Taken back: …", whose parent is the conversation. When a file says that turns were taken back that the archive has inside the conversation, they move there in the same transaction, with their tokens. An older copy of the file that still has them inside the conversation adds nothing.
+
 The archive migrates v1 to v2 atomically, preserving transcript content in an unresolved legacy store and recording identity/lifecycle diagnostics rather than guessing profiles or promoting old live state to evidence. Private archive and SQLite snapshot permissions are enforced and tested on macOS. Logical deletion is immediate; compaction and the application's private retention policy govern free-page remnants.
 
 ## 5. Adapters and read boundaries

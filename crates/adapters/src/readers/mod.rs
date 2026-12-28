@@ -1,6 +1,8 @@
+pub(crate) mod codex;
 pub mod json;
 pub mod jsonl;
 pub mod markdown;
+pub(crate) mod qwen;
 pub mod sqlite;
 
 /// Strip one UTF-8 signature for parsing only. Checkpoints still cover the original bytes.

@@ -42,6 +42,9 @@ hashes, platform-native byte encodings or hidden adapter-version inputs.
   explicit missing message-ID pointer never falls back to a session's `id` field.
 - Source: `H("source", [store_id, relative_source_path])`.
 - Native usage observation: `H("usage", [session_id, native_event_id])`.
+- Turns that were taken back: some agents leave them in the file of the session after a
+  rewind. They are a session of their own, with the session's native ID followed by
+  `#taken-back` as native ID and the session as parent, never part of the conversation.
 - Source-position usage: `H("usage-path", [session_id, source_key,
   generation_decimal, record_position_decimal])`.
 - Session-summary usage: `H("usage-summary", [session_id])`.
