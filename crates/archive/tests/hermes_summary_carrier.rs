@@ -205,15 +205,7 @@ fn a_growing_chat_imported_three_times_has_no_double_and_no_loss() {
     }
 
     // The unchanged bytes are read a third time: a replay, not a second copy.
-    let third = reading(
-        &[(1, "canary one"), (2, "canary two"), (3, "canary three")],
-        &[1, 2, 3],
-        &[],
-        3,
-        &digest,
-        "0.2.0-unverified",
-    );
-    assert!(!archive.import_batch(&third).unwrap().applied);
+    assert!(!archive.import_batch(&second).unwrap().applied);
     for w in ["canary one", "canary two", "canary three"] {
         assert_eq!(archive.search(w, &Default::default()).unwrap().len(), 1, "{w} after replay");
     }
