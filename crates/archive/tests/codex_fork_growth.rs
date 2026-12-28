@@ -561,6 +561,39 @@ fn archive_written_by_the_old_reader_line_takes_the_growth() {
     assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
 }
 
+/// An older version can have stored other words for the same messages. When a newer one reads the
+/// whole fork again, its reading replaces the old one. It is not put behind it.
+#[test]
+fn a_newer_reader_with_other_words_does_not_double_a_fork_without_own_messages() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared", "parent two"]);
+    let archive = make_archive("codex-cli");
+    for mut b in scan(&archive, &f.root, f.adapter) {
+        b.source.adapter_version = "1.1.0".into();
+        for s in &mut b.sessions {
+            s.session.provenance.adapter_version = "1.1.0".into();
+            for block in s.messages.iter_mut().flat_map(|m| &mut m.blocks) {
+                if let ContentBlock::Text { text } = block {
+                    *text = format!("old {text}");
+                }
+            }
+        }
+        archive.import_batch(&b).unwrap();
+    }
+    assert_eq!(texts(&archive, FORK), vec!["old Shared", "old parent two"]);
+
+    f.grow("First own");
+    // The child is read before its parent, whose stored messages still have the old words.
+    let child: Vec<_> = scan(&archive, &f.root, f.adapter)
+        .into_iter()
+        .filter(|b| b.sessions.iter().any(|s| s.session.native_id.as_deref() == Some(FORK)))
+        .collect();
+    assert_eq!(child.len(), 1);
+    assert!(archive.import_batch(&child[0]).unwrap().applied);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "parent two", "First own"]);
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "parent two", "First own"]);
+}
+
 #[test]
 fn open_interpreter_fork_grows_the_same_way() {
     let mut f = ForkFiles::new("open-interpreter", &["Shared"]);

@@ -419,7 +419,7 @@ impl Archive {
                 && (!holds_accepted(tx, &key, old.generation, &batch.sessions)?
                     || !strictly_held(tx, &key, &batch.sessions)?)
             {
-                match merge_growing_fork(tx, &key, batch)? {
+                match merge_growing_fork(tx, &key, batch, named, p.adapter_version == old.adapter_version)? {
                     ForkMerge::Merged(merged, sessions) => {
                         fork_merged = sessions;
                         merged_batch = Some(merged);
@@ -1895,14 +1895,20 @@ enum ForkSession {
 /// be the start of the new reading, in order, same message by same message; what comes beyond them
 /// is appended after everything stored. Anything else is refused, so a shortened reading still
 /// never replaces a longer one and a changed own history still loses nothing.
-fn merge_growing_fork(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<ForkMerge> {
+fn merge_growing_fork(
+    tx: &Transaction<'_>,
+    key: &str,
+    batch: &ImportBatch,
+    named: bool,
+    same_reader: bool,
+) -> Result<ForkMerge> {
     if !matches!(batch.mode, ImportMode::Snapshot) || !keeps_fork_rollouts(&batch.source.adapter_id) {
         return Ok(ForkMerge::Refused("shorter_fork_reading"));
     }
     let mut merged = batch.clone();
     let mut replaced = BTreeSet::new();
     for (index, normalized) in batch.sessions.iter().enumerate() {
-        match merge_fork_session(tx, key, &batch.source, normalized)? {
+        match merge_fork_session(tx, key, &batch.source, normalized, named, same_reader)? {
             ForkSession::Skip => {}
             ForkSession::Merged(messages) => {
                 merged.sessions[index].messages = messages;
@@ -1921,6 +1927,8 @@ fn merge_fork_session(
     key: &str,
     source: &SourceProvenance,
     normalized: &NormalizedSession,
+    named: bool,
+    same_reader: bool,
 ) -> Result<ForkSession> {
     let id = &normalized.session.id;
     let mut stmt = tx.prepare_cached(
@@ -1984,6 +1992,15 @@ fn merge_fork_session(
     }
     let own = &stored[split..];
     let new = &normalized.messages;
+    // With no own message stored there is nothing to line the reading up with. Unless the reader said
+    // that the inherited part is missing, the reading can just as well be a whole one: the user took an
+    // inherited turn back, or a newer reader words the same messages differently.
+    if own.is_empty()
+        && !named
+        && (!same_reader || stored.iter().any(|row| new.iter().any(|m| held_row(row, m))))
+    {
+        return Ok(ForkSession::Refused("shorter_fork_reading"));
+    }
     if own.len() > new.len() {
         return Ok(ForkSession::Refused("fork_own_messages_changed"));
     }
