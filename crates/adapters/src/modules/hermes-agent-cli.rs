@@ -380,7 +380,8 @@ fn said(row: &HermRow) -> (Option<&str>, Option<&str>, Option<&str>) {
 
 /// What two rows with one message_uid must share to be copies of one message. Hermes shortens old
 /// tool results and tool calls under their uid, so for those the ids of the calls decide. Every
-/// other row must say the same: a summary carrier has other words and is a message of its own.
+/// other row must say the same, up to the space around it, because Hermes strips some copies: a
+/// summary carrier has other words and is a message of its own.
 #[derive(PartialEq, Eq, Hash)]
 enum UidKey {
     Result(String),
@@ -394,9 +395,12 @@ fn uid_key(row: &HermRow) -> UidKey {
             return UidKey::Result(call.clone());
         }
     }
+    let words = |content: Option<String>| content.map(|c| c.trim().to_string());
     match display_key(row) {
-        DisplayKey::StableTool { content, call_ids, .. } => UidKey::Calls(content, call_ids),
-        DisplayKey::Full { role, content, tool_calls, .. } => UidKey::Said(role, content, tool_calls),
+        DisplayKey::StableTool { content, call_ids, .. } => UidKey::Calls(words(content), call_ids),
+        DisplayKey::Full { role, content, tool_calls, .. } => {
+            UidKey::Said(role, words(content), tool_calls)
+        }
     }
 }
 
@@ -464,8 +468,9 @@ fn display_key(row: &HermRow) -> DisplayKey {
 /// display key when their ids do not say otherwise. A copy with other words (a summary, or a text
 /// Hermes rewrote) is a message of its own here and stays beside the original, so no stored words
 /// are lost. Copies show once, the live row first, then the
-/// newest, ordered by the place of the first copy; when Hermes shortened one of
-/// them, the full one shows. Several live rows of one message all show, as in Hermes. Only a
+/// newest, at the place of the first row of that message_uid the display still has; when Hermes
+/// shortened one of them, the full one shows. A removed row gives its place away only when the
+/// copy names it in display_order. Several live rows of one message all show, as in Hermes. Only a
 /// message whose newest copy is removed is really gone from the display; those turns are taken
 /// back. Returns the rows of the conversation and of the taken back turns, each in display order.
 fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, Vec<&HermRow>) {
@@ -578,11 +583,31 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     fn live(row: &HermRow) -> bool {
         row.active.unwrap_or(1) == 1
     }
-    // How many live rows each id has, whatever they say.
+    // The place of one row the display has: where it was written, or the place of the archived row
+    // that points to it, or that of the first removed row with the same display key when the copy
+    // names that row. Any other removed row keeps no place, so what a compaction carries over
+    // stays behind the summary.
+    let mut removed_first: std::collections::HashMap<DisplayKey, i64> =
+        std::collections::HashMap::new();
+    let mut own_place: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    // How many live rows each id has, whatever they say, and the first place of the id.
     let mut live_rows: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for i in (0..n).filter(|&i| live(&rows[i])) {
+    let mut uid_places: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if removed(row) {
+            removed_first.entry(display_key(row)).or_insert(row.id);
+            continue;
+        }
+        let named = row.display_order.filter(|_| uid(i).is_some());
+        let place = named
+            .filter(|_| removed_first.get(&display_key(row)).copied() == named)
+            .or(places.get(&row.id).copied())
+            .unwrap_or(row.id);
+        own_place.insert(row.id, place);
         if let Some(uid) = uid(i) {
-            *live_rows.entry(uid).or_default() += 1;
+            *live_rows.entry(uid).or_default() += usize::from(live(row));
+            let first = uid_places.entry(uid).or_insert(place);
+            *first = place.min(*first);
         }
     }
     // With the display position and the id of the first copy, which decides between equal positions.
@@ -590,11 +615,16 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     let mut taken_back: Vec<((i64, i64), &HermRow)> = Vec::new();
     for group in &groups {
         // The rows of a group come in id order, so the last is the newest copy.
+        // Copies with other words under one id stand together, at the first place of the id.
         let position = group
             .iter()
-            .map(|r| r.display_order.unwrap_or(r.id).min(r.id))
+            .filter_map(|r| {
+                let place = *own_place.get(&r.id)?;
+                let uid = r.message_uid.as_deref().filter(|u| live_rows.get(u).is_some_and(|&c| c < 2));
+                Some(uid.and_then(|u| uid_places.get(u)).map_or(place, |&first| first.min(place)))
+            })
             .min()
-            .unwrap();
+            .unwrap_or(group[0].id);
         let position = (position, group[0].id);
         if removed(group.last().unwrap()) {
             // Really gone from the display. Keep the generation the display last showed: in the
@@ -621,7 +651,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
                 continue;
             }
             for (i, row) in lives.into_iter().enumerate() {
-                let row_position = (places.get(&row.id).copied().unwrap_or(row.id), row.id);
+                let row_position = (own_place[&row.id], row.id);
                 conversation.push((row_position, if i == 0 { fullest(group, row) } else { row }));
             }
         }

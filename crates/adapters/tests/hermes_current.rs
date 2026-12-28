@@ -530,7 +530,7 @@ fn copies_are_ordered_by_their_shared_display_order() {
         INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
             ('s1', 'user', 'first logical message', 1001.0, 0, 0, X'01', 1, 'uid-1'),
             ('s1', 'user', 'second logical message', 1002.0, 1, 0, X'02', 2, 'uid-2'),
-            ('s1', 'user', 'first logical message', 1003.0, 1, 0, X'01', 1, 'uid-1');
+            ('s1', 'user', 'first logical message', 1001.0, 1, 0, X'01', 1, 'uid-1');
         "#
     ));
     assert_eq!(sessions.len(), 1);
@@ -540,6 +540,57 @@ fn copies_are_ordered_by_their_shared_display_order() {
         blocks(&sessions[0]),
         ["text:first logical message", "text:second logical message"]
     );
+}
+
+/// A compaction removes the originals of the messages it carries over, writes its summary and then
+/// the live copies, each with a place of its own. A removed row has no place in the display
+/// (_store/messages.py:1174-1191), so the summary stays in front of the copies.
+#[test]
+fn what_a_compaction_carries_over_stays_behind_its_summary() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
+            ('s1', 'user', 'old question', 1001.0, 0, 1, X'01', 1, 'uid-1'),
+            ('s1', 'assistant', 'old answer', 1002.0, 0, 1, X'02', 2, 'uid-2'),
+            ('s1', 'user', 'late question', 1003.0, 0, 0, X'03', 3, 'uid-3'),
+            ('s1', 'assistant', 'late answer', 1004.0, 0, 0, X'04', 4, 'uid-4'),
+            ('s1', 'user', 'a summary of the start', 1005.0, 1, 0, X'05', 5, 'uid-5'),
+            ('s1', 'user', 'late question', 1003.0, 1, 0, X'03', 6, 'uid-3'),
+            ('s1', 'assistant', 'late answer', 1004.0, 1, 0, X'04', 7, 'uid-4');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:old question",
+            "text:old answer",
+            "text:a summary of the start",
+            "text:late question",
+            "text:late answer"
+        ]
+    );
+}
+
+/// Old stores hold one text with and without the space around it under one message_uid. That is
+/// one message. An edited copy with other words stands beside it, at the place of the message.
+#[test]
+fn copies_that_differ_in_outer_space_are_one_message() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
+            ('s1', 'user', 'check' || char(10), 1001.0, 0, 1, X'01', 1, 'uid-1'),
+            ('s1', 'assistant', 'checked', 1002.0, 0, 1, X'02', 2, 'uid-2'),
+            ('s1', 'user', 'check', 1001.0, 0, 1, X'03', 3, 'uid-1'),
+            ('s1', 'user', 'check again', 1003.0, 0, 1, X'04', 4, 'uid-3'),
+            ('s1', 'user', 'edited', 1001.0, 1, 0, X'05', 5, 'uid-1');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    let native_ids: Vec<_> = sessions[0].messages.iter().map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(native_ids, [Some("1"), Some("5"), Some("2"), Some("4")]);
 }
 
 /// Provider tool-call ids repeat: Hermes mints deterministic ids for identical calls and models
