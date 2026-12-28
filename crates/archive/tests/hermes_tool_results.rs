@@ -188,7 +188,13 @@ fn an_old_archive_moves_taken_back_rows_to_a_session_of_their_own() {
     old.sessions[0].session.provenance = old.source.clone();
     let digest = old.source.checkpoint.digest.clone();
     archive.import_batch(&old).unwrap();
-    assert_eq!(archive.search("canary", &Default::default()).unwrap().len(), 6);
+    for n in 1..=6 {
+        assert_eq!(
+            archive.search(&format!("canary{n}"), &Default::default()).unwrap().len(),
+            1,
+            "canary{n} after old import"
+        );
+    }
 
     // The new reading: the same file, the conversation without rows 3 and 4, a second session
     // with them.
