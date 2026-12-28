@@ -535,44 +535,79 @@ fn read_tables(
 
         if kilo {
             // The same message can be present in both projections. Prefer the
-            // durable version on an ID match, and order the merged list by the
-            // durable sequence so interleaved compaction and shell rows keep
-            // their causal place instead of landing behind the conversation.
+            // durable version on an ID match. Order the merged list with a
+            // stable merge: durable rows keep their session_message.seq order;
+            // version-1-only rows (no durable seq) are inserted by their own
+            // created time before the first durable row that is newer, with the
+            // message id as a tie break. This keeps an upgraded session's old
+            // half before its new half instead of behind it.
             let v2 = read_v2_messages(conn, &raw_id, &session_id, provenance);
             let mut durable_seq: HashMap<String, u32> = HashMap::new();
             for (message, seq) in &v2 {
                 durable_seq.insert(message.id.clone(), *seq);
             }
-            // Effective order key for every message: the durable seq when the
-            // message exists in session_message, otherwise its position among
-            // the version-1 rows (which have no durable seq of their own).
-            let mut keyed: Vec<(u64, Message)> = Vec::new();
-            for (i, message) in messages.iter().enumerate() {
-                let key = durable_seq
-                    .get(&message.id)
-                    .map(|s| *s as u64)
-                    .unwrap_or(u64::MAX - (messages.len() - i) as u64);
-                keyed.push((key, message.clone()));
+
+            // Separate rows into durable (have a session_message.seq) and
+            // version-1-only (no durable counterpart).
+            let mut durable_rows: Vec<(u32, Message)> = Vec::new();
+            let mut v1_only_rows: Vec<Message> = Vec::new();
+            let mut seen_durable: HashSet<String> = HashSet::new();
+
+            // Version-1 rows: those with a durable counterpart go to durable_rows
+            // (we will replace them with the durable version below); those without
+            // go to v1_only_rows.
+            for message in messages.iter() {
+                if durable_seq.contains_key(&message.id) {
+                    // Will be replaced by the durable version below.
+                    continue;
+                }
+                v1_only_rows.push(message.clone());
             }
-            let positions: HashMap<_, _> = messages
-                .iter()
-                .enumerate()
-                .map(|(i, message)| (message.id.clone(), i))
-                .collect();
+            // Durable rows from session_message, in seq order. This includes both
+            // rows that have a V1 counterpart (replacing them) and durable-only rows.
             for (message, seq) in v2 {
-                if let Some(&i) = positions.get(&message.id) {
-                    // Replace the version-1 row in place, keeping its key.
-                    let key = durable_seq.get(&message.id).copied().unwrap_or(seq) as u64;
-                    keyed[i] = (key, message);
-                } else {
-                    keyed.push((seq as u64, message));
+                if seen_durable.insert(message.id.clone()) {
+                    durable_rows.push((seq, message));
                 }
             }
-            keyed.sort_by_key(|(key, _)| *key);
-            messages = keyed
+            durable_rows.sort_by_key(|(seq, _)| *seq);
+
+            // Stable merge: insert each V1-only row before the first durable
+            // row whose created time is strictly newer. Equal times: compare ids
+            // (the smaller id goes first). Missing time on either side: treated
+            // as i64::MAX (sorts last).
+            let mut v1_sorted: Vec<&Message> = v1_only_rows.iter().collect();
+            v1_sorted.sort_by(|a, b| {
+                let ta = a.at.unwrap_or(i64::MAX);
+                let tb = b.at.unwrap_or(i64::MAX);
+                ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
+            });
+            let mut v1_iter = v1_sorted.iter().peekable();
+
+            let mut merged: Vec<Message> = Vec::new();
+            for (_, durable_msg) in &durable_rows {
+                let durable_time = durable_msg.at.unwrap_or(i64::MAX);
+                while let Some(v1_msg) = v1_iter.peek() {
+                    let v1_time = v1_msg.at.unwrap_or(i64::MAX);
+                    if v1_time < durable_time
+                        || (v1_time == durable_time && v1_msg.id < durable_msg.id)
+                    {
+                        merged.push((*v1_msg).clone());
+                        v1_iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                merged.push(durable_msg.clone());
+            }
+            for v1_msg in v1_iter {
+                merged.push((*v1_msg).clone());
+            }
+
+            messages = merged
                 .into_iter()
                 .enumerate()
-                .map(|(i, (_, mut m))| {
+                .map(|(i, mut m)| {
                     m.seq = i as u32 + 1;
                     m
                 })
