@@ -528,17 +528,17 @@ fn copies_are_ordered_by_their_shared_display_order() {
         r#"{SCHEMA_UID}
         INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
         INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
-            ('s1', 'user', 'first logical message', 1001.0, 0, 0, X'01', 9, 'uid-1'),
-            ('s1', 'user', 'second logical message', 1002.0, 1, 0, X'02', 5, 'uid-2'),
-            ('s1', 'user', 'first logical message', 1003.0, 1, 0, X'01', 9, 'uid-1');
+            ('s1', 'user', 'first logical message', 1001.0, 0, 0, X'01', 1, 'uid-1'),
+            ('s1', 'user', 'second logical message', 1002.0, 1, 0, X'02', 2, 'uid-2'),
+            ('s1', 'user', 'first logical message', 1003.0, 1, 0, X'01', 1, 'uid-1');
         "#
     ));
     assert_eq!(sessions.len(), 1);
     let native_ids: Vec<_> = sessions[0].messages.iter().map(|m| m.native_id.as_deref()).collect();
-    assert_eq!(native_ids, [Some("2"), Some("3")]);
+    assert_eq!(native_ids, [Some("3"), Some("2")]);
     assert_eq!(
         blocks(&sessions[0]),
-        ["text:second logical message", "text:first logical message"]
+        ["text:first logical message", "text:second logical message"]
     );
 }
 
@@ -824,6 +824,44 @@ fn live_rows_with_one_uid_keep_their_own_places() {
         assert_eq!(sessions.len(), 1);
         assert_eq!(blocks(&sessions[0]), ["text:again", "text:between", "text:again, once more"]);
     }
+}
+
+/// Hermes links an archived row forward to its exact copy (uid_carry.py): one message, at the place of
+/// the archived row, also when both rows got ids of their own later or the copy is live twice.
+#[test]
+fn an_archived_row_that_points_to_its_copy_is_the_same_message() {
+    for (second_live, expected, ids) in [
+        ("", vec!["text:asked", "text:answer"], vec!["3", "2"]),
+        (", ('s1', 'user', 'asked', 1004.0, 1, 0, 3, 'uid-copy')", vec!["text:asked", "text:answer", "text:asked"], vec!["3", "2", "4"]),
+    ] {
+        let sessions = read(&format!(
+            r#"{SCHEMA_UID}
+            INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+            INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_order, message_uid) VALUES
+                ('s1', 'user', 'asked', 1001.0, 0, 1, 3, 'uid-first'),
+                ('s1', 'assistant', 'answer', 1002.0, 1, 0, 2, 'uid-answer'),
+                ('s1', 'user', 'asked', 1003.0, 1, 0, 3, 'uid-copy'){second_live};
+            "#
+        ));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(blocks(&sessions[0]), expected);
+        let native: Vec<_> = sessions[0].messages.iter().filter_map(|m| m.native_id.clone()).collect();
+        assert_eq!(native, ids);
+    }
+}
+
+/// A forward link to a row with other words is not believed: both stay.
+#[test]
+fn a_link_to_other_words_folds_nothing() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_order, message_uid) VALUES
+            ('s1', 'user', 'asked', 1001.0, 0, 1, 2, 'uid-first'),
+            ('s1', 'user', 'something else', 1002.0, 1, 0, 2, 'uid-copy');
+        "#
+    ));
+    assert_eq!(blocks(&sessions[0]), ["text:asked", "text:something else"]);
 }
 
 /// A summary written into a copy of a message with tool calls does not replace that message.

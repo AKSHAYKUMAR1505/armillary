@@ -459,7 +459,7 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
         };
         let identity = if rng.chance(4, 5) { Some(g as u32 + 1) } else { None };
         // The generations of this logical message, in id order: (active, compacted) per copy.
-        let shape = rng.below(8);
+        let shape = rng.below(9);
         let copies: Vec<(i64, i64)> = match shape {
             0 => vec![(1, 0)],
             1 => vec![(0, 0), (1, 0)],
@@ -468,24 +468,27 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
             4 => vec![(0, 0), (0, 0)],
             5 => vec![(0, 1), (0, 0)],
             6 => vec![(0, 1), (1, 0), (1, 0)],
-            _ => vec![(1, 0), (1, 0)],
+            7 => vec![(1, 0), (1, 0)],
+            _ => vec![(0, 1), (1, 0)],
         };
         // Clones are byte-exact copies and share the timestamp (the protected tail is copied
         // into each generation: same role/content/timestamp); a carrier has a content and a
         // timestamp of its own.
         let shared = text(rng);
-        let own_ids = matches!(shape, 1 | 4 | 7) && rng.chance(1, 2);
+        let own_ids = shape == 8 || (matches!(shape, 1 | 4 | 7) && rng.chance(1, 2));
         let first_id = rows.len() as i64 + 1;
         let shared_ts = 1000.0 + first_id as f64;
         let display_order = match rng.below(10) {
-            0..=5 => Some(first_id),
-            6..=7 => Some(first_id + 1 + rng.below(3) as i64),
+            0..=7 => Some(first_id),
             _ => None,
         };
         let role: &'static str = if rng.chance(1, 2) { "user" } else { "assistant" };
         let mut first_calls: Vec<GenCall> = Vec::new();
+        // An exact copy from before the ids: the archived row points forward to the row that stands for it.
+        let linked = shape == 8 || (shape == 6 && rng.chance(1, 2));
+        let mut copy_ids: Vec<i64> = Vec::new();
         for (copy_index, (active, compacted)) in copies.iter().enumerate() {
-            let is_clone = matches!(shape, 1 | 4 | 6 | 7);
+            let is_clone = matches!(shape, 1 | 4 | 6 | 7 | 8);
             let content = if copies.len() > 1 && !is_clone {
                 text(rng)
             } else {
@@ -501,7 +504,7 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
             if is_clone && copy_index > 0 {
                 calls.clone_from(&first_calls);
                 for call in &mut calls {
-                    if rng.chance(1, 3) {
+                    if !linked && rng.chance(1, 3) {
                         call.input = "{}".into();
                     }
                 }
@@ -545,6 +548,28 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
                 },
                 uids_json,
             );
+            copy_ids.push(rows.len() as i64);
+            if linked && copy_index == 0 && rng.chance(1, 2) {
+                let id = rows.len() as i64 + 1;
+                push_row(
+                    &mut sql,
+                    &mut rows,
+                    GenRow {
+                        id: 0,
+                        role: "user",
+                        content: format!("between {id}"),
+                        uid: Some(format!("b{id}")),
+                        identity: None,
+                        display_order: Some(id),
+                        active: 1,
+                        compacted: 0,
+                        ts: 1000.0 + id as f64,
+                        calls: Vec::new(),
+                        result: None,
+                    },
+                    None,
+                );
+            }
             // Each call may get its answer right after, as its own row and logical message.
             for call in &calls {
                 if rng.chance(1, 3) {
@@ -575,6 +600,13 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
                 }
             }
         }
+        if linked {
+            let target = copy_ids[1];
+            for id in copy_ids {
+                rows[id as usize - 1].display_order = Some(target);
+                let _ = write!(sql, "UPDATE messages SET display_order = {target} WHERE id = {id};\n");
+            }
+        }
     }
     (sql, rows)
 }
@@ -587,8 +619,8 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
 /// content, and the ids of the tool calls, because a prune shortens their arguments); a summary
 /// carrier with other words is a message of its own. A removed
 /// row (active = 0, compacted = 0) never shows and hides its logical message when it is the
-/// newest copy; a message shows once, the live row first, then the newest, ordered by its first
-/// copy's display_order (else id). Several live rows of one message all show, each where it was
+/// newest copy; a message shows once, the live row first, then the newest, ordered by the
+/// place of its first copy. Several live rows of one message all show, each where it was
 /// written, and the first stands for the archived copies. Different ids are different messages. Beyond Hermes: when the copies differ, the longest one that is
 /// not another live row shows, because it has what was really said. Returns the native ids of the conversation and of the taken
 /// back turns, in display order.
@@ -654,7 +686,7 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
         rows[i].content.len() + rows[i].calls.iter().map(|c| c.name.len() + c.input.replace('"', "??").len()).sum::<usize>()
     };
     let most = |group: &[usize], shown: usize| -> usize {
-        if group.iter().all(|&i| said(i) == said(shown)) {
+        if group.iter().all(|&i| said(i) == said(shown) || (rows[i].active == 1 && i != shown)) {
             return shown;
         }
         let mut best: Option<usize> = None;
@@ -695,6 +727,20 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
         }
     }
 
+    // An archived row that points forward says which row is the same message, whatever the ids say.
+    let points_to = |i: usize| -> Option<usize> {
+        let order = rows[i].display_order?;
+        (rows[i].active == 0 && rows[i].compacted == 1 && order > rows[i].id)
+            .then(|| rows.iter().position(|r| r.id == order))
+            .flatten()
+            .filter(|&target| rows[i].role == rows[target].role && said(i) == said(target))
+    };
+    for i in 0..n {
+        if let Some(target) = points_to(i) {
+            union(&mut parent, i, target);
+        }
+    }
+
     // Equal words at one time are copies too, but never when both messages have an id and the ids
     // differ, except that a newer row replaces an older one that is removed as a whole.
     let keys: Vec<String> = rows.iter().map(display_key).collect();
@@ -728,7 +774,7 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
         let g = &members[&root];
         let position = g
             .iter()
-            .map(|&i| rows[i].display_order.unwrap_or(rows[i].id))
+            .map(|&i| rows[i].display_order.unwrap_or(i64::MAX).min(rows[i].id))
             .min()
             .unwrap();
         let first_id = rows[g[0]].id;
@@ -754,10 +800,11 @@ fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
                 conv.push((position, first_id, rows[most(g, shown)].id.to_string()));
                 continue;
             }
-            // Every live row has the place where it was written.
-            conv.push((rows[lives[0]].id, rows[lives[0]].id, rows[most(g, lives[0])].id.to_string()));
+            // Every live row has the place where it was written, or that of the row that points to it.
+            let place = |i: usize| rows[(0..n).find(|&k| points_to(k) == Some(i)).unwrap_or(i)].id;
+            conv.push((place(lives[0]), rows[lives[0]].id, rows[most(g, lives[0])].id.to_string()));
             for &i in &lives[1..] {
-                conv.push((rows[i].id, rows[i].id, rows[i].id.to_string()));
+                conv.push((place(i), rows[i].id, rows[i].id.to_string()));
             }
         }
     }

@@ -464,7 +464,7 @@ fn display_key(row: &HermRow) -> DisplayKey {
 /// display key when their ids do not say otherwise. A copy with other words (a summary, or a text
 /// Hermes rewrote) is a message of its own here and stays beside the original, so no stored words
 /// are lost. Copies show once, the live row first, then the
-/// newest, ordered by the first copy's display_order (else its id); when Hermes shortened one of
+/// newest, ordered by the place of the first copy; when Hermes shortened one of
 /// them, the full one shows. Several live rows of one message all show, as in Hermes. Only a
 /// message whose newest copy is removed is really gone from the display; those turns are taken
 /// back. Returns the rows of the conversation and of the taken back turns, each in display order.
@@ -506,6 +506,20 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         }
     }
 
+    // An archived row whose display_order points forward names the row that stands for it. Hermes
+    // writes that link for an exact copy from before the ids (uid_carry.py). The target takes the
+    // place of the first row that points to it.
+    let mut places: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let by_id: std::collections::HashMap<i64, usize> =
+        rows.iter().enumerate().map(|(i, row)| (row.id, i)).collect();
+    for (i, row) in rows.iter().enumerate().filter(|(_, r)| !live(r) && in_display(r)) {
+        let Some(target) = row.display_order.filter(|&order| order > row.id) else { continue };
+        if let Some(&j) = by_id.get(&target).filter(|&&j| said(&rows[j]) == said(row)) {
+            union(&mut parent, i, j);
+            places.entry(target).or_insert(row.id);
+        }
+    }
+
     // Then the display key, for copies written before Hermes gave rows an id, or given one each
     // afterwards. Two different ids are two messages, also with equal words at one time, unless the
     // older one is removed: that is the copy the newer row replaced.
@@ -515,7 +529,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         (0..n).map(|i| (uid(i), removed(&rows[i]), i)).collect();
     for i in 0..n {
         let root = find(&mut parent, i);
-        about[root] = (uid(i), about[root].1 && removed(&rows[i]), i.max(about[root].2));
+        about[root] = (uid(i).or(about[root].0), about[root].1 && removed(&rows[i]), i.max(about[root].2));
     }
     let mut by_display: std::collections::HashMap<DisplayKey, usize> =
         std::collections::HashMap::new();
@@ -552,14 +566,14 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     // into a copy. So when the copies differ, the longest has what was really said. Another live
     // row is shown for itself.
     fn fullest<'a>(group: &[&'a HermRow], shown: &'a HermRow) -> &'a HermRow {
-        if group.iter().all(|r| said(r) == said(shown)) {
+        let copies = || group.iter().copied().filter(|r| !live(r) || r.id == shown.id);
+        if copies().all(|r| said(r) == said(shown)) {
             return shown;
         }
         let size = |r: &HermRow| {
             r.content.as_ref().map_or(0, String::len) + r.tool_calls_raw.as_ref().map_or(0, String::len)
         };
-        let copies = group.iter().copied().filter(|r| !live(r) || r.id == shown.id);
-        copies.min_by_key(|r| (std::cmp::Reverse(size(r)), r.id)).unwrap_or(shown)
+        copies().min_by_key(|r| (std::cmp::Reverse(size(r)), r.id)).unwrap_or(shown)
     }
     fn live(row: &HermRow) -> bool {
         row.active.unwrap_or(1) == 1
@@ -578,7 +592,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         // The rows of a group come in id order, so the last is the newest copy.
         let position = group
             .iter()
-            .map(|r| r.display_order.unwrap_or(r.id))
+            .map(|r| r.display_order.unwrap_or(r.id).min(r.id))
             .min()
             .unwrap();
         let position = (position, group[0].id);
@@ -607,7 +621,7 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
                 continue;
             }
             for (i, row) in lives.into_iter().enumerate() {
-                let row_position = (row.id, row.id);
+                let row_position = (places.get(&row.id).copied().unwrap_or(row.id), row.id);
                 conversation.push((row_position, if i == 0 { fullest(group, row) } else { row }));
             }
         }
