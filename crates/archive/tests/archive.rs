@@ -361,16 +361,8 @@ fn recent_diagnostics_are_newest_first_and_limited() {
     assert_eq!(all[0].source_key, second.source.key(), "newest first");
     assert_eq!(all[1].source_key, first.source.key());
     assert_eq!(a.recent_diagnostics(1).unwrap().len(), 1);
-    assert_eq!(
-        a.recent_diagnostics(0).unwrap().len(),
-        1,
-        "limit clamps to at least 1"
-    );
-    assert_eq!(
-        a.recent_diagnostics(u32::MAX).unwrap().len(),
-        2,
-        "limit clamps to at most 500"
-    );
+    assert_eq!(a.recent_diagnostics(0).unwrap().len(), 1, "limit clamps to at least 1");
+    assert_eq!(a.recent_diagnostics(u32::MAX).unwrap().len(), 2, "limit clamps to at most 500");
 }
 
 /// A batch whose messages have no native ids, so their ids come from the
@@ -421,29 +413,12 @@ fn a_replaced_file_with_the_same_messages_goes_on() {
     let outcome = a.import_batch(&gen2).unwrap();
     assert!(outcome.applied, "{outcome:?}");
     let session_id = &gen2.sessions[0].session.id;
-    assert_eq!(
-        a.session_messages(session_id).unwrap(),
-        gen2.sessions[0].messages
-    );
-    assert_eq!(
-        a.search("canary2", &SearchFilter::default()).unwrap().len(),
-        1
-    );
-    assert_eq!(
-        a.get_session(session_id)
-            .unwrap()
-            .unwrap()
-            .usage
-            .input_tokens,
-        Some(40),
-        "each count once"
-    );
+    assert_eq!(a.session_messages(session_id).unwrap(), gen2.sessions[0].messages);
+    assert_eq!(a.search("canary2", &SearchFilter::default()).unwrap().len(), 1);
+    assert_eq!(a.get_session(session_id).unwrap().unwrap().usage.input_tokens, Some(40), "each count once");
     assert_eq!(a.diagnostics(&gen2.source.key()).unwrap(), vec![]);
     // The same file once more changes nothing and is not an error.
-    assert_eq!(
-        a.import_batch(&gen2).unwrap().reason.as_deref(),
-        Some("replay")
-    );
+    assert_eq!(a.import_batch(&gen2).unwrap().reason.as_deref(), Some("replay"));
 }
 
 #[test]
@@ -462,10 +437,7 @@ fn new_generation_with_conflicting_fallback_ids_is_refused_cleanly() {
     // Another message at the first seq, new generation: every fallback id changes but the seqs repeat.
     let mut gen2 = fallback_batch(&[1, 2, 3], 2, 1);
     gen2.sessions[0].messages[0].role = "tool".into();
-    assert_ne!(
-        gen2.sessions[0].messages[0].id,
-        gen1.sessions[0].messages[0].id
-    );
+    assert_ne!(gen2.sessions[0].messages[0].id, gen1.sessions[0].messages[0].id);
     let outcome = a
         .import_batch(&gen2)
         .expect("a conflicting new generation is a clean refusal, not a raw error");
@@ -473,11 +445,7 @@ fn new_generation_with_conflicting_fallback_ids_is_refused_cleanly() {
     assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
 
     let diagnostics = a.diagnostics(&key).unwrap();
-    assert_eq!(
-        diagnostics.len(),
-        2,
-        "technical detail and file notice: {diagnostics:?}"
-    );
+    assert_eq!(diagnostics.len(), 2, "technical detail and file notice: {diagnostics:?}");
     assert_eq!(diagnostics[1].code, "conflict");
     assert!(diagnostics[1].message.ends_with(&gen2.source.source_path));
     assert_eq!(diagnostics[0].code, "conflicting_sequence");
@@ -486,16 +454,8 @@ fn new_generation_with_conflicting_fallback_ids_is_refused_cleanly() {
         "{}",
         diagnostics[0].message
     );
-    assert!(
-        diagnostics[0].message.contains(&session_id),
-        "{}",
-        diagnostics[0].message
-    );
-    assert!(
-        diagnostics[0].message.contains("seq 1"),
-        "{}",
-        diagnostics[0].message
-    );
+    assert!(diagnostics[0].message.contains(&session_id), "{}", diagnostics[0].message);
+    assert!(diagnostics[0].message.contains("seq 1"), "{}", diagnostics[0].message);
 
     assert_eq!(a.source_checkpoint(&key).unwrap().unwrap(), gen1.source);
     assert_eq!(a.session_messages(&session_id).unwrap(), messages_before);
@@ -537,10 +497,7 @@ fn new_generation_adding_only_new_seqs_with_fallback_ids_is_accepted() {
         gen2.source
     );
     assert!(a.diagnostics(&gen2.source.key()).unwrap().is_empty());
-    assert_eq!(
-        a.search("canary5", &SearchFilter::default()).unwrap().len(),
-        1
-    );
+    assert_eq!(a.search("canary5", &SearchFilter::default()).unwrap().len(), 1);
 }
 
 #[test]
@@ -599,13 +556,7 @@ fn session_activity_is_min_and_max_message_time_not_first_and_last_row() {
     a.import_batch(&b).unwrap();
     let id = b.sessions[0].session.id.clone();
     let act = a.session_activity(&[id.clone()]).unwrap();
-    assert_eq!(
-        act[&id],
-        SessionActivity {
-            first_at: Some(2_000),
-            last_at: Some(9_000)
-        }
-    );
+    assert_eq!(act[&id], SessionActivity { first_at: Some(2_000), last_at: Some(9_000) });
 }
 
 #[test]
@@ -619,42 +570,14 @@ fn session_activity_ignores_unknown_times_and_stays_unknown_when_all_are() {
             ("user", None, vec![text("c")]),
         ],
     );
-    let none = custom(
-        "p2",
-        vec![
-            ("user", None, vec![text("a")]),
-            ("assistant", None, vec![text("b")]),
-        ],
-    );
+    let none = custom("p2", vec![("user", None, vec![text("a")]), ("assistant", None, vec![text("b")])]);
     a.import_batch(&some).unwrap();
     a.import_batch(&none).unwrap();
-    let (s, n) = (
-        some.sessions[0].session.id.clone(),
-        none.sessions[0].session.id.clone(),
-    );
-    let act = a
-        .session_activity(&[s.clone(), n.clone(), "missing".to_string()])
-        .unwrap();
-    assert_eq!(
-        act[&s],
-        SessionActivity {
-            first_at: Some(4_000),
-            last_at: Some(4_000)
-        }
-    );
-    assert_eq!(
-        act[&n],
-        SessionActivity {
-            first_at: None,
-            last_at: None
-        },
-        "unknown is never zero"
-    );
-    assert_eq!(
-        act["missing"],
-        SessionActivity::default(),
-        "an unknown session id still gets an entry"
-    );
+    let (s, n) = (some.sessions[0].session.id.clone(), none.sessions[0].session.id.clone());
+    let act = a.session_activity(&[s.clone(), n.clone(), "missing".to_string()]).unwrap();
+    assert_eq!(act[&s], SessionActivity { first_at: Some(4_000), last_at: Some(4_000) });
+    assert_eq!(act[&n], SessionActivity { first_at: None, last_at: None }, "unknown is never zero");
+    assert_eq!(act["missing"], SessionActivity::default(), "an unknown session id still gets an entry");
 }
 
 #[test]
@@ -677,27 +600,15 @@ fn first_user_text_skips_assistant_tool_only_and_blank_messages() {
             (
                 "user",
                 Some(4_000),
-                vec![
-                    ContentBlock::Code {
-                        code: "let x = 1;".into(),
-                        language: None,
-                    },
-                    text("the real prompt"),
-                ],
+                vec![ContentBlock::Code { code: "let x = 1;".into(), language: None }, text("the real prompt")],
             ),
             ("user", Some(5_000), vec![text("a later prompt")]),
         ],
     );
-    let no_user = custom(
-        "p2",
-        vec![("assistant", Some(1_000), vec![text("only assistant")])],
-    );
+    let no_user = custom("p2", vec![("assistant", Some(1_000), vec![text("only assistant")])]);
     a.import_batch(&b).unwrap();
     a.import_batch(&no_user).unwrap();
-    let (id, other) = (
-        b.sessions[0].session.id.clone(),
-        no_user.sessions[0].session.id.clone(),
-    );
+    let (id, other) = (b.sessions[0].session.id.clone(), no_user.sessions[0].session.id.clone());
     let texts = a.first_user_texts(&[id.clone(), other.clone()]).unwrap();
     assert_eq!(texts.get(&id).map(String::as_str), Some("the real prompt"));
     assert!(!texts.contains_key(&other), "no user text means no entry");
@@ -744,15 +655,9 @@ fn check_nul(a: &Archive, b: &ImportBatch) {
     let rows = a.search("after", &SearchFilter::default()).unwrap();
     assert_eq!(rows.len(), 2);
     for row in rows {
-        assert_eq!(
-            row.snippet,
-            format!("before middle {HIT_START}after{HIT_END} tail end")
-        );
+        assert_eq!(row.snippet, format!("before middle {HIT_START}after{HIT_END} tail end"));
     }
-    assert_eq!(
-        a.session_messages(&b.sessions[0].session.id).unwrap(),
-        b.sessions[0].messages
-    );
+    assert_eq!(a.session_messages(&b.sessions[0].session.id).unwrap(), b.sessions[0].messages);
 }
 
 #[test]
@@ -777,16 +682,11 @@ fn search_upgrade_marks_version_two_without_rewriting_clean_hits() {
         "UPDATE search_rows SET text_version=2;
          CREATE TRIGGER keep_content BEFORE INSERT ON search_index_content
          BEGIN SELECT RAISE(ABORT,'unexpected FTS rewrite'); END;",
-    )
-    .unwrap();
+    ).unwrap();
     a.refresh_search(|| false).unwrap();
-    let marked: i64 = db
-        .query_row(
-            "SELECT count(*) FROM search_rows WHERE text_version=3",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let marked: i64 = db.query_row(
+        "SELECT count(*) FROM search_rows WHERE text_version=3", [], |r| r.get(0)
+    ).unwrap();
     assert_eq!(marked, 4);
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nestedword")), (1, 1));
 }
@@ -801,10 +701,8 @@ fn search_upgrade_repairs_nul_in_old_snippets() {
     let b = import_nul(&a);
     let db = rusqlite::Connection::open(&path).unwrap();
     for version in [2, 1] {
-        db.execute("UPDATE search_index SET text=?1", [WITH_NUL])
-            .unwrap();
-        db.execute("UPDATE search_rows SET text_version=?1", [version])
-            .unwrap();
+        db.execute("UPDATE search_index SET text=?1", [WITH_NUL]).unwrap();
+        db.execute("UPDATE search_rows SET text_version=?1", [version]).unwrap();
         a.refresh_search(|| false).unwrap();
         check_nul(&a, &b);
     }
@@ -826,9 +724,7 @@ fn hits(a: &Archive, word: &str) -> usize {
 #[test]
 fn search_codex_string_arguments() {
     let home = tempfile::tempdir().unwrap();
-    let file = home
-        .path()
-        .join("sessions/2026/12/24/rollout-2026-12-24T09-00-00-0193.jsonl");
+    let file = home.path().join("sessions/2026/12/24/rollout-2026-12-24T09-00-00-0193.jsonl");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, r#"{"timestamp":"2026-12-24T15:00:00.000Z","type":"session_meta","payload":{"session_id":"0193","id":"0193","cwd":"/work/app"}}
 {"timestamp":"2026-12-24T15:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"run a command"}}
@@ -845,20 +741,14 @@ fn search_codex_string_arguments() {
 
 #[test]
 fn search_decodes_only_one_bounded_argument_container() {
-    let rendered = |s: &str| {
-        ContentBlock::ToolCall {
-            call_id: "c".into(),
-            native_id: None,
-            name: "run".into(),
-            input: serde_json::json!(s),
-            files: vec![],
-        }
-        .search_text()
-    };
-    assert_eq!(
-        rendered(r#" ["a\nb", "{\"x\":1}"] "#),
-        "run a\nb {\"x\":1} "
-    );
+    let rendered = |s: &str| ContentBlock::ToolCall {
+        call_id: "c".into(),
+        native_id: None,
+        name: "run".into(),
+        input: serde_json::json!(s),
+        files: vec![],
+    }.search_text();
+    assert_eq!(rendered(r#" ["a\nb", "{\"x\":1}"] "#), "run a\nb {\"x\":1} ");
     for s in [
         r#"echo a\nb"#.to_string(),
         r#""a\nb""#.to_string(),
@@ -872,14 +762,12 @@ fn search_decodes_only_one_bounded_argument_container() {
 
 #[test]
 fn search_decodes_only_one_bounded_result_list() {
-    let rendered = |s: &str| {
-        ContentBlock::ToolResult {
-            call_id: "c".into(),
-            output: serde_json::json!(s),
-            is_error: None,
-        }
-        .search_text()
-    };
+    let rendered = |s: &str| ContentBlock::ToolResult {
+        call_id: "c".into(),
+        output: serde_json::json!(s),
+        is_error: None,
+    }
+    .search_text();
     // A list that is not content parts keeps its text exactly as it is.
     assert_eq!(rendered(r#"["a\nb", "c"]"#), r#"["a\nb", "c"]"#);
     // A list of content parts as Cline writes it is indexed as the parts' own text, taken
@@ -917,10 +805,8 @@ fn search_decodes_only_one_bounded_result_list() {
         r#"[{"type":"text","text":"a\nb","extra":1}]"#.to_string(),
         r#"[{"type":"text","text":42}]"#.to_string(),
         r#"[{"type":"image","title":"Sunset","url":"https://example.com/a.png"}]"#.to_string(),
-        r#"[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]"#
-            .to_string(),
-        r#"[{"type":"image","source":{"type":"base64","data":"AA==","title":"Sunset"}}]"#
-            .to_string(),
+        r#"[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]"#.to_string(),
+        r#"[{"type":"image","source":{"type":"base64","data":"AA==","title":"Sunset"}}]"#.to_string(),
         r#"[]"#.to_string(),
         r#"echo a\nb"#.to_string(),
         r#"{"a": "b\nc"}"#.to_string(),
@@ -944,13 +830,11 @@ fn search_finds_number_words_in_plain_json_results() {
         ("c2", r#"[{"v":1.50}]"#),
         ("c3", r#"[{"id":123456789012345678901234567890}]"#),
     ] {
-        b.sessions[0].messages[1]
-            .blocks
-            .push(ContentBlock::ToolResult {
-                call_id: call.into(),
-                output: serde_json::json!(output),
-                is_error: None,
-            });
+        b.sessions[0].messages[1].blocks.push(ContentBlock::ToolResult {
+            call_id: call.into(),
+            output: serde_json::json!(output),
+            is_error: None,
+        });
     }
     a.import_batch(&b).unwrap();
     for word in ["19.90", "1.50", "123456789012345678901234567890", "tea"] {
@@ -964,22 +848,18 @@ fn multiline_tool() -> ImportBatch {
 
 fn tool_batch(profile: &str) -> ImportBatch {
     let mut b = batch(2, 1, profile);
-    b.sessions[0].messages[1]
-        .blocks
-        .push(ContentBlock::ToolCall {
-            call_id: "c".into(),
-            native_id: Some("c".into()),
-            name: "Bash".into(),
-            input: serde_json::json!({"command": "echo first\nzebraflag --help"}),
-            files: vec![],
-        });
-    b.sessions[0].messages[1]
-        .blocks
-        .push(ContentBlock::ToolResult {
-            call_id: "c".into(),
-            output: serde_json::json!({"lines": ["first\tnestedword"]}),
-            is_error: None,
-        });
+    b.sessions[0].messages[1].blocks.push(ContentBlock::ToolCall {
+        call_id: "c".into(),
+        native_id: Some("c".into()),
+        name: "Bash".into(),
+        input: serde_json::json!({"command": "echo first\nzebraflag --help"}),
+        files: vec![],
+    });
+    b.sessions[0].messages[1].blocks.push(ContentBlock::ToolResult {
+        call_id: "c".into(),
+        output: serde_json::json!({"lines": ["first\tnestedword"]}),
+        is_error: None,
+    });
     b
 }
 
@@ -1008,21 +888,14 @@ fn old_search(profiles: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
 fn search_upgrade_skips_unreadable_session() {
     let (_dir, path) = old_search(&["p", "q"]);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        "UPDATE messages SET payload=json_set(payload,'$.unknown',42)
-                      WHERE session_id=(SELECT min(id) FROM sessions);",
-    )
-    .unwrap();
+    db.execute_batch("UPDATE messages SET payload=json_set(payload,'$.unknown',42)
+                      WHERE session_id=(SELECT min(id) FROM sessions);").unwrap();
     let a = Archive::open(&path).unwrap();
     assert_eq!(hits(&a, "nzebraflag"), 2);
     a.refresh_search(|| false).unwrap();
     assert_eq!((hits(&a, "nzebraflag"), hits(&a, "zebraflag")), (1, 1));
-    db.execute_batch("UPDATE messages SET payload=json_remove(payload,'$.unknown');")
-        .unwrap();
-    Archive::open(&path)
-        .unwrap()
-        .refresh_search(|| false)
-        .unwrap();
+    db.execute_batch("UPDATE messages SET payload=json_remove(payload,'$.unknown');").unwrap();
+    Archive::open(&path).unwrap().refresh_search(|| false).unwrap();
     assert_eq!(hits(&a, "zebraflag"), 2);
 }
 
@@ -1042,39 +915,19 @@ fn search_upgrade_stops_inside_one_session_and_resumes_only_unfinished_rows() {
     }
     a.import_batch(&b).unwrap();
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("UPDATE search_index SET text='shared oldword';")
-        .unwrap();
-    let count = |word| {
-        a.search(
-            word,
-            &SearchFilter {
-                limit: Some(100),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .len()
-    };
+    db.execute_batch("UPDATE search_index SET text='shared oldword';").unwrap();
+    let count = |word| a.search(word, &SearchFilter { limit: Some(100), ..Default::default() }).unwrap().len();
     a.refresh_search(|| count("newword") > 0).unwrap();
     let done = count("newword");
     assert!((1..48).contains(&done), "stopped after {done} of 48 rows");
     assert_eq!(count("oldword"), 48 - done);
     assert_eq!(count("shared"), 48);
-    db.execute_batch(
-        "CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
+    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
                       BEGIN SELECT RAISE(ABORT,'already done'); END;
                       CREATE TRIGGER keep_row BEFORE DELETE ON search_rows
-                      BEGIN SELECT RAISE(ABORT,'whole session rewrite'); END;",
-    )
-    .unwrap();
-    Archive::open(&path)
-        .unwrap()
-        .refresh_search(|| false)
-        .unwrap();
-    assert_eq!(
-        (count("newword"), count("oldword"), count("shared")),
-        (48, 0, 48)
-    );
+                      BEGIN SELECT RAISE(ABORT,'whole session rewrite'); END;").unwrap();
+    Archive::open(&path).unwrap().refresh_search(|| false).unwrap();
+    assert_eq!((count("newword"), count("oldword"), count("shared")), (48, 0, 48));
 }
 
 #[test]
@@ -1093,8 +946,7 @@ fn search_upgrade_gives_an_oversized_hit_its_own_step() {
     }
     a.import_batch(&b).unwrap();
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("UPDATE search_index SET text='oldword';")
-        .unwrap();
+    db.execute_batch("UPDATE search_index SET text='oldword';").unwrap();
     a.refresh_search(|| hits(&a, "newword") > 0).unwrap();
     assert_eq!((hits(&a, "newword"), hits(&a, "oldword")), (1, 2));
     a.refresh_search(|| false).unwrap();
@@ -1110,11 +962,8 @@ fn search_upgrade_stops_and_resumes_between_sessions() {
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nzebraflag")), (1, 2));
     drop(a);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
-                      BEGIN SELECT RAISE(ABORT, 'repeated session'); END;",
-    )
-    .unwrap();
+    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
+                      BEGIN SELECT RAISE(ABORT, 'repeated session'); END;").unwrap();
     let reopened = Archive::open(&path).unwrap();
     reopened.refresh_search(|| false).unwrap();
     assert_eq!(hits(&reopened, "zebraflag"), 3);
@@ -1134,16 +983,12 @@ fn search_upgrade_allows_another_copy_to_open_search_and_import_between_sessions
             writer.busy_timeout(std::time::Duration::ZERO).unwrap();
             writer.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
             let other = Archive::open(&path).unwrap();
-            assert_eq!(
-                (hits(&other, "zebraflag"), hits(&other, "nzebraflag")),
-                (1, 1)
-            );
+            assert_eq!((hits(&other, "zebraflag"), hits(&other, "nzebraflag")), (1, 1));
             other.import_batch(&batch(1, 1, "late")).unwrap();
             imported = true;
         }
         false
-    })
-    .unwrap();
+    }).unwrap();
     assert!(imported);
     assert_eq!(hits(&a, "zebraflag"), 2);
     assert_eq!(hits(&a, "canary1"), 3);
@@ -1158,25 +1003,13 @@ fn search_upgrade_locked_schema_does_not_block_open_or_require_a_marker_for_impo
     assert_eq!(hits(&a, "nzebraflag"), 1);
     writer.execute_batch("ROLLBACK;").unwrap();
     a.import_batch(&batch(1, 1, "ordinary")).unwrap();
-    writer
-        .execute_batch(
-            "CREATE TRIGGER keep_ordinary BEFORE DELETE ON search_rows
+    writer.execute_batch("CREATE TRIGGER keep_ordinary BEFORE DELETE ON search_rows
         WHEN OLD.session_id=(SELECT session_id FROM messages GROUP BY session_id HAVING count(*)=1)
-        BEGIN SELECT RAISE(ABORT, 'rewriting an ordinary session'); END;",
-        )
-        .unwrap();
+        BEGIN SELECT RAISE(ABORT, 'rewriting an ordinary session'); END;").unwrap();
     a.refresh_search(|| false).unwrap();
     assert_eq!(hits(&a, "zebraflag"), 1);
-    assert_eq!(
-        writer
-            .query_row(
-                "SELECT count(*) FROM search_rows WHERE text_version=3",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        5
-    );
+    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=3",
+                               [], |r| r.get::<_, i64>(0)).unwrap(), 5);
 }
 
 #[test]
@@ -1185,32 +1018,19 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
     let b = multiline_tool();
 
     // Fail the marker write after the new text has been written.
-    let sql = |s: &str| {
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute_batch(s)
-            .unwrap()
-    };
+    let sql = |s: &str| rusqlite::Connection::open(&path).unwrap().execute_batch(s).unwrap();
     let interrupt = "CREATE TRIGGER interrupt_build BEFORE UPDATE ON search_rows WHEN OLD.rowid IN
                      (SELECT rowid FROM search_index WHERE search_index MATCH 'zebraflag')
                      BEGIN SELECT RAISE(ABORT, 'interrupted'); END;";
     sql(interrupt);
     let a = Archive::open(&path).unwrap();
     assert_eq!(hits(&a, "nzebraflag"), 1);
-    assert!(a
-        .refresh_search(|| false)
-        .unwrap_err()
-        .to_string()
-        .contains("interrupted"));
+    assert!(a.refresh_search(|| false).unwrap_err().to_string().contains("interrupted"));
     drop(a);
     let db = rusqlite::Connection::open(&path).unwrap();
-    let count: i64 = db
-        .query_row(
-            "SELECT count(*) FROM search_index WHERE search_index MATCH 'nzebraflag'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM search_index WHERE search_index MATCH 'nzebraflag'", [], |r| r.get(0)
+    ).unwrap();
     assert_eq!(count, 1, "the previous index survived the interruption");
     drop(db);
     sql("DROP TRIGGER interrupt_build;");
@@ -1220,20 +1040,9 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
         a.refresh_search(|| false).unwrap();
         assert_eq!(a.schema_version().unwrap(), 5);
         assert_eq!(a.stats().unwrap().search_rows, 4);
-        assert_eq!(
-            a.search("zebraflag", &SearchFilter::default())
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(a
-            .search("nzebraflag", &SearchFilter::default())
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            a.session_messages(&b.sessions[0].session.id).unwrap(),
-            b.sessions[0].messages
-        );
+        assert_eq!(a.search("zebraflag", &SearchFilter::default()).unwrap().len(), 1);
+        assert!(a.search("nzebraflag", &SearchFilter::default()).unwrap().is_empty());
+        assert_eq!(a.session_messages(&b.sessions[0].session.id).unwrap(), b.sessions[0].messages);
         assert!(!a.import_batch(&b).unwrap().applied);
     };
     check();
@@ -1244,22 +1053,15 @@ fn search_upgrade_retries_once_and_accepts_older_writers() {
          INSERT OR REPLACE INTO search_rows(rowid,session_id,message_id)
          SELECT rowid,session_id,message_id FROM search_index WHERE block_index=1;");
     check();
-    sql(
-        "UPDATE search_index SET text='nzebraflag' WHERE block_index=1;
-         UPDATE search_rows SET text_version=1;",
-    );
+    sql("UPDATE search_index SET text='nzebraflag' WHERE block_index=1;
+         UPDATE search_rows SET text_version=1;");
     check(); // A build that indexed JSON string arguments before decoding them.
 }
 
 #[test]
 fn projects_of_an_agent_are_listed_once() {
     let a = archive();
-    for (profile, root) in [
-        ("p", Some("/x/one")),
-        ("q", Some("/x/one")),
-        ("r", Some("/x/two")),
-        ("s", None),
-    ] {
+    for (profile, root) in [("p", Some("/x/one")), ("q", Some("/x/one")), ("r", Some("/x/two")), ("s", None)] {
         let mut b = batch(1, 1, profile);
         b.sessions[0].session.project_root = root.map(Into::into);
         a.import_batch(&b).unwrap();
