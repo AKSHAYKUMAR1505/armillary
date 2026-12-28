@@ -362,10 +362,12 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
             ? "Searching"
             : hasQuery && hits.length > 0
               ? `${plural(hits.length, "hit", "hits")} in ${plural(groups.length, "session", "sessions")}${
-                  hits.length < HIT_LIMIT
-                    ? ""
-                    : newestFirst
-                      ? ". Too many matches to rank, so the newest sessions come first"
+                  newestFirst
+                    ? hits.length < HIT_LIMIT
+                      ? ". The newest sessions come first"
+                      : ". Too many matches to rank, so the newest sessions come first"
+                    : hits.length < HIT_LIMIT
+                      ? ""
                       : `. Showing the first ${HIT_LIMIT}`
                 }`
               : ""}

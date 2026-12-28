@@ -249,6 +249,15 @@ describe("Search View (SPEC 2.7)", () => {
     ).toBeInTheDocument();
   });
 
+  it("names the order by time also when a filter leaves few of too many hits", async () => {
+    const { client } = fakeClient(8);
+    const search = client.search;
+    client.search = async (query, filter) => ({ ...(await search(query, filter)), newest_first: true });
+    setArchiveClient(client);
+    render(<SearchView initialQuery="lantern" />);
+    expect(await screen.findByText("8 hits in 2 sessions. The newest sessions come first")).toBeInTheDocument();
+  });
+
   it("groups hits under a header per session with agent, title, project, date and count", async () => {
     const { client } = fakeClient(8);
     setArchiveClient(client);
