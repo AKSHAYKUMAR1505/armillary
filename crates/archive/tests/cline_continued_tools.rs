@@ -1079,9 +1079,14 @@ fn an_interrupted_repair_leaves_both_documents_intact() {
         let before = snapshot();
         let sql = rusqlite::Connection::open(&db).unwrap();
         sql.execute_batch(&format!("CREATE TRIGGER interrupted AFTER {write} BEGIN SELECT RAISE(ABORT,'interrupted'); END")).unwrap();
-        assert!(a.refresh_search(|| false).unwrap_err().to_string().contains("interrupted"), "{write}");
+        // A constraint error damages this one copy only: the pass goes on, the
+        // copy stays untouched and is named in the diagnostics.
+        a.refresh_search(|| false).unwrap();
         assert_eq!(snapshot(), before, "{write}");
+        let diags = a.recent_diagnostics(10).unwrap();
+        assert!(diags.iter().any(|d| d.code == "damaged_line"), "{write}: {diags:?}");
         sql.execute_batch("DROP TRIGGER interrupted").unwrap();
+        // The next start tries the damaged copy again and now heals it.
         a.refresh_search(|| false).unwrap();
         check_details(&a, &c, (120, 30));
     }

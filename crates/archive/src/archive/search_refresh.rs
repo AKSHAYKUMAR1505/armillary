@@ -147,15 +147,47 @@ impl Archive {
         // a busy retry. A stop or an import can intervene between any two conversations.
         if let Some(id) = copies.last() {
             let tx = writing(db)?;
-            let joined = stored_session(&tx, id).and_then(|copy| match copy {
-                Some(copy) if copy.id == *id => super::join_saved_copy(&tx, &copy),
+            let copy = stored_session(&tx, id)?;
+            let joined = match &copy {
+                Some(copy) if copy.id == *id => {
+                    let source_key = copy.provenance.key();
+                    let title = copy.title.clone().unwrap_or_else(|| id.clone());
+                    match super::join_saved_copy(&tx, copy) {
+                        Ok(joined) => Ok(joined),
+                        Err(e) => Err((e, source_key, title)),
+                    }
+                }
                 _ => Ok(false),
-            });
+            };
             match joined {
                 Ok(true) => tx.commit()?,
-                Err(err @ ArchiveError::Sqlite(_)) => return Err(err),
+                Ok(false) => {}
+                Err((ArchiveError::Sqlite(e), source_key, title)) => {
+                    // A busy, locked, full or read-only archive is not a damaged
+                    // copy: stop the pass and try again later. Any other SQLite
+                    // error damages this one copy only; name it where the app
+                    // lists read problems and go on with the rest.
+                    match e.sqlite_error_code() {
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                            | ErrorCode::DiskFull | ErrorCode::ReadOnly) => {
+                            return Err(ArchiveError::Sqlite(e));
+                        }
+                        _ => {
+                            drop(tx);
+                            let d = crate::ImportDiagnostic {
+                                source_key,
+                                code: "damaged_line".into(),
+                                message: format!("Saved copy not repaired, damaged record: {title}"),
+                                retryable: true,
+                            };
+                            let tx2 = writing(db)?;
+                            super::diagnostic(&tx2, "cline", &d)?;
+                            tx2.commit()?;
+                        }
+                    }
+                }
                 // An unreadable or uncertain copy stays. Dropping the transaction rolls it back.
-                _ => {}
+                Err(_) => {}
             }
             copies.pop();
             return Ok(Step::Next(after));
