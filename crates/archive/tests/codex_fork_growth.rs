@@ -645,6 +645,37 @@ fn a_copy_that_is_gone_does_not_stop_the_growing_child() {
     assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues", "Fork continues"]);
 }
 
+/// The first version of the chat that comes in is the compressed one. Then the user goes on with it.
+#[test]
+fn a_compressed_child_grows_as_a_plain_file() {
+    for state in [ParentState::Readable, ParentState::Cut, ParentState::Missing] {
+        let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+        f.grow("Only fork");
+        let archive = make_archive("codex-cli");
+        let packed = f.dir.join(format!("{}.zst", rollout_name(FORK)));
+        fs::write(&packed, zstd::stream::encode_all(&fs::read(&f.child_path).unwrap()[..], 0).unwrap()).unwrap();
+        fs::remove_file(&f.child_path).unwrap();
+        run_scan(&archive, &f.root, f.adapter);
+        assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork"]);
+        fs::remove_file(&packed).unwrap();
+        f.set_parent(state);
+        // Unpacked, but nothing said yet.
+        f.write_child();
+        run_scan(&archive, &f.root, f.adapter);
+        let mut expected = vec!["Shared", "Only fork"];
+        assert_eq!(texts(&archive, FORK), expected);
+        for text in ["Fork continues", "And more"] {
+            f.grow(text);
+            run_scan(&archive, &f.root, f.adapter);
+            expected.push(text);
+            assert_eq!(texts(&archive, FORK), expected);
+        }
+        f.set_parent(ParentState::Readable);
+        run_scan(&archive, &f.root, f.adapter);
+        assert_eq!(texts(&archive, FORK), expected);
+    }
+}
+
 #[test]
 fn a_parent_that_never_came_in_does_not_stop_the_growing_child() {
     for own in [&["Only fork"][..], &[]] {

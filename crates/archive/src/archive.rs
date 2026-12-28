@@ -404,33 +404,14 @@ impl Archive {
                     reason: Some("stale".into()),
                 });
             }
-            // A fork child whose parent copy is cut or gone reads without the inherited prefix, and
-            // says so with a "fork_boundary" diagnostic. While the child only grows, that reading must
-            // not freeze it out: the stored inherited prefix stays and the new messages go in after
-            // it. A reading that drops or changes the child's own stored messages is still refused,
-            // and so is one that adds nothing, so a shortened reading never replaces a longer one.
-            // The strict check is needed alongside holds_accepted because that compares words only:
-            // equal words said twice can make a shortened reading look complete.
-            if keeps_fork_rollouts(&batch.source.adapter_id)
-                && batch.diagnostics.iter().any(|d| d.code == "fork_boundary")
-                && (!holds_accepted(tx, &key, old.generation, &batch.sessions)?
-                    || !strictly_held(tx, &key, &batch.sessions)?)
-            {
-                match merge_growing_fork(tx, &key, batch, p.adapter_version == old.adapter_version)? {
+            if let Some(merge) = merge_growing_fork(tx, &key, batch, Some(old.generation))? {
+                match merge {
                     ForkMerge::Merged(merged, sessions) => {
                         fork_merged = sessions;
                         merged_batch = Some(merged);
                         batch = merged_batch.as_ref().expect("just set");
                     }
-                    ForkMerge::Refused(reason) => {
-                        return Ok(ImportOutcome {
-                            applied: false,
-                            sessions: 0,
-                            reason: Some(reason.into()),
-                        });
-                    }
-                    // Nothing inherited is stored either: the normal rules below decide.
-                    ForkMerge::AsRead => {}
+                    ForkMerge::Refused(reason) => return Ok(shorter_fork(reason)),
                 }
             }
             if same_revision {
@@ -479,6 +460,15 @@ impl Archive {
             }
         } else if matches!(batch.mode, ImportMode::Append { .. }) {
             return invalid("append requires an accepted base snapshot");
+        } else if let Some(merge) = merge_growing_fork(tx, &key, batch, None)? {
+            match merge {
+                ForkMerge::Merged(merged, sessions) => {
+                    fork_merged = sessions;
+                    merged_batch = Some(merged);
+                    batch = merged_batch.as_ref().expect("just set");
+                }
+                ForkMerge::Refused(reason) => return Ok(shorter_fork(reason)),
+            }
         }
         // Turns that this file says were taken back do not stay in the conversation. The rules below then
         // compare what is left. A refused file has moved nothing.
@@ -1852,21 +1842,6 @@ fn rows_held(stored: &[Message], new: &[Message]) -> bool {
     let mut reading = new.iter();
     stored.iter().all(|row| reading.any(|m| held_row(row, m)))
 }
-/// Whether every stored row of these sessions, from this file, still appears in the reading by the
-/// native-id-aware rule, in order. `holds_accepted` compares words only, so equal words said twice
-/// can make a shortened reading look complete; this check cannot.
-fn strictly_held(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedSession]) -> Result<bool> {
-    for normalized in sessions {
-        let mut stmt = tx.prepare_cached(
-            "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq",
-        )?;
-        let stored: Vec<Message> = decode_rows(&mut stmt, params![&normalized.session.id, key])?;
-        if !rows_held(&stored, &normalized.messages) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
 /// The rollout readers that prepend a fork's inherited history, see `keeps_rollouts` in the adapters.
 fn keeps_fork_rollouts(adapter_id: &str) -> bool {
     matches!(adapter_id, "codex-cli" | "open-interpreter")
@@ -1878,8 +1853,6 @@ enum ForkMerge {
     Merged(ImportBatch, BTreeSet<String>),
     /// The reading must be refused, with the reason the outcome carries.
     Refused(&'static str),
-    /// What is stored was read without the inherited messages too.
-    AsRead,
 }
 enum ForkSession {
     /// Nothing is stored from this file, or the reading still holds every stored row.
@@ -1889,52 +1862,86 @@ enum ForkSession {
     Merged(Vec<Message>),
     Refused(&'static str),
 }
-/// A fork child read without its parent history lacks the inherited prefix, so `holds_accepted`
-/// fails for it while the parent stays cut or gone. While the child only grows, the archive keeps
-/// what is stored and takes the new messages in after them, instead of refusing the child for ever.
-/// The child's own stored rows must be the start of the new reading, in order, same message by same
-/// message; what comes beyond them is appended after everything stored. Anything else is refused, so
-/// a shortened reading still never replaces a longer one and a changed own history still loses nothing.
+fn shorter_fork(reason: &str) -> ImportOutcome {
+    ImportOutcome { applied: false, sessions: 0, reason: Some(reason.into()) }
+}
+/// A fork child whose parent copy is cut or gone reads without the inherited messages, and says so
+/// with a "fork_boundary" diagnostic. While the child only grows, that reading must not freeze it
+/// out: the archive keeps what is stored and takes the new messages in after them. The child's own
+/// stored rows must be the start of the new reading, in order, same message by same message; what
+/// comes beyond them is appended after everything stored. Anything else is refused, so a shortened
+/// reading never replaces a longer one and a changed own history loses nothing. None when the
+/// normal rules decide, because the reading has all that is stored.
 fn merge_growing_fork(
     tx: &Transaction<'_>,
     key: &str,
     batch: &ImportBatch,
-    same_reader: bool,
-) -> Result<ForkMerge> {
-    if !matches!(batch.mode, ImportMode::Snapshot) {
-        return Ok(ForkMerge::Refused("shorter_fork_reading"));
+    accepted: Option<u64>,
+) -> Result<Option<ForkMerge>> {
+    if !matches!(batch.mode, ImportMode::Snapshot)
+        || !keeps_fork_rollouts(&batch.source.adapter_id)
+        || !batch.diagnostics.iter().any(|d| d.code == "fork_boundary")
+    {
+        return Ok(None);
     }
+    let holds = match accepted {
+        Some(generation) => holds_accepted(tx, key, generation, &batch.sessions)?,
+        None => true,
+    };
     let mut merged = batch.clone();
     let mut replaced = BTreeSet::new();
     let mut same_start = false;
     for (index, normalized) in batch.sessions.iter().enumerate() {
-        match merge_fork_session(tx, key, &batch.source, normalized, same_reader)? {
+        match merge_fork_session(tx, &batch.source, normalized)? {
             ForkSession::Skip => {}
             ForkSession::SameStart => same_start = true,
             ForkSession::Merged(messages) => {
                 merged.sessions[index].messages = messages;
                 replaced.insert(normalized.session.id.clone());
             }
-            ForkSession::Refused(reason) => return Ok(ForkMerge::Refused(reason)),
+            ForkSession::Refused(reason) => return Ok(Some(ForkMerge::Refused(reason))),
         }
     }
-    if replaced.is_empty() {
-        return Ok(if same_start { ForkMerge::AsRead } else { ForkMerge::Refused("shorter_fork_reading") });
+    Ok(if !replaced.is_empty() {
+        Some(ForkMerge::Merged(merged, replaced))
+    } else if holds || same_start {
+        None
+    } else {
+        Some(ForkMerge::Refused("shorter_fork_reading"))
+    })
+}
+/// The file that a fork's stored messages are from: the one that is read, or the same rollout before
+/// Codex compressed it, unpacked it or moved it to or from its archive folder.
+fn fork_owner(tx: &Transaction<'_>, source: &SourceProvenance, id: &str) -> Result<Option<SourceProvenance>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT DISTINCT s.provenance FROM messages m JOIN sources s ON s.source_key=m.source_key WHERE m.session_id=?1 AND m.restored=0",
+    )?;
+    let owners: Vec<SourceProvenance> = decode_rows(&mut stmt, params![id])?;
+    if let Some(own) = owners.iter().position(|o| o.key() == source.key()) {
+        return Ok(owners.into_iter().nth(own));
     }
-    Ok(ForkMerge::Merged(merged, replaced))
+    fn name(source: &SourceProvenance) -> &str {
+        source.source_path.rsplit('/').next().unwrap_or_default().trim_end_matches(".zst")
+    }
+    Ok(match <[SourceProvenance; 1]>::try_from(owners) {
+        Ok([other]) if name(&other) == name(source) => Some(other),
+        _ => None,
+    })
 }
 fn merge_fork_session(
     tx: &Transaction<'_>,
-    key: &str,
     source: &SourceProvenance,
     normalized: &NormalizedSession,
-    same_reader: bool,
 ) -> Result<ForkSession> {
     let id = &normalized.session.id;
+    let Some(owner) = fork_owner(tx, source, id)? else {
+        return Ok(ForkSession::Skip);
+    };
+    let same_reader = owner.adapter_version == source.adapter_version;
     let mut stmt = tx.prepare_cached(
         "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq",
     )?;
-    let stored: Vec<Message> = decode_rows(&mut stmt, params![id, key])?;
+    let stored: Vec<Message> = decode_rows(&mut stmt, params![id, owner.key()])?;
     if stored.is_empty() {
         return Ok(ForkSession::Skip);
     }
@@ -1951,7 +1958,7 @@ fn merge_fork_session(
     // A copy that only agreed, such as a compressed one that is gone since, has no rows here.
     let foreign: bool = tx.one(
         "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND (source_key<>?2 OR restored<>0))",
-        params![id, key],
+        params![id, owner.key()],
         |r| r.get(0),
     )?;
     if foreign {
@@ -1996,7 +2003,7 @@ fn merge_fork_session(
         next += 1;
         message.seq = next;
         message.id =
-            normalized_message_id(id, message.native_id.as_deref(), key, source.generation, message.seq);
+            normalized_message_id(id, message.native_id.as_deref(), &source.key(), source.generation, message.seq);
         messages.push(message);
     }
     Ok(ForkSession::Merged(messages))
