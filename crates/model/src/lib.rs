@@ -521,26 +521,31 @@ const LEGACY_RESUME_WARNING: &str = "Warning: this is a legacy conversation, whi
 /// Only the final assistant text of the task may have grown, as in `session_continues_task`, and the final
 /// user text may carry the resume warning merged into it, when the task stopped right after a tool result.
 pub fn cline_session_continues_task(task: &[Message], session: &[Message]) -> bool {
-    fn units(messages: &[Message]) -> Vec<(&str, &ContentBlock)> {
+    cline_shared_words(task, session).1
+}
+
+/// How far a task and a session have the same words, by the rules of `cline_session_continues_task`: for every
+/// text, call and result up to the first difference the places of its two messages, and whether that is all of
+/// the task.
+pub fn cline_shared_words(task: &[Message], session: &[Message]) -> (Vec<(usize, usize)>, bool) {
+    fn units(messages: &[Message]) -> Vec<(usize, &str, &ContentBlock)> {
         let mut out = Vec::new();
-        for m in messages {
+        for (at, m) in messages.iter().enumerate() {
             // The readers join a message's text into one block ahead of its tool blocks, while Cline
             // writes the tool results before the text that followed them, so tool blocks come first.
-            out.extend(m.blocks.iter().filter(|b| !matches!(b, ContentBlock::Text { .. })).map(|b| (m.role.as_str(), b)));
-            out.extend(m.blocks.iter().filter(|b| matches!(b, ContentBlock::Text { .. })).map(|b| (m.role.as_str(), b)));
+            let unit = |b| (at, m.role.as_str(), b);
+            out.extend(m.blocks.iter().filter(|b| !matches!(b, ContentBlock::Text { .. })).map(unit));
+            out.extend(m.blocks.iter().filter(|b| matches!(b, ContentBlock::Text { .. })).map(unit));
         }
         out
     }
     let task_units = units(task);
     let session_units = units(session);
-    if task_units.len() > session_units.len() {
-        return false;
-    }
     // The final assistant text of the task may still have been growing when the task was read.
     let growing = task.last().is_some_and(|m| {
         m.role == "assistant" && matches!(&m.blocks[..], [ContentBlock::Text { .. }])
     });
-    task_units.iter().zip(&session_units).enumerate().all(|(i, ((ra, a), (rb, b)))| {
+    let same = |i: usize, (_, ra, a): &(usize, &str, &ContentBlock), (_, rb, b): &(usize, &str, &ContentBlock)| {
         if ra != rb {
             return false;
         }
@@ -564,7 +569,16 @@ pub fn cline_session_continues_task(task: &[Message], session: &[Message]) -> bo
             && matches!((a, b),
                 (ContentBlock::Text { text: start }, ContentBlock::Text { text })
                     if text.strip_suffix(LEGACY_RESUME_WARNING).and_then(|rest| rest.strip_suffix('\n')) == Some(start.as_str()))
-    })
+    };
+    let shared: Vec<_> = task_units
+        .iter()
+        .zip(&session_units)
+        .enumerate()
+        .take_while(|(i, (a, b))| same(*i, a, b))
+        .map(|(_, (a, b))| (a.0, b.0))
+        .collect();
+    let all = shared.len() == task_units.len();
+    (shared, all)
 }
 
 /// Whether two blocks say the same thing. A tool result of a continued task can read as a list in the old

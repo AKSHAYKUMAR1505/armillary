@@ -233,3 +233,13 @@ JOIN sessions session ON session.id=o.session_id
 WHERE s.tombstoned=0
   AND s.source_path<>json_extract(session.payload,'$.provenance.source_path');
 "#;
+
+/// Up to 0.1.8 a Cline task with tools and the session that continued it were taken for two conversations, and the
+/// task stayed beside the session as a saved copy. These copies wait here for one look each, see
+/// `Archive::check_next_copy`. The table is made and filled once, from the archive alone: the files of an old
+/// conversation do not change any more, and can be gone.
+pub const COPIES_TO_CHECK: &str = r#"
+CREATE TABLE copies_to_check (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
+INSERT INTO copies_to_check(session_id)
+SELECT id FROM sessions WHERE agent_id='cline' AND native_id IS NULL AND title LIKE 'Saved copy of %';
+"#;

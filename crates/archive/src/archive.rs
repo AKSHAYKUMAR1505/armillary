@@ -230,6 +230,14 @@ impl Archive {
             }
             tx.commit()?;
         }
+        let copies = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='copies_to_check'";
+        if !conn.prepare(copies)?.exists([])? {
+            let tx = writing(&mut conn)?;
+            if !tx.prepare(copies)?.exists([])? {
+                tx.execute_batch(schema::COPIES_TO_CHECK)?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
@@ -273,6 +281,7 @@ impl Archive {
         Ok(out)
     }
     pub fn import_batch(&self, batch: &ImportBatch) -> Result<ImportOutcome> {
+        while self.check_next_copy()? {}
         let key = batch.source.key();
         let mut conn = self.conn.lock().unwrap();
         let tx = writing(&mut conn)?;
@@ -326,6 +335,31 @@ impl Archive {
         }
         result
     }
+    /// Looks at one of the saved copies that an earlier version left beside a continued Cline task, in a transaction
+    /// of its own. Each is looked at once. False when none waits.
+    fn check_next_copy(&self) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let next = "SELECT session_id FROM copies_to_check LIMIT 1";
+        if !conn.prepare_cached(next)?.exists([])? {
+            return Ok(false);
+        }
+        let tx = writing(&mut conn)?;
+        // Another copy of the app can have been faster.
+        let Some(id) = tx.one(next, [], |r| r.get::<_, String>(0)).optional()? else {
+            return Ok(false);
+        };
+        tx.execute_batch("SAVEPOINT saved_copy")?;
+        let looked = stored_session(&tx, &id).and_then(|copy| copy.map_or(Ok(false), |copy| join_saved_copy(&tx, &copy)));
+        match looked {
+            Ok(_) => {}
+            Err(e @ ArchiveError::Sqlite(_)) => return Err(e),
+            // A copy that cannot be read stays as it is, and does not stop the import.
+            Err(_) => tx.execute_batch("ROLLBACK TO saved_copy")?,
+        }
+        tx.run("DELETE FROM copies_to_check WHERE session_id=?1", params![id])?;
+        tx.commit()?;
+        Ok(true)
+    }
     fn apply_batch(
         tx: &Transaction<'_>,
         batch: &ImportBatch,
@@ -358,6 +392,8 @@ impl Archive {
             });
         }
         validate_batch(batch)?;
+        let dated = with_task_times(tx, batch)?;
+        let batch = dated.as_ref().unwrap_or(batch);
         let prior: Option<(String, bool)> = tx
             .one(
                 "SELECT provenance,tombstoned FROM sources WHERE source_key=?1",
@@ -561,6 +597,9 @@ impl Archive {
                     "INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)",
                     params![key, normalized.session.id],
                 )?;
+                if is_cline_task(&normalized.session) {
+                    take_in_task(tx, &normalized.session.id, normalized.session.clone(), &normalized.messages)?;
+                }
                 continue;
             }
             let mut session = normalized.session.clone();
@@ -573,7 +612,7 @@ impl Archive {
                 .optional()?;
             let mut replaced = None;
             if let Some(previous) = previous {
-                let previous = without_guessed_end(serde_json::from_str(&previous)?);
+                let mut previous = without_guessed_end(serde_json::from_str(&previous)?);
                 // A session can be missing from the first read of the new file and turn up in a later one.
                 let from = &previous.provenance;
                 if save_previous.contains(&session.id) {
@@ -583,6 +622,9 @@ impl Archive {
                 } else if moved_here.contains(&session.id) {
                     // This file has every message. The rows come back below under its ids. Tokens that only the
                     // other file counted stay with the session.
+                    if is_cline_task(&previous) && session.transcript_priority() == 2 {
+                        name_task_usage(&mut previous, &session.id);
+                    }
                     let earlier = EarlierUsage::missing_from(&previous, &session);
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
@@ -715,6 +757,11 @@ impl Archive {
                 tx.run("INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![message.id,session.id,key,batch.source.generation as i64,message.seq,message.at,serde_json::to_string(message)?])?;
             }
             finish_session(tx, &mut session)?;
+        }
+        if !replay && !went_another_way && matches!(batch.mode, ImportMode::Snapshot) {
+            for n in &batch.sessions {
+                join_copy_of_task(tx, &n.session)?;
+            }
         }
         if replay {
             let sessions = (restore.len() + moved_here.len()) as u64;
@@ -2050,23 +2097,166 @@ fn save_fork(tx: &Transaction<'_>, mut copy: Session) -> Result<()> {
 
 /// Compares a task with the Cline session that continues it. Anything else goes through the usual check.
 fn cline_continuation(stored: &Session, old: &[Message], new: &NormalizedSession) -> Option<OtherFile> {
-    if new.session.provenance.adapter_id != "cline" {
+    let (task, session) = if is_cline_task(stored) && new.session.transcript_priority() == 2 {
+        (old, new.messages.as_slice())
+    } else if is_cline_task(&new.session) && stored.transcript_priority() == 2 {
+        (new.messages.as_slice(), old)
+    } else {
         return None;
-    }
-    let (task, session, task_path) = match (stored.transcript_priority(), new.session.transcript_priority()) {
-        (0 | 1, 2) => (old, new.messages.as_slice(), &stored.provenance.source_path),
-        (2, 0 | 1) => (new.messages.as_slice(), old, &new.session.provenance.source_path),
-        _ => return None,
     };
-    if !matches!(task_path.rsplit('/').next(), Some("task_metadata.json" | "api_conversation_history.json" | "ui_messages.json")) {
-        return None;
-    }
     if !cline_session_continues_task(task, session) {
         return None;
     }
     // The comparison above already showed the session has every word of the task, so the session wins
     // whatever the message counts say: message boundaries do not count in it.
     Some(if new.session.transcript_priority() == 2 { OtherFile::HasLess } else { OtherFile::HasAll { cleaned: vec![] } })
+}
+
+/// The files of an old Cline task. One of them names the source.
+const TASK_FILES: [&str; 3] = ["task_metadata.json", "api_conversation_history.json", "ui_messages.json"];
+
+/// Whether this is a reading of a Cline task and not of a session, also from a backup folder.
+fn is_cline_task(session: &Session) -> bool {
+    let path = &session.provenance.source_path;
+    session.provenance.adapter_id == "cline"
+        && session.transcript_priority() < 2
+        && path.rsplit('/').next().is_some_and(|name| TASK_FILES.contains(&name))
+}
+/// The one count of a task has the same id as the one of the session that continues it, because the id is made from
+/// the session's. Under a name of its own it is kept, and the higher of the two running totals is the last one.
+/// Cline adds the tokens of the task to the session, so the session normally says more.
+fn name_task_usage(task: &mut Session, session_id: &str) {
+    let shared = stable_id("usage-summary", &[session_id]);
+    let own = stable_id("usage-summary", &[&copy_id(task)]);
+    for o in task.usage.observations.iter_mut().filter(|o| o.event_id == shared) {
+        o.event_id.clone_from(&own);
+    }
+}
+/// Gives messages of a session the times that the same words have in `earlier`, where those are earlier. Cline does
+/// not take the times of a task along: in the session the old messages have the time at which it was continued. Only
+/// a time from before `start`, where the session's own file says that it began, can come from the task. The rule is the
+/// same for the stored session and for every reading of its file, so that the two agree. Returns the places of the
+/// changed ones.
+fn take_times(earlier: &[Message], now: &mut [Message], start: Option<i64>) -> Vec<usize> {
+    let mut changed = Vec::new();
+    let mut last = None;
+    for (from, to) in cline_shared_words(earlier, now).0 {
+        // A message that has the words of several gets the time of the first one.
+        if last.replace(to) == Some(to) {
+            continue;
+        }
+        let Some(at) = earlier[from].at.filter(|at| start.is_none_or(|start| *at < start)) else { continue };
+        if now[to].at.is_none_or(|now| at < now) {
+            now[to].at = Some(at);
+            changed.push(to);
+        }
+    }
+    changed
+}
+/// A reading of a session with the times of the task it continues. The archive knows them from the task, or from the
+/// last reading of the session, which got them the same way, so they stay when the task's files are gone. None when
+/// the reading is right as it is.
+fn with_task_times(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<Option<ImportBatch>> {
+    let [now] = &batch.sessions[..] else { return Ok(None) };
+    if !matches!(batch.mode, ImportMode::Snapshot) || now.session.transcript_priority() != 2 {
+        return Ok(None);
+    }
+    let Some(stored) = stored_session(tx, &now.session.id)? else { return Ok(None) };
+    let start = now.session.started_at;
+    if stored.provenance.key() != batch.source.key() && !is_cline_task(&stored)
+        || !tx.prepare_cached("SELECT 1 FROM messages WHERE session_id=?1 AND at<?2")?
+            .exists(params![stored.id, start.unwrap_or(i64::MAX)])?
+    {
+        return Ok(None);
+    }
+    let mut messages = now.messages.clone();
+    if take_times(&load_messages(tx, &stored.id)?, &mut messages, start).is_empty() {
+        return Ok(None);
+    }
+    let mut dated = batch.clone();
+    dated.sessions[0].messages = messages;
+    dated.sessions[0].session.started_at = stored.started_at.or(start);
+    Ok(Some(dated))
+}
+/// Joins a task with the stored session that continues it. The session has every word already. What only the task
+/// has goes to it: the times of its messages, its start, its tokens, and details the session does not name. False
+/// when the session does not have every word, or when the tokens of the two cannot be compared. Then nothing changes.
+fn take_in_task(tx: &Transaction<'_>, id: &str, mut task: Session, words: &[Message]) -> Result<bool> {
+    let Some(mut session) = stored_session(tx, id)?.filter(|s| s.transcript_priority() == 2) else {
+        return Ok(false);
+    };
+    let mut messages = load_messages(tx, id)?;
+    if words.is_empty() || !cline_session_continues_task(words, &messages) {
+        return Ok(false);
+    }
+    let key = task.provenance.key();
+    let fewer = |a: &Usage, b: &Usage| a.input_tokens < b.input_tokens || a.output_tokens < b.output_tokens;
+    let kept = EarlierUsage::load(tx, &session.provenance.key(), id)?;
+    if fewer(&session.usage, &task.usage) {
+        // Counts that are kept apart already cannot be told from the session's own ones here.
+        if kept.is_some_and(|kept| !kept.observations.is_empty()) {
+            return Ok(false);
+        }
+        name_task_usage(&mut task, id);
+        let own = EarlierUsage::of(&task);
+        let usage = own.with(&session)?;
+        if fewer(&usage, &task.usage) || fewer(&usage, &session.usage) {
+            return Ok(false);
+        }
+        session.usage = usage;
+        own.save(tx, &key, id)?;
+    } else if kept.is_none() {
+        // The row says that the session has more than its own file does, see `verify_replay`.
+        let adapter_version = session.provenance.adapter_version.clone();
+        EarlierUsage { adapter_version, observations: vec![] }.save(tx, &key, id)?;
+    }
+    for at in take_times(words, &mut messages, session.started_at) {
+        let m = &messages[at];
+        tx.run("UPDATE messages SET at=?2,payload=?3 WHERE id=?1", params![m.id, m.at, serde_json::to_string(m)?])?;
+    }
+    // From here on the task is another file of this session. It is read again when the session loses words.
+    tx.run("INSERT OR IGNORE INTO source_sessions(source_key,session_id) VALUES(?1,?2)", params![key, id])?;
+    keep_earlier(task, &mut session);
+    finish_session(tx, &mut session)?;
+    Ok(true)
+}
+/// The saved copy of the task with the id of this session, if there is one.
+fn join_copy_of_task(tx: &Transaction<'_>, session: &Session) -> Result<()> {
+    let Some(native) = session.native_id.as_deref().filter(|_| session.provenance.adapter_id == "cline" && session.transcript_priority() > 0) else {
+        return Ok(());
+    };
+    for name in TASK_FILES {
+        let id = normalized_session_id(&session.provenance.store.id, None, &format!("tasks/{native}/{name}"));
+        if let Some(copy) = stored_session(tx, &id)? {
+            join_saved_copy(tx, &copy)?;
+        }
+    }
+    Ok(())
+}
+/// Takes away the saved copy of a Cline task when the session that continues the task has every word of it, after
+/// `take_in_task`. It must be what this program made of the task's own file in Cline's folder: a backup that somebody
+/// made, a copy that another file has a part in and one that differs anywhere stay. True when the copy is gone.
+fn join_saved_copy(tx: &Transaction<'_>, copy: &Session) -> Result<bool> {
+    let path = &copy.provenance.source_path;
+    let Some(folder) = path.split('/').nth(1) else { return Ok(false) };
+    let mut task = copy.clone();
+    task.native_id = Some(folder.to_owned());
+    let Some(title) = copy.title.as_deref().and_then(|t| t.strip_prefix("Saved copy of ")) else { return Ok(false) };
+    task.title = (title != path).then(|| title.to_owned());
+    if copy.native_id.is_some() || copy.id != copy_id(copy) || !is_cline_task(&task) || task.transcript_priority() != 1 {
+        return Ok(false);
+    }
+    let shared = tx.prepare_cached(
+        "SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2
+         UNION ALL SELECT 1 FROM messages WHERE session_id=?1 AND source_key<>?2
+         UNION ALL SELECT 1 FROM live WHERE session_id=?1",
+    )?.exists(params![copy.id, copy.provenance.key()])?;
+    let id = stable_session_id(&copy.provenance.store.id, folder);
+    if shared || !take_in_task(tx, &id, task, &load_messages(tx, &copy.id)?)? {
+        return Ok(false);
+    }
+    drop_session(tx, &copy.id)?;
+    Ok(true)
 }
 
 /// Compares the messages up to the end of the shorter list. Gives the accepted ones whose picture data the
