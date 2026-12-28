@@ -162,6 +162,37 @@ fn turns_of_one_side_in_a_row_are_there_once() {
     assert_eq!(back, ([&start[..], &summary].concat(), turn.to_vec()));
 }
 
+/// When a request fails after the answer of a tool, closeUnansweredToolResponseTurn saves a note before the next
+/// prompt. The compression can keep the chat from that prompt on, or from an earlier one.
+#[test]
+fn a_prompt_after_an_interrupted_reply_is_there_once() {
+    let note = "[The previous response was interrupted before it completed.]";
+    let answer = json!([{"functionResponse": {"id": "t1", "name": "ls", "response": {"output": "sky"}}}]);
+    let mut called = reply("a2", "");
+    called["toolCalls"] = json!([{"id": "t1", "name": "ls", "args": {}, "status": "success", "timestamp": TIME, "result": answer}]);
+    let start = [
+        user("u1", "One"), reply("a1", "First"), user("u2", "Two"), called, from_history("r2", "user", answer.clone()),
+        from_history("n2", "gemini", json!([{"text": note}])), user("u3", "Three"), reply("a3", "Third"),
+    ];
+    let copies = [
+        from_history("c3", "user", json!([{"text": "Two"}])),
+        from_history("c4", "gemini", json!([{"functionCall": {"id": "t1", "name": "ls", "args": {}}}])),
+        from_history("c5", "user", answer), from_history("c6", "gemini", json!([{"text": note}])),
+        from_history("c7", "user", json!([{"text": "Three"}])), from_history("c8", "gemini", json!([{"text": "Third"}])),
+    ];
+    let before = ["One", "First", "Two", note];
+    let summary = ["<state_snapshot>", "Got it. Thanks for the additional context!"];
+    for kept in [&copies[4..], &copies[..]] {
+        let lines = [&start[..], &compressed(kept, &["u1", "a1", "u2", "a2", "r2", "n2", "u3", "a3"])].concat();
+        let whole = [&before[..], &["Three", "Third"], &summary].concat();
+        assert_eq!(read(&lines), (whole.iter().map(|w| w.to_string()).collect(), vec![]), "{} copies", kept.len());
+    }
+    // A rewind to the copy of the prompt takes back the prompt, and not the answer before it.
+    let lines = [&start[..], &compressed(&copies[4..], &["u1", "a1", "u2", "a2", "r2", "n2", "u3", "a3"]), &[json!({"$rewindTo": "c7"})]].concat();
+    let left = [&before[..], &summary].concat();
+    assert_eq!(read(&lines), (left.iter().map(|w| w.to_string()).collect(), vec!["Three".into(), "Third".into()]));
+}
+
 /// Words that were said again are no copies: only what came with the summary is.
 #[test]
 fn only_what_came_with_the_summary_is_a_copy() {

@@ -184,10 +184,20 @@ fn apply(
 fn drop_copies(rows: &mut [Value], live: &mut [Turn], removed: &HashSet<String>, last_patch: usize) {
     let new = |t: &Turn| t.since > last_patch && !removed.contains(&t.id);
     let Some(taken) = live.iter().position(|t| new(t) && t.said.words == SUMMARY_TAKEN) else { return };
-    let old = joined(live, (0..taken).filter(|i| removed.contains(&live[*i].id)));
+    let mut old = joined(live, (0..taken).filter(|i| removed.contains(&live[*i].id)));
     let copies = joined(live, (taken + 1..live.len()).filter(|i| new(&live[*i])));
-    let Some(old) = old.len().checked_sub(copies.len()).map(|start| &old[start..]) else { return };
-    if !old.iter().zip(&copies).all(|(a, b)| (a.by, &a.words, &a.calls) == (b.by, &b.words, &b.calls)) {
+    let Some(start) = old.len().checked_sub(copies.len()) else { return };
+    let mut old = old.split_off(start);
+    let same = |a: &Joined, b: &Joined| (a.by, &a.words, &a.calls) == (b.by, &b.words, &b.calls);
+    // The copies can begin with a prompt that is joined here with the answer of a tool before it, because the
+    // note between the two counts as nothing.
+    if let (Some(a), Some(b)) = (old.first_mut(), copies.first()) {
+        let mut later = (1..a.turns.len()).filter(|n| !same(a, b) && live[a.turns[n - 1]].said.nothing);
+        if let Some(rest) = later.find_map(|n| joined(live, a.turns[n..].iter().copied()).into_iter().next().filter(|g| same(g, b))) {
+            *a = rest;
+        }
+    }
+    if !old.iter().zip(&copies).all(|(a, b)| same(a, b)) {
         return;
     }
     for (old, copy) in old.iter().zip(&copies) {
