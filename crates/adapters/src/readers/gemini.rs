@@ -100,29 +100,23 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                 }
             }
             // The writer rebuilds its message map in the checkpoint's order, and what follows (a
-            // rewind above all) goes by that order, so live takes it too. An entry is the whole
-            // stored message, the way the writer's loader keeps it (chatRecordingService.ts stores
-            // the checkpoint object itself): it replaces the rows the id has with every field, also
-            // the ones a comparison of words would not look at, and a key the entry does not have
-            // clears the old value. A returning id takes its rows back out of taken back. Only an
-            // id with no row left gets a new one, so the number of rows follows the number of real
-            // messages, not the size of the checkpoints.
+            // rewind above all) goes by that order, so live takes it too. An entry for a message
+            // that already has rows only puts it in its place and takes it back out of taken back:
+            // the rows keep their own words, tool results and tokens, because the writer can mask
+            // a long old tool output with a short stand-in in the entry
+            // (updateMessagesFromHistory). Only an id with no row left gets a new one, so the
+            // number of rows follows the number of real messages, not the size of the checkpoints.
             let mut ordered: Vec<Turn> = Vec::with_capacity(checkpoint.len());
             let mut fresh: Vec<Value> = Vec::new();
             let mut fresh_at: Vec<usize> = Vec::new();
             for (id, ck_said, by, m) in checkpoint {
                 match kept.remove(&id).or_else(|| absent.remove(&id)) {
-                    Some(mut turn) if !turn.records.is_empty() => {
-                        let first = turn.records[0];
-                        gone[first] = false;
-                        rows[first] = m;
-                        for &r in &turn.records[1..] {
+                    Some(turn) if !turn.records.is_empty() => {
+                        // said and by stay as they are: they describe the rows that stay, and the
+                        // copy detection reads them.
+                        for &r in &turn.records {
                             gone[r] = false;
-                            let entry = rows[first].clone();
-                            rows[r] = entry;
                         }
-                        turn.said = ck_said;
-                        turn.by = by;
                         ordered.push(turn);
                     }
                     Some(mut turn) => {

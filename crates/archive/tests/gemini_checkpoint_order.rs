@@ -8,8 +8,9 @@
 //!
 //! Must 2 (review arm105-swe.md): a 53 MB file of 200 checkpoints of 2,000 messages each was
 //! refused whole ("too many records") because every checkpoint message was spliced in as a row.
-//! The fix splices only turns named for the first time; a restated turn keeps its rows, a changed
-//! one has its last row rewritten in place.
+//! The fix splices only turns named for the first time; a restated turn keeps its rows. Corrected
+//! on night 28: a restated turn keeps its rows whole, because a checkpoint entry can hold a masked
+//! copy of the message and must not overwrite the words the file already holds.
 
 mod common;
 
@@ -328,40 +329,15 @@ fn many_checkpoints_restate_without_doubling() {
     }
 }
 
-// A checkpoint that changes a message's words replaces them, and the change is archived once.
+// A repeated id inside one checkpoint keeps its first position and its last entry, matching
+// JavaScript Map insertion-order semantics in the writer's loader. The ids are new here: an id
+// that already has rows keeps them whatever the entry says, so the dedup shows only in what a new
+// id gets as its row.
 #[test]
-fn checkpoint_changed_words_replace_in_place() {
-    let sid = "chgA";
-    let lines = vec![
-        header(sid),
-        user("m1", 1, "chg_old"),
-        reply("m2", 2, "chg_a2", 10, 1),
-        json!({"$set": {"messages": [
-            user("m1", 1, "chg_new"),
-            reply("m2", 2, "chg_a2", 10, 1),
-        ]}}),
-    ];
-    let dir = tempfile::tempdir().unwrap();
-    chat(dir.path(), sid, &lines);
-    let archive = gemini_archive();
-    assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
-
-    let held = read_held(&archive);
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(words_of(&held, sid), vec!["chg_new", "chg_a2"]);
-    assert_eq!(archive.search("chg_old", &SearchFilter::default()).unwrap().len(), 0, "old words gone");
-    assert_eq!(archive.search("chg_new", &SearchFilter::default()).unwrap().len(), 1, "new words once");
-}
-
-// A repeated id inside one checkpoint keeps its first position and its last content, matching
-// JavaScript Map insertion-order semantics in the writer's loader.
-#[test]
-fn repeated_checkpoint_id_keeps_first_position_and_last_words() {
+fn repeated_checkpoint_id_keeps_first_position_and_last_entry() {
     let sid = "dupA";
     let lines = vec![
         header(sid),
-        user("u1", 1, "dup_u1_old"),
-        reply("a1", 2, "dup_a1_old", 10, 1),
         json!({"$set": {"messages": [
             reply("a1", 2, "dup_a1_first", 10, 1),
             user("u1", 1, "dup_u1_first"),
@@ -380,38 +356,58 @@ fn repeated_checkpoint_id_keeps_first_position_and_last_words() {
     for w in ["dup_a1_last", "dup_u1_last"] {
         assert_eq!(archive.search(w, &SearchFilter::default()).unwrap().len(), 1, "{w} once");
     }
+    for w in ["dup_a1_first", "dup_u1_first"] {
+        assert_eq!(archive.search(w, &SearchFilter::default()).unwrap().len(), 0, "{w} nowhere");
+    }
 }
 
 // --- Independent loader for the fuzz comparison ---
 //
-// A small direct copy of what Gemini CLI's loader does (chatRecordingService.ts,
+// Order and membership follow what Gemini CLI's loader does (chatRecordingService.ts,
 // createJsonlRecordAccumulator): a message map keyed by id plus an order list. A message record
 // appends or updates; a $set.messages checkpoint clears the map and rebuilds it in array order; a
-// $rewindTo drops the named message and everything after it. Written independently from the
+// $rewindTo drops the named message and everything after it. The WORDS come from the first writing
+// of the message: a checkpoint entry never overwrites the rows a message already has, because the
+// writer can mask a long output with a short stand-in in the entry. Written independently from the
 // reader under test.
 
 #[derive(Default)]
 struct IndependentLoader {
-    /// id -> (words, role)
+    /// The writer's loader: id -> (words, role) of its last writing, and the live ids in order.
+    /// The fuzz builds checkpoint entries from these objects.
     map: HashMap<String, (String, String)>,
     /// ids in load order
     order: Vec<String>,
+    /// The rows the reader keeps for each id, in row order: the writings that stand as the
+    /// message's rows. A checkpoint entry never changes these for an id that has rows.
+    kept: HashMap<String, Vec<(String, String)>>,
 }
 
 impl IndependentLoader {
     fn apply_record(&mut self, record: &Value) {
         if let Some(msgs) = record["$set"]["messages"].as_array() {
-            // Checkpoint: clear and rebuild in array order.
+            // Checkpoint: clear and rebuild in array order, a repeated id keeping its first
+            // position and its last entry.
             self.map.clear();
             self.order.clear();
+            let mut entries: Vec<(String, (String, String))> = Vec::new();
+            let mut at: HashMap<String, usize> = HashMap::new();
             for m in msgs {
                 let Some(id) = m["id"].as_str() else { continue };
                 let role = m["type"].as_str().unwrap_or_default().to_owned();
                 let words = extract_words(m);
-                if !self.map.contains_key(id) {
-                    self.order.push(id.to_owned());
+                if let Some(&i) = at.get(id) {
+                    entries[i].1 = (words, role);
+                } else {
+                    at.insert(id.to_owned(), entries.len());
+                    entries.push((id.to_owned(), (words, role)));
                 }
-                self.map.insert(id.to_owned(), (words, role));
+            }
+            for (id, entry) in entries {
+                self.order.push(id.clone());
+                self.map.insert(id.clone(), entry.clone());
+                // Words by the first writing: an id that already has rows keeps them.
+                self.kept.entry(id).or_insert_with(|| vec![entry]);
             }
         } else if let Some(id) = record["$rewindTo"].as_str() {
             if let Some(pos) = self.order.iter().position(|x| x == id) {
@@ -424,20 +420,23 @@ impl IndependentLoader {
             let role = record["type"].as_str().unwrap_or_default().to_owned();
             let words = extract_words(record);
             if self.map.contains_key(id) {
-                // Last version wins for content; position stays.
-                self.map.insert(id.to_owned(), (words, role));
+                // A direct record for a live message appends a row.
+                self.kept.entry(id.to_owned()).or_default().push((words.clone(), role.clone()));
             } else {
-                self.map.insert(id.to_owned(), (words, role));
+                // A returning or new message: this record is its row.
+                self.kept.insert(id.to_owned(), vec![(words.clone(), role.clone())]);
                 self.order.push(id.to_owned());
             }
+            self.map.insert(id.to_owned(), (words, role));
         }
     }
 
-    /// The conversation as Gemini CLI would show it: ids in order, with their words.
+    /// The conversation as the archive shows it: ids in the loader's order, with the words of the
+    /// standing rows (the last row's words; a checkpoint entry never rewrites them).
     fn conversation(&self) -> Vec<(String, String)> {
         self.order
             .iter()
-            .filter_map(|id| self.map.get(id).map(|(w, r)| (id.clone(), format!("{r}:{w}"))))
+            .filter_map(|id| self.kept.get(id).and_then(|rows| rows.last()).map(|(w, r)| (id.clone(), format!("{r}:{w}"))))
             .collect()
     }
 }
@@ -617,6 +616,18 @@ fn fuzz_checkpoint_order_and_words() {
                 if count != 1 {
                     eprintln!("seed {seed} variant {variant}: word {w:?} found {count} times");
                     failures += 1;
+                }
+            }
+            // A word only a later checkpoint entry carried (the writer's changed copy) is nowhere.
+            for id in &loader.order {
+                let standing = loader.kept[id].last().map(|(w, _)| w.clone()).unwrap_or_default();
+                let latest = &loader.map[id].0;
+                if latest != &standing && !latest.is_empty() {
+                    let count = archive.search(latest, &SearchFilter::default()).unwrap().len();
+                    if count != 0 {
+                        eprintln!("seed {seed} variant {variant}: changed word {latest:?} found {count} times");
+                        failures += 1;
+                    }
                 }
             }
         }

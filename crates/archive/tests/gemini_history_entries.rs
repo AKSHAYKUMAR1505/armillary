@@ -1,4 +1,5 @@
-//! Must fixes for the legacy $set.messages history entries, round 2 (review arm111-swe.md).
+//! Must fixes for the legacy $set.messages history entries, round 2 (review arm111-swe.md),
+//! corrected on night 28 (review arm111-swe2.md took the replacement for correct).
 //!
 //! Must 1: a message that a checkpoint left out and that a later entry or record names again stood
 //! twice, once in the conversation and once beside it as taken back, and alternating checkpoints
@@ -7,10 +8,12 @@
 //! the superseded rows are cleared, so a message stands in one place and the row count follows the
 //! number of real messages.
 //!
-//! Must 2: a checkpoint entry is the whole stored message, the way the writer's loader keeps it
-//! (chatRecordingService.ts stores the checkpoint object itself). The reader now replaces the rows
-//! the id has with the entry whole, always, so tokens, model, time and a tool call the entry does
-//! not have are replaced too, and no older row brings old fields back.
+//! Must 2, corrected: a checkpoint entry must NOT replace the rows a message already has. The
+//! writer's history can hold a masked copy of a message (updateMessagesFromHistory replaces a long
+//! old tool output with a short stand-in), and the full output stands earlier in the same file, so
+//! whole-entry replacement lost stored words. A checkpoint gives the order and the membership and
+//! brings new messages; a message that already has rows keeps its own rows, words, tool results
+//! and tokens. The masking tests live in gemini_masked_checkpoint.rs.
 
 mod common;
 
@@ -105,10 +108,6 @@ fn read_held(archive: &Archive) -> Vec<Held> {
 
 fn words_of(held: &[Held], native: &str) -> Vec<String> {
     held.iter().find(|h| h.0 == native).map(|h| h.3.clone()).unwrap_or_default()
-}
-
-fn tokens_of(held: &[Held], native: &str) -> (u64, u64) {
-    held.iter().find(|h| h.0 == native).map(|h| (h.4, h.5)).unwrap_or((0, 0))
 }
 
 // Must 1, the review's small input: header, u1, u2 saying res_same, a checkpoint with only u1, u2
@@ -232,94 +231,17 @@ fn alternating_checkpoints_do_not_expand_returning_messages() {
     assert!(elapsed.as_secs() < 60, "read took too long: {elapsed:?}");
 }
 
-// Must 2, the review's first input: a reply saying meta_same with 10 input and 1 output token, then
-// a checkpoint restating the same words with 99 input and 9 output tokens, another model and another
-// time. The writer's loader keeps the checkpoint object; the old reader kept the earlier fields
-// because the words did not change.
-#[test]
-fn checkpoint_same_words_still_replaces_record_metadata() {
-    let sid = "metaA";
-    let lines = vec![
-        header(sid),
-        reply("a1", 1, "meta_same", 10, 1),
-        json!({"$set": {"messages": [
-            json!({
-                "id": "a1", "timestamp": iso(2), "type": "gemini", "content": "meta_same",
-                "tokens": {"input": 99, "output": 9, "cached": 0, "thoughts": 0, "tool": 0, "total": 108},
-                "model": "gemini-3-flash"
-            })
-        ]}}),
-    ];
-    let dir = tempfile::tempdir().unwrap();
-    chat(dir.path(), sid, &lines);
-    let archive = gemini_archive();
-    assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
-
-    let held = read_held(&archive);
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(words_of(&held, sid), vec!["meta_same"]);
-    assert_eq!(tokens_of(&held, sid), (99, 9), "the checkpoint's tokens replace the old count");
-    let sessions = archive.sessions_query(&SessionFilter::default()).unwrap().items;
-    assert_eq!(sessions[0].model.as_deref(), Some("gemini-3-flash"), "the checkpoint's model wins");
-    let messages = archive.session_messages(&sessions[0].id).unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].at, Some(millis(2)), "the checkpoint's time wins");
-    assert_eq!(archive.search("meta_same", &SearchFilter::default()).unwrap().len(), 1);
-}
-
-// Must 2, the review's second input: a reply with a read_file tool call, then a checkpoint entry for
-// the same id with the same empty content and no toolCalls key. The writer's loader has no tool call
-// in that message; the old reader left the old toolCalls array in place, so the archived message
-// still contained the call and its result.
-#[test]
-fn checkpoint_without_toolcalls_removes_the_old_tool_call() {
-    let sid = "toolA";
-    let mut called = reply("a1", 1, "", 10, 1);
-    called["toolCalls"] = json!([{
-        "id": "t1", "name": "read_file", "args": {"file_path": "a.rs"},
-        "status": "success", "timestamp": iso(1), "result": [{"output": "sky"}]
-    }]);
-    let lines = vec![
-        header(sid),
-        user("u1", 1, "tool_keep"),
-        called,
-        json!({"$set": {"messages": [
-            user("u1", 1, "tool_keep"),
-            json!({"id": "a1", "timestamp": iso(2), "type": "gemini", "content": ""})
-        ]}}),
-    ];
-    let dir = tempfile::tempdir().unwrap();
-    chat(dir.path(), sid, &lines);
-    let archive = gemini_archive();
-    assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
-
-    let held = read_held(&archive);
-    assert_eq!(words_of(&held, sid), vec!["tool_keep"], "{held:?}");
-    for s in archive.sessions_query(&SessionFilter::default()).unwrap().items {
-        for m in archive.session_messages(&s.id).unwrap() {
-            for b in m.blocks {
-                match b {
-                    ContentBlock::ToolCall { call_id, name, .. } => {
-                        panic!("old tool call survived: {call_id} {name}")
-                    }
-                    ContentBlock::ToolResult { call_id, .. } => {
-                        panic!("old tool result survived: {call_id}")
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    assert_eq!(archive.search("sky", &SearchFilter::default()).unwrap().len(), 0, "the old result is gone");
-}
-
 // --- Independent loader for the fuzz comparison ---
 //
-// A small direct copy of what Gemini CLI's loader does (chatRecordingService.ts,
-// createJsonlRecordAccumulator), now with whole message objects: a message map keyed by id plus an
-// order list. A message record appends or replaces the whole object (position stays); a $set.messages
-// checkpoint clears the map and rebuilds it in array order (a repeated id keeps its first position
-// and its last value); a $rewindTo drops the named message and everything after it.
+// Order and membership follow Gemini CLI's own loader (chatRecordingService.ts,
+// createJsonlRecordAccumulator): a message map keyed by id plus an order list. A message record
+// appends or replaces the whole object (position stays); a $set.messages checkpoint clears the map
+// and rebuilds it in array order (a repeated id keeps its first position and its last value); a
+// $rewindTo drops the named message and everything after it. The WORDS and every other field come
+// from the first writing of the message: the rows a message already has are never overwritten by a
+// checkpoint entry, because the writer can mask a long tool output with a short stand-in in the
+// entry. A direct record behaves as the reader always did: it appends a row to a live message, and
+// it is the row of a returning or new one, the superseded rows cleared.
 
 #[derive(Clone, Default, PartialEq)]
 struct LMsg {
@@ -371,21 +293,40 @@ fn extract_words(m: &Value) -> String {
 
 #[derive(Default)]
 struct IndependentLoader {
+    /// The writer's loader: the live ids in order, and the object it holds for each (its last
+    /// writing). The fuzz mutates these objects to build checkpoint entries, the way the writer's
+    /// history can drift from what the file already holds.
     map: HashMap<String, LMsg>,
     order: Vec<String>,
+    /// The rows the reader keeps for each id, live or taken back, in row order: the writings that
+    /// stand as the message's rows. A checkpoint entry never changes these for an id that has rows.
+    kept: HashMap<String, Vec<LMsg>>,
 }
 
 impl IndependentLoader {
     fn apply_record(&mut self, record: &Value) {
         if let Some(msgs) = record["$set"]["messages"].as_array() {
+            // Membership and order: clear and rebuild in array order, a repeated id keeping its
+            // first position and its last entry.
             self.map.clear();
             self.order.clear();
+            let mut entries: Vec<(String, LMsg)> = Vec::new();
+            let mut at: HashMap<String, usize> = HashMap::new();
             for m in msgs {
                 let Some(id) = m["id"].as_str() else { continue };
-                if !self.map.contains_key(id) {
-                    self.order.push(id.to_owned());
+                let msg = load_msg(m);
+                if let Some(&i) = at.get(id) {
+                    entries[i].1 = msg;
+                } else {
+                    at.insert(id.to_owned(), entries.len());
+                    entries.push((id.to_owned(), msg));
                 }
-                self.map.insert(id.to_owned(), load_msg(m));
+            }
+            for (id, msg) in entries {
+                self.order.push(id.clone());
+                self.map.insert(id.clone(), msg.clone());
+                // Words by the first writing: an id that already has rows keeps them.
+                self.kept.entry(id).or_insert_with(|| vec![msg]);
             }
         } else if let Some(id) = record["$rewindTo"].as_str() {
             if let Some(pos) = self.order.iter().position(|x| x == id) {
@@ -395,22 +336,32 @@ impl IndependentLoader {
                 }
             }
         } else if let Some(id) = record["id"].as_str() {
-            if !self.map.contains_key(id) {
+            let msg = load_msg(record);
+            if self.map.contains_key(id) {
+                // A direct record for a live message appends a row.
+                self.kept.entry(id.to_owned()).or_default().push(msg.clone());
+            } else {
+                // A returning or new message: this record is its row, the superseded rows cleared.
+                self.kept.insert(id.to_owned(), vec![msg.clone()]);
                 self.order.push(id.to_owned());
             }
-            self.map.insert(id.to_owned(), load_msg(record));
+            self.map.insert(id.to_owned(), msg);
         }
     }
 
-    /// Ids whose object would be archived as a message (the engine skips rows without blocks).
+    /// Ids whose standing rows would be archived as a message (the engine skips rows without blocks).
     fn archivable(&self) -> Vec<&String> {
         self.order
             .iter()
-            .filter(|id| {
-                let m = &self.map[*id];
-                !m.words.is_empty() || !m.calls.is_empty()
-            })
+            .filter(|id| self.kept[*id].iter().any(|m| !m.words.is_empty() || !m.calls.is_empty()))
             .collect()
+    }
+
+    /// The standing row with blocks that supplies the words and calls (the last one: the engine
+    /// lets the last version's blocks win), and the one that supplies role and time (the first).
+    fn standing<'a>(&'a self, id: &str) -> (&'a LMsg, &'a LMsg) {
+        let blocks: Vec<&LMsg> = self.kept[id].iter().filter(|m| !m.words.is_empty() || !m.calls.is_empty()).collect();
+        (blocks[0], blocks[blocks.len() - 1])
     }
 }
 
@@ -602,20 +553,23 @@ fn fuzz_whole_messages_returning_ids_and_rewinds() {
             let want: Vec<(String, String, Vec<String>, Vec<String>, Vec<String>, Option<i64>)> = expected_ids
                 .iter()
                 .map(|id| {
-                    let m = &loader.map[*id];
-                    let role = match m.role.as_str() {
+                    // Role and time from the first standing row with blocks, words and calls from
+                    // the last: the engine keeps a repeated message where it began and lets the
+                    // last version's blocks win.
+                    let (first, last) = loader.standing(id.as_str());
+                    let role = match first.role.as_str() {
                         "user" => "user".to_owned(),
                         "gemini" => "assistant".to_owned(),
                         other => other.to_owned(),
                     };
-                    let texts = if m.words.is_empty() { vec![] } else { vec![m.words.clone()] };
+                    let texts = if last.words.is_empty() { vec![] } else { vec![last.words.clone()] };
                     (
                         id.to_string(),
                         role,
                         texts,
-                        m.calls.clone(),
-                        m.calls.clone(),
-                        Some(millis(m.t)),
+                        last.calls.clone(),
+                        last.calls.clone(),
+                        Some(millis(first.t)),
                     )
                 })
                 .collect();
@@ -624,13 +578,12 @@ fn fuzz_whole_messages_returning_ids_and_rewinds() {
                 failures += 1;
                 continue;
             }
-            // Session tokens: the sum of the latest objects' counts, each id once.
-            let (tin, tout) = expected_ids.iter().fold((0u64, 0u64), |(a, b), id| {
-                let m = &loader.map[*id];
-                if m.tokens {
-                    (a + m.tin, b + m.tout)
-                } else {
-                    (a, b)
+            // Session tokens: each live id once, from the last of its standing rows that reports
+            // tokens (delta semantics: a later report of the same event replaces the earlier).
+            let (tin, tout) = loader.order.iter().fold((0u64, 0u64), |(a, b), id| {
+                match loader.kept[id].iter().rev().find(|m| m.tokens) {
+                    Some(m) => (a + m.tin, b + m.tout),
+                    None => (a, b),
                 }
             });
             if conv.usage.input_tokens.unwrap_or(0) != tin || conv.usage.output_tokens.unwrap_or(0) != tout {
@@ -641,18 +594,18 @@ fn fuzz_whole_messages_returning_ids_and_rewinds() {
                 failures += 1;
                 continue;
             }
-            // Session model: the engine takes the first record with a model key in row order,
-            // whatever its role, and the row order of the live messages is the loader's order.
+            // Session model: the first standing row in row order with a model key, whatever its
+            // role, and the row order of the live messages is the loader's order.
             let want_model = loader.order.iter().find_map(|id| {
-                let m = &loader.map[id];
-                (!m.model.is_empty()).then(|| m.model.clone())
+                loader.kept[id].iter().find(|m| !m.model.is_empty()).map(|m| m.model.clone())
             });
             if conv.model != want_model {
                 eprintln!("seed {seed} variant {variant}: model {:?} != {want_model:?}", conv.model);
                 failures += 1;
                 continue;
             }
-            // Exactly one place for each id and each word, archive-wide.
+            // Exactly one place for each id and each word, archive-wide. A word only a later
+            // checkpoint entry carried (the writer's masked copy) appears nowhere.
             let all: Vec<orrery_archive::Message> = sessions
                 .iter()
                 .flat_map(|s| archive.session_messages(&s.id).unwrap())
@@ -663,11 +616,20 @@ fn fuzz_whole_messages_returning_ids_and_rewinds() {
                     eprintln!("seed {seed} variant {variant}: id {id} in {n} places");
                     failures += 1;
                 }
-                let w = &loader.map[id].words;
+                let (_, last) = loader.standing(id.as_str());
+                let w = &last.words;
                 if !w.is_empty() {
                     let c = archive.search(w, &SearchFilter::default()).unwrap().len();
                     if c != 1 {
                         eprintln!("seed {seed} variant {variant}: word {w:?} found {c} times");
+                        failures += 1;
+                    }
+                }
+                let masked = &loader.map[id].words;
+                if masked != w && !masked.is_empty() {
+                    let c = archive.search(masked, &SearchFilter::default()).unwrap().len();
+                    if c != 0 {
+                        eprintln!("seed {seed} variant {variant}: masked word {masked:?} found {c} times");
                         failures += 1;
                     }
                 }
