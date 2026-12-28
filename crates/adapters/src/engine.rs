@@ -6,6 +6,7 @@ use crate::readers::{
     codex,
     jsonl::{parse_jsonl, ReaderError},
     markdown::parse_markdown,
+    qwen,
     sqlite::read_sqlite_bounded,
 };
 use serde_json::Value;
@@ -316,6 +317,9 @@ impl AdapterEngine {
                 .and_then(Value::as_array)
                 .map_or(1, |a| a.len()) as u64,
             };
+            if let ("qwen-code", Raw::Rows(rows)) = (adapter.id.as_str(), &raw) {
+                taken_back = qwen::taken_back(rows);
+            }
             normalize(
                 adapter,
                 source,
