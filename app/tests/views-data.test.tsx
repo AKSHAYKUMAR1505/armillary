@@ -468,6 +468,59 @@ describe("Almanac data", () => {
     expect(queries.every((q) => (q.limit ?? 0) <= 200)).toBe(true);
   });
 
+  it("reads the list once, also for the project filter, and keeps every project while one is chosen", async () => {
+    archive(many(450));
+    render(<Almanac />);
+    await waitFor(() => expect(selectOptions(/^Project$/)).toHaveLength(4), { timeout: 10_000 });
+    expect(callsOf("sessions_query").map((a) => (a.query as { offset?: number }).offset)).toEqual([0, 200, 400]);
+    fireEvent.change(screen.getByLabelText(/^Project$/), { target: { value: "/srv/beta" } });
+    await expectSummary("150", "sessions", 10_000);
+    expect(selectOptions(/^Project$/)).toHaveLength(4);
+  }, 30_000);
+
+  /** An archive that answers later pages of the unfiltered list only when told to. */
+  function heldArchive(sessions: Session[]) {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    core(async (command, args) => {
+      if (command === "agents_list") return [agent(1, { id: "claude-code", name: "Claude Code" })];
+      if (command !== "sessions_query") return null;
+      const { agent: only, limit = 50, offset = 0 } = (args.query ?? {}) as { agent?: string; limit?: number; offset?: number };
+      if (!only && offset > 0) await held;
+      const items = sessions.filter((_, i) => !only || i < 5);
+      return { items: items.slice(offset, offset + limit), total: items.length, limit, offset };
+    });
+    return () => release();
+  }
+
+  it("shows the newest sessions before the older ones are read, and then leaves the reader where they are", async () => {
+    const release = heldArchive(many(450));
+    render(<Almanac />);
+    await expectSummary("200", "sessions loaded");
+    expect(screen.getAllByTestId("almanac-session-item").length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain("Loading sessions");
+    const list = screen.getByTestId("almanac-days-container");
+    const first = screen.getAllByTestId("almanac-session-item")[0];
+    list.scrollTop = 40;
+    fireEvent.scroll(list);
+    release();
+    await expectSummary("450", "sessions");
+    expect(list.scrollTop).toBe(40);
+    expect(first.isConnected).toBe(true);
+  });
+
+  it("offers every project and status even if a filter was chosen before the whole list was read", async () => {
+    const release = heldArchive(many(450));
+    render(<Almanac />);
+    await expectSummary("200", "sessions loaded");
+    fireEvent.change(await screen.findByLabelText(/^Agent$/), { target: { value: "claude-code" } });
+    await expectSummary("5", "sessions");
+    release();
+    await waitFor(() => expect(selectOptions(/^Project$/)).toHaveLength(4));
+    await expectSummary("5", "sessions");
+    expect(await screen.findByRole("radiogroup", { name: "Status" })).toBeInTheDocument();
+  });
+
   const SLOW = 10_000;
   it("offers the 3 project basenames with full roots as values, and filters by the full root", async () => {
     archive(many(450));
