@@ -14,7 +14,7 @@
         },
         "source_id": "kimi-sessions",
         "adapter_id": "kimi-code-cli",
-        "adapter_version": "1.1.0",
+        "adapter_version": "1.2.0",
         "source_path": "sessions/wd_my-api_1a2b3c4d5e6f/ses_7f3d9ab4-51c2-4e8a-9b6d-2c1f0a9d8e73/state.json",
         "file_identity": "synthetic:sessions/wd_my-api_1a2b3c4d5e6f/ses_7f3d9ab4-51c2-4e8a-9b6d-2c1f0a9d8e73/state.json",
         "generation": 1,
@@ -28,15 +28,10 @@
       "project_root": "/Users/developer/code/my-api",
       "title": "Add rate limiter middleware",
       "started_at": 1791792724221,
-      "ended_at": 1791798453108,
+      "ended_at": null,
       "model": "kimi-k2-0711-preview",
-      "status": "done",
-      "completion": {
-        "kind": "native_completion",
-        "detail": "session state updatedAt",
-        "native_event_id": null,
-        "at": 1791798453108
-      },
+      "status": "unknown",
+      "completion": null,
       "turns": 2,
       "usage": {
         "semantics": "cumulative",
