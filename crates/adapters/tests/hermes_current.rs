@@ -111,6 +111,42 @@ fn a_tool_message_without_a_call_id_stays_text() {
     );
 }
 
+/// The released writer v1.1.2 stores tool calls in the OpenAI shape
+/// {"id","type":"function","function":{"name","arguments"}} with arguments as a JSON text
+/// (agent/chat_completion_helpers_tool_calls.py:87-99, persistence/sqlite/conversation/_store/messages.py:212).
+/// The old reader read only top-level name, args or input, so a normal archived call showed as
+/// unknown with null input.
+#[test]
+fn a_tool_call_in_the_openai_function_shape_is_read() {
+    let sessions = read(&format!(
+        r#"{SCHEMA}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp) VALUES
+            ('s1', 'user', 'Read the file', NULL, NULL, NULL, 1001.0),
+            ('s1', 'assistant', NULL, NULL,
+             '[{{"id":"c1","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"a.txt\"}}"}}}}]', NULL, 1002.0),
+            ('s1', 'tool', 'file contents here', 'c1', NULL, 'read_file', 1003.0),
+            ('s1', 'assistant', 'Done.', NULL, NULL, NULL, 1004.0);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        blocks(&sessions[0]),
+        [
+            "text:Read the file",
+            "call:c1:read_file",
+            "result:c1:\"file contents here\":None",
+            "text:Done.",
+        ]
+    );
+    // The input is the parsed arguments JSON, not null.
+    let call = sessions[0].messages[1].blocks.iter().find_map(|b| match b {
+        ContentBlock::ToolCall { input, .. } => Some(input),
+        _ => None,
+    });
+    assert_eq!(call, Some(&serde_json::json!({"path": "a.txt"})));
+}
+
 /// A database without the tool_call_id column (an older layout) reads exactly as before.
 #[test]
 fn an_older_layout_without_the_column_reads_the_same() {

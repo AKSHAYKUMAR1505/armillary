@@ -205,17 +205,26 @@ pub fn read_from_snapshot(
                                 };
 
                                 for tc in tc_list {
-                                    let name = tc
-                                        .get("name")
+                                    // The released writer stores the OpenAI shape
+                                    // {"id","type":"function","function":{"name","arguments"}}
+                                    // where arguments is a JSON text (chat_completion_helpers_tool_calls.py:87-99,
+                                    // persistence/sqlite/conversation/_store/messages.py:212). Older rows use the
+                                    // flat shape with name and args or input at the top level.
+                                    let function = tc.get("function");
+                                    let name = function
+                                        .and_then(|f| f.get("name"))
                                         .and_then(|v| v.as_str())
+                                        .or_else(|| tc.get("name").and_then(|v| v.as_str()))
                                         .or(tool_name_opt.as_deref())
                                         .unwrap_or("unknown")
                                         .to_string();
 
-                                    let input_val = tc
-                                        .get("args")
-                                        .or_else(|| tc.get("input"))
-                                        .cloned()
+                                    let input_val = function
+                                        .and_then(|f| f.get("arguments"))
+                                        .and_then(|v| v.as_str())
+                                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                        .or_else(|| tc.get("args").cloned())
+                                        .or_else(|| tc.get("input").cloned())
                                         .unwrap_or(Value::Null);
 
                                     let mut files = Vec::new();
