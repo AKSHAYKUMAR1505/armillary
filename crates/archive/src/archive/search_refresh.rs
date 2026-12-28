@@ -302,7 +302,7 @@ fn prepare_page(
     let (mut writes, mut bytes) = (0, 0);
     let mut hit = db.prepare_cached(
         "SELECT kind,block_index,
-                CASE WHEN (kind='tool' AND ?4<2) OR instr(text,char(0))>0 THEN text END
+                CASE WHEN (kind='tool' AND ?4<4) OR instr(text,char(0))>0 THEN text END
          FROM search_index
          WHERE rowid=?1 AND session_id=?2 AND message_id=?3",
     )?;
@@ -349,7 +349,7 @@ fn prepare_page(
             if !page.rows.is_empty() && bytes + old.len() > MAX_BYTES {
                 break;
             }
-            let new = if kind == "tool" && version < 2 {
+            let new = if kind == "tool" && version < 4 {
                 let block = cache
                     .get(&mut payload, db_version, sid, mid)?
                     .and_then(|m| m.blocks.get(index as usize));
