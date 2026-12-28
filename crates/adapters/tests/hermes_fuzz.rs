@@ -325,3 +325,374 @@ fn four_thousand_seeded_histories_match_the_generators_list() {
     }
     assert_eq!(checked, 4000);
 }
+
+/// A row as the generator wrote it, with the current-schema columns. The independent reference
+/// below reads these rows, not the reader's code.
+#[derive(Clone, Debug)]
+struct GenRow {
+    id: i64,
+    role: &'static str,
+    content: String,
+    uid: Option<String>,
+    identity: Option<u32>,
+    display_order: Option<i64>,
+    active: i64,
+    compacted: i64,
+    calls: Vec<GenCall>,
+    result: Option<GenResult>,
+}
+
+#[derive(Clone, Debug)]
+struct GenCall {
+    provider_id: String,
+    uid: Option<String>,
+    name: String,
+    input: String,
+}
+
+#[derive(Clone, Debug)]
+struct GenResult {
+    provider_id: String,
+    uid: Option<String>,
+}
+
+/// The tool_call_uids JSON of one row, as the released writer packs it
+/// (session_rules/turns.py:1193-1203): a provider id maps to its uid, or to a list of uids, one
+/// per occurrence, when the row repeats the id. Ids without any uid are left out.
+fn tool_call_uids_json(calls: &[GenCall], rng: &mut Rng) -> Option<String> {
+    if calls.iter().all(|c| c.uid.is_none()) {
+        return None;
+    }
+    let mut order: Vec<&str> = Vec::new();
+    let mut grouped: std::collections::HashMap<&str, Vec<Option<&str>>> = std::collections::HashMap::new();
+    for c in calls {
+        if !grouped.contains_key(c.provider_id.as_str()) {
+            order.push(c.provider_id.as_str());
+        }
+        grouped.entry(c.provider_id.as_str()).or_default().push(c.uid.as_deref());
+    }
+    let mut map = serde_json::Map::new();
+    for pid in order {
+        let uids = &grouped[pid];
+        if uids.iter().all(|u| u.is_none()) {
+            continue;
+        }
+        if uids.len() == 1 && rng.chance(1, 2) {
+            map.insert(pid.to_string(), serde_json::Value::String(uids[0].unwrap().to_string()));
+        } else {
+            map.insert(
+                pid.to_string(),
+                serde_json::Value::Array(
+                    uids.iter()
+                        .map(|u| match u {
+                            Some(u) => serde_json::Value::String(u.to_string()),
+                            None => serde_json::Value::Null,
+                        })
+                        .collect(),
+                ),
+            );
+        }
+    }
+    Some(serde_json::Value::Object(map).to_string())
+}
+
+/// Append one row to the database and the generator's list.
+fn push_row(sql: &mut String, rows: &mut Vec<GenRow>, mut r: GenRow, uids_json: Option<String>) {
+    r.id = rows.len() as i64 + 1;
+    let esc = |s: &str| s.replace('\'', "''");
+    let tool_calls = if r.calls.is_empty() {
+        "NULL".to_string()
+    } else {
+        let arr: Vec<serde_json::Value> = r
+            .calls
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.provider_id,
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.input}
+                })
+            })
+            .collect();
+        format!("'{}'", esc(&serde_json::Value::Array(arr).to_string()))
+    };
+    let _ = write!(
+        sql,
+        "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, active, compacted, display_identity, display_order, message_uid, tool_call_uids, tool_call_uid) VALUES ('s', '{}', '{}', {}, {}, NULL, {}, {}, {}, {}, {}, {}, {}, {});\n",
+        r.role,
+        esc(&r.content),
+        r.result.as_ref().map(|res| format!("'{}'", res.provider_id)).unwrap_or("NULL".into()),
+        tool_calls,
+        1000.0 + r.id as f64,
+        r.active,
+        r.compacted,
+        r.identity.map(|k| format!("X'{:04X}'", k)).unwrap_or("NULL".into()),
+        r.display_order.map(|d| d.to_string()).unwrap_or("NULL".into()),
+        r.uid.as_ref().map(|u| format!("'{}'", u)).unwrap_or("NULL".into()),
+        uids_json.map(|j| format!("'{}'", esc(&j))).unwrap_or("NULL".into()),
+        r.result.as_ref().and_then(|res| res.uid.as_ref()).map(|u| format!("'{}'", u)).unwrap_or("NULL".into()),
+    );
+    rows.push(r);
+}
+
+/// Build one random current-schema history: logical messages whose copies follow the shapes
+/// Hermes leaves behind (a live row, a compaction clone, a summary carrier, a rewind, a rewind
+/// after a clone, a compacted original whose carrier was rewound), with repeated provider
+/// tool-call ids and per-occurrence uids.
+fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
+    let mut sql = String::new();
+    let _ = write!(sql, "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL, ended_at REAL, model TEXT, cwd TEXT, title TEXT, input_tokens INTEGER, output_tokens INTEGER, status TEXT);\n");
+    let _ = write!(sql, "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0, display_identity BLOB, display_order INTEGER, message_uid TEXT, tool_call_uids TEXT, tool_call_uid TEXT);\n");
+    let _ = write!(sql, "INSERT INTO sessions VALUES ('s', 1000.0, NULL, 'm', '/w', 't', 0, 0, NULL);\n");
+
+    let mut rows: Vec<GenRow> = Vec::new();
+    let group_count = 1 + rng.below(12);
+    for g in 0..group_count {
+        let uid = if rng.chance(4, 5) {
+            Some(format!("u{g}"))
+        } else {
+            None
+        };
+        let identity = if rng.chance(4, 5) { Some(g as u32 + 1) } else { None };
+        // The generations of this logical message, in id order: (active, compacted) per copy.
+        let shape = rng.below(6);
+        let copies: Vec<(i64, i64)> = match shape {
+            0 => vec![(1, 0)],
+            1 => vec![(0, 0), (1, 0)],
+            2 => vec![(0, 1), (1, 0)],
+            3 => vec![(0, 0)],
+            4 => vec![(0, 0), (0, 0)],
+            _ => vec![(0, 1), (0, 0)],
+        };
+        // Clones are byte-exact copies; a carrier has a content of its own.
+        let shared = text(rng);
+        let first_id = rows.len() as i64 + 1;
+        let display_order = match rng.below(10) {
+            0..=5 => Some(first_id),
+            6..=7 => Some(first_id + 1 + rng.below(3) as i64),
+            _ => None,
+        };
+        let role: &'static str = if rng.chance(1, 2) { "user" } else { "assistant" };
+        for (copy_index, (active, compacted)) in copies.iter().enumerate() {
+            let content = if copies.len() > 1 && shape != 1 && shape != 4 {
+                text(rng)
+            } else {
+                shared.clone()
+            };
+            // Tool calls on assistant rows, with provider ids from a small pool so they repeat.
+            let mut calls = Vec::new();
+            if role == "assistant" && rng.chance(1, 4) {
+                let n = 1 + rng.below(2);
+                for k in 0..n {
+                    calls.push(GenCall {
+                        provider_id: format!("c{}", 1 + rng.below(2)),
+                        uid: if rng.chance(1, 2) {
+                            Some(format!("cu{g}_{copy_index}_{k}"))
+                        } else {
+                            None
+                        },
+                        name: if rng.chance(1, 2) { "read".into() } else { "bash".into() },
+                        input: format!("{{\"path\":\"{}\"}}", text(rng)),
+                    });
+                }
+            }
+            let uids_json = tool_call_uids_json(&calls, rng);
+            push_row(
+                &mut sql,
+                &mut rows,
+                GenRow {
+                    id: 0,
+                    role,
+                    content,
+                    uid: uid.clone(),
+                    identity,
+                    display_order,
+                    active: *active,
+                    compacted: *compacted,
+                    calls: calls.clone(),
+                    result: None,
+                },
+                uids_json,
+            );
+            // Each call may get its answer right after, as its own row and logical message.
+            for call in &calls {
+                if rng.chance(1, 3) {
+                    let removed = rng.chance(1, 5);
+                    let result_uid = format!("r{}_{}", rows.len(), call.provider_id);
+                    push_row(
+                        &mut sql,
+                        &mut rows,
+                        GenRow {
+                            id: 0,
+                            role: "tool",
+                            content: text(rng),
+                            uid: Some(result_uid),
+                            identity: None,
+                            display_order: None,
+                            active: if removed { 0 } else { 1 },
+                            compacted: 0,
+                            calls: Vec::new(),
+                            result: Some(GenResult {
+                                provider_id: call.provider_id.clone(),
+                                uid: if rng.chance(7, 10) { call.uid.clone() } else { None },
+                            }),
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    (sql, rows)
+}
+
+/// The independent copy of Hermes' display rules, written from
+/// persistence/sqlite/conversation/_store/messages.py (_dedupe_display_generations, 1144-1216;
+/// display set in messages_sql.py:53) and not from the reader: rows in id order; copies of one
+/// logical message share its message_uid, else its display_identity; a removed row (active = 0,
+/// compacted = 0) never shows and hides its logical message when it is the newest copy; a
+/// message shows once, the live row first, then the newest, ordered by its first copy's
+/// display_order (else id). Returns the native ids of the conversation and of the taken back
+/// turns, in display order.
+fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
+    let removed = |r: &GenRow| r.active == 0 && r.compacted == 0;
+    let in_display = |r: &GenRow| r.active == 1 || r.compacted == 1;
+    let key = |r: &GenRow| match (&r.uid, r.identity) {
+        (Some(u), _) if !u.is_empty() => format!("u{u}"),
+        (_, Some(i)) => format!("i{i}"),
+        _ => format!("r{}", r.id),
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut members: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        let k = key(r);
+        if !members.contains_key(&k) {
+            order.push(k.clone());
+        }
+        members.entry(k).or_default().push(i);
+    }
+    let mut conv: Vec<(i64, i64, String)> = Vec::new();
+    let mut back: Vec<(i64, i64, String)> = Vec::new();
+    for k in order {
+        let g = &members[&k];
+        let position = g
+            .iter()
+            .map(|&i| rows[i].display_order.unwrap_or(rows[i].id))
+            .min()
+            .unwrap();
+        let first_id = rows[g[0]].id;
+        let newest = *g.iter().max_by_key(|&&i| rows[i].id).unwrap();
+        if removed(&rows[newest]) {
+            let pick = *g
+                .iter()
+                .max_by_key(|&&i| (in_display(&rows[i]), rows[i].active == 1, rows[i].id))
+                .unwrap();
+            back.push((position, first_id, rows[pick].id.to_string()));
+        } else {
+            let shown = *g
+                .iter()
+                .filter(|&&i| !removed(&rows[i]))
+                .max_by_key(|&&i| (rows[i].active == 1, rows[i].id))
+                .unwrap();
+            conv.push((position, first_id, rows[shown].id.to_string()));
+        }
+    }
+    conv.sort();
+    back.sort();
+    (
+        conv.into_iter().map(|(_, _, id)| id).collect(),
+        back.into_iter().map(|(_, _, id)| id).collect(),
+    )
+}
+
+/// The blocks one generated row should become, in the shape flatten() produces.
+fn expected_blocks(r: &GenRow) -> Vec<Expected> {
+    let mut out = Vec::new();
+    let is_result = r.role == "tool"
+        && r.result.as_ref().is_some_and(|res| !res.provider_id.is_empty());
+    if is_result {
+        let res = r.result.as_ref().unwrap();
+        let call_id = res
+            .uid
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| res.provider_id.clone());
+        out.push(Expected::Result(call_id, r.content.clone()));
+    } else if !r.content.is_empty() {
+        out.push(Expected::Text(r.content.clone()));
+    }
+    for c in &r.calls {
+        let call_id = c
+            .uid
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| c.provider_id.clone());
+        out.push(Expected::Call(call_id, c.name.clone()));
+    }
+    if out.is_empty() {
+        out.push(Expected::Empty);
+    }
+    out
+}
+
+/// 4,000 new random current-schema histories, checked against the independent reference above:
+/// which physical row shows for each logical message, in which order, which are taken back, and
+/// how repeated provider tool-call ids pair with their results.
+#[test]
+fn four_thousand_seeded_display_histories_match_the_independent_reference() {
+    let mut rng = Rng(0x5EED5EED1234ABCD);
+    for i in 0..4000 {
+        let (sql, rows) = build_display_history(&mut rng);
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("state.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&sql)
+            .unwrap();
+        let sessions = AdapterEngine::process_fixture_dir(
+            &get_builtin_adapter("hermes-agent-cli").unwrap(),
+            home.path(),
+        )
+        .unwrap();
+
+        let (want_conv, want_back) = reference(&rows);
+        let by_id = |id: &str| rows.iter().find(|r| r.id.to_string() == id).unwrap();
+
+        let conversation = sessions
+            .iter()
+            .find(|s| s.session.native_parent_id.is_none())
+            .unwrap_or_else(|| panic!("history {i}: no conversation session"));
+        let got_conv: Vec<String> = conversation
+            .messages
+            .iter()
+            .map(|m| m.native_id.clone().unwrap())
+            .collect();
+        assert_eq!(got_conv, want_conv, "history {i} conversation ids");
+        let want_blocks: Vec<Expected> = want_conv
+            .iter()
+            .flat_map(|id| expected_blocks(by_id(id)))
+            .collect();
+        assert_eq!(flatten(conversation), want_blocks, "history {i} conversation blocks");
+
+        if want_back.is_empty() {
+            assert_eq!(sessions.len(), 1, "history {i}: expected one session");
+        } else {
+            assert_eq!(sessions.len(), 2, "history {i}: expected two sessions");
+            let back = sessions
+                .iter()
+                .find(|s| s.session.native_parent_id.is_some())
+                .unwrap_or_else(|| panic!("history {i}: no taken back session"));
+            let got_back: Vec<String> = back
+                .messages
+                .iter()
+                .map(|m| m.native_id.clone().unwrap())
+                .collect();
+            assert_eq!(got_back, want_back, "history {i} taken back ids");
+            let want_back_blocks: Vec<Expected> = want_back
+                .iter()
+                .flat_map(|id| expected_blocks(by_id(id)))
+                .collect();
+            assert_eq!(flatten(back), want_back_blocks, "history {i} taken back blocks");
+        }
+    }
+}

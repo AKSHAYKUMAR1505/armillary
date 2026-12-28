@@ -14,6 +14,7 @@ use crate::model::{
 use crate::modules::{extract_files_from_value, table_columns, table_exists};
 use crate::readers::jsonl::ReaderError;
 use rusqlite::Connection;
+use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
 pub fn read_from_snapshot(
@@ -148,13 +149,18 @@ pub fn read_from_snapshot(
             let has_ts = msg_cols.contains("timestamp");
             let has_active = msg_cols.contains("active");
             let has_compacted = msg_cols.contains("compacted");
+            let has_message_uid = msg_cols.contains("message_uid");
+            let has_display_identity = msg_cols.contains("display_identity");
+            let has_display_order = msg_cols.contains("display_order");
+            let has_tool_call_uids = msg_cols.contains("tool_call_uids");
+            let has_tool_call_uid = msg_cols.contains("tool_call_uid");
 
             // Hermes reads conversation rows by id: its timestamps are not monotonic
-            // (persistence/sqlite/conversation/_store/messages.py:1466-1473).
-            // All rows are read; which are taken back is decided below from the active and
-            // compacted columns, so that they can be kept in a session of their own.
+            // (persistence/sqlite/conversation/_store/messages.py:1466-1473). All rows are read;
+            // which are shown and which were taken back is decided below by Hermes' own display
+            // rules, so that taken back turns can be kept in a session of their own.
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY id ASC",
+                "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY id ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content { "content" } else { "NULL" },
                 if has_tool_name { "tool_name" } else { "NULL" },
@@ -163,156 +169,59 @@ pub fn read_from_snapshot(
                 if has_ts { "timestamp" } else { "NULL" },
                 if has_active { "active" } else { "NULL" },
                 if has_compacted { "compacted" } else { "NULL" },
+                if has_message_uid { "message_uid" } else { "NULL" },
+                if has_display_identity { "display_identity" } else { "NULL" },
+                if has_display_order { "display_order" } else { "NULL" },
+                if has_tool_call_uids { "tool_call_uids" } else { "NULL" },
+                if has_tool_call_uid { "tool_call_uid" } else { "NULL" },
             );
 
+            let mut rows: Vec<HermRow> = Vec::new();
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
                 if let Ok(m_rows) = msg_stmt.query_map([&raw_id], |m_row| {
-                    let id: i64 = m_row.get(0)?;
-                    let role: Option<String> = m_row.get(1).ok();
-                    let content: Option<String> = m_row.get(2).ok();
-                    let tool_name: Option<String> = m_row.get(3).ok();
-                    let tool_calls_raw: Option<String> = m_row.get(4).ok();
-                    let tool_call_id: Option<String> = m_row.get(5).ok();
-                    let ts: Option<f64> = m_row.get(6).ok();
-                    let active: Option<i64> = m_row.get(7).ok();
-                    let compacted: Option<i64> = m_row.get(8).ok();
-                    Ok((id, role, content, tool_name, tool_calls_raw, tool_call_id, ts, active, compacted))
+                    let display_identity = match m_row.get::<_, Option<SqlValue>>(10).ok().flatten() {
+                        Some(SqlValue::Blob(b)) => Some(b),
+                        Some(SqlValue::Text(t)) => Some(t.into_bytes()),
+                        _ => None,
+                    };
+                    Ok(HermRow {
+                        id: m_row.get(0)?,
+                        role: m_row.get(1).ok(),
+                        content: m_row.get(2).ok(),
+                        tool_name: m_row.get(3).ok(),
+                        tool_calls_raw: m_row.get(4).ok(),
+                        tool_call_id: m_row.get(5).ok(),
+                        ts: m_row.get(6).ok(),
+                        active: m_row.get(7).ok(),
+                        compacted: m_row.get(8).ok(),
+                        message_uid: m_row.get(9).ok(),
+                        display_identity,
+                        display_order: m_row.get(11).ok(),
+                        tool_call_uids: m_row.get(12).ok(),
+                        tool_call_uid: m_row.get(13).ok(),
+                    })
                 }) {
                     for m_res in m_rows.flatten() {
-                        let (id, role_opt, content_opt, tool_name_opt, tool_calls_raw, tool_call_id_opt, ts_f64, active, compacted) =
-                            m_res;
-                        let role = role_opt.unwrap_or_else(|| "user".to_string());
-                        let at = ts_f64.and_then(real_to_ms);
-                        let mut blocks = Vec::new();
-
-                        // A tool answer is its own message with the id of the call. Show it next to the call,
-                        // not as loose text.
-                        let is_tool_result = role == "tool"
-                            && tool_call_id_opt.as_deref().is_some_and(|c| !c.is_empty());
-
-                        if is_tool_result {
-                            let call_id = tool_call_id_opt.unwrap_or_default();
-                            let output = content_opt
-                                .map(Value::String)
-                                .unwrap_or(Value::Null);
-                            blocks.push(ContentBlock::ToolResult {
-                                call_id,
-                                output,
-                                is_error: None,
-                            });
-                        } else if let Some(content) = content_opt {
-                            if !content.is_empty() {
-                                blocks.push(ContentBlock::Text { text: content });
-                            }
-                        }
-
-                        if let Some(raw_tc) = tool_calls_raw {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(&raw_tc) {
-                                let tc_list = match parsed {
-                                    Value::Array(arr) => arr,
-                                    Value::Object(_) => vec![parsed],
-                                    _ => Vec::new(),
-                                };
-
-                                for tc in tc_list {
-                                    // The released writer stores the OpenAI shape
-                                    // {"id","type":"function","function":{"name","arguments"}}
-                                    // where arguments is a JSON text (chat_completion_helpers_tool_calls.py:87-99,
-                                    // persistence/sqlite/conversation/_store/messages.py:212). Older rows use the
-                                    // flat shape with name and args or input at the top level.
-                                    let function = tc.get("function");
-                                    let name = function
-                                        .and_then(|f| f.get("name"))
-                                        .and_then(|v| v.as_str())
-                                        .or_else(|| tc.get("name").and_then(|v| v.as_str()))
-                                        .or(tool_name_opt.as_deref())
-                                        .unwrap_or("unknown")
-                                        .to_string();
-
-                                    // Arguments that are not valid JSON stay as the text they are, not null.
-                                    let input_val = function
-                                        .and_then(|f| f.get("arguments"))
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| {
-                                            serde_json::from_str::<Value>(s)
-                                                .unwrap_or_else(|_| Value::String(s.to_string()))
-                                        })
-                                        .or_else(|| tc.get("args").cloned())
-                                        .or_else(|| tc.get("input").cloned())
-                                        .unwrap_or(Value::Null);
-
-                                    let mut files = Vec::new();
-                                    extract_files_from_value(&input_val, &mut files);
-
-                                    let native_id = tc
-                                        .get("id")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.to_string());
-                                    let call_id = native_id.clone().unwrap_or_else(|| {
-                                        armillary_model::stable_id(
-                                            "tool",
-                                            &[&format!("{}_{}", id, blocks.len())],
-                                        )
-                                    });
-
-                                    blocks.push(ContentBlock::ToolCall {
-                                        call_id,
-                                        native_id,
-                                        name,
-                                        input: input_val,
-                                        files,
-                                    });
-                                }
-                            }
-                        }
-
-                        if blocks.is_empty() {
-                            blocks.push(ContentBlock::Text {
-                                text: String::new(),
-                            });
-                        }
-
-                        // Rows that were taken back (a rewind, a regenerate) have active = 0 and are not
-                        // compacted. Hermes itself does not show them in the conversation
-                        // (persistence/sqlite/_store/messages_sql.py:53 reads the active or compacted set,
-                        // _store/messages.py:1811-1817 sets active = 0 on rewind). They are kept in a
-                        // session of their own beside the conversation. A database with compacted but no
-                        // active column reads every row in the conversation: without active there is no
-                        // way to tell what was taken back.
-                        let is_taken_back = match (has_active, has_compacted) {
-                            (true, true) => {
-                                active.unwrap_or(1) == 0 && compacted.unwrap_or(0) == 0
-                            }
-                            (true, false) => active.unwrap_or(1) == 0,
-                            (false, _) => false,
-                        };
-
-                        let native_msg_id = id.to_string();
-                        let target = if is_taken_back {
-                            &mut taken_back_messages
-                        } else {
-                            &mut conversation_messages
-                        };
-                        let seq = (target.len() + 1) as u32;
-                        let m_id = normalized_message_id(
-                            &session_id,
-                            Some(&native_msg_id),
-                            &provenance.key(),
-                            provenance.generation,
-                            seq,
-                        );
-
-                        target.push(Message {
-                            id: m_id,
-                            session_id: session_id.clone(),
-                            native_id: Some(native_msg_id),
-                            seq,
-                            role,
-                            at,
-                            blocks,
-                        });
+                        rows.push(m_res);
                     }
                 }
+            }
+
+            // Without the active column there is no way to tell what was taken back or which rows
+            // are copies of one logical message: every row reads in the conversation, as before.
+            let (shown_rows, back_rows) = if has_active {
+                display_partition(&rows, has_compacted)
+            } else {
+                (rows.iter().collect(), Vec::new())
+            };
+
+            for row in shown_rows {
+                let seq = (conversation_messages.len() + 1) as u32;
+                conversation_messages.push(build_message(row, &session_id, provenance, seq));
+            }
+            for row in back_rows {
+                let seq = (taken_back_messages.len() + 1) as u32;
+                taken_back_messages.push(build_message(row, &session_id, provenance, seq));
             }
         }
 
@@ -368,7 +277,10 @@ pub fn read_from_snapshot(
 
         // The turns that were taken back go in a session of their own beside the conversation,
         // as the engine does for Qwen and Gemini (normalize_apart in crates/adapters/src/engine.rs).
-        // The archive moves them there from the conversation on the next import
+        // Only what is really gone from Hermes' own display is taken back: a logical message
+        // whose newest copy is removed (display_partition above). Compaction originals that have
+        // a live copy are superseded generations, not taken back turns, and are not emitted.
+        // The archive moves taken back rows there from the conversation on the next import
         // (set_taken_back_apart in crates/archive/src/archive.rs), so nothing already stored is
         // lost. Tokens stay with the conversation: Hermes stores them cumulatively per session.
         if !taken_back_messages.is_empty() {
@@ -450,6 +362,254 @@ pub fn read_from_snapshot(
     }
 
     Ok(sessions)
+}
+
+/// One row of the messages table, with the columns the display rules and the tool-call pairing
+/// need when the database has them.
+struct HermRow {
+    id: i64,
+    role: Option<String>,
+    content: Option<String>,
+    tool_name: Option<String>,
+    tool_calls_raw: Option<String>,
+    tool_call_id: Option<String>,
+    ts: Option<f64>,
+    active: Option<i64>,
+    compacted: Option<i64>,
+    message_uid: Option<String>,
+    display_identity: Option<Vec<u8>>,
+    display_order: Option<i64>,
+    tool_call_uids: Option<String>,
+    tool_call_uid: Option<String>,
+}
+
+/// The copy identity of a row. Copies of one logical message share its message_uid, or, when a
+/// row has none, its stored display_identity (the hash of its display dedupe key,
+/// persistence/sqlite/conversation/_store/messages.py:1060-1078, _schema_ddl.py:300). A row with
+/// neither is a logical message of its own.
+#[derive(PartialEq, Eq, Hash)]
+enum CopyKey {
+    Uid(String),
+    Identity(Vec<u8>),
+    Row(i64),
+}
+
+fn copy_key(row: &HermRow) -> CopyKey {
+    if let Some(uid) = row.message_uid.as_deref().filter(|u| !u.is_empty()) {
+        CopyKey::Uid(uid.to_string())
+    } else if let Some(identity) = row.display_identity.as_ref().filter(|d| !d.is_empty()) {
+        CopyKey::Identity(identity.clone())
+    } else {
+        CopyKey::Row(row.id)
+    }
+}
+
+/// Hermes' own display rules for one session, as _dedupe_display_generations applies them
+/// (persistence/sqlite/conversation/_store/messages.py:1144-1216): rows come in id order; the
+/// display set is the active or compacted rows (messages_sql.py:53), and a removed row
+/// (active = 0, compacted = 0) never shows, it only hides its logical message when it is the
+/// newest copy. A logical message shows once, the live row first, then the newest, ordered by
+/// its first copy's display_order (else its id). Only a message whose newest copy is removed is
+/// really gone from the display; those turns are taken back. Returns the rows of the
+/// conversation and of the taken back turns, each in display order.
+fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, Vec<&HermRow>) {
+    let removed = |r: &HermRow| {
+        r.active.unwrap_or(1) == 0 && (!has_compacted || r.compacted.unwrap_or(0) == 0)
+    };
+    let in_display = |r: &HermRow| {
+        r.active.unwrap_or(1) == 1 || (has_compacted && r.compacted.unwrap_or(0) == 1)
+    };
+    let mut groups: Vec<Vec<&HermRow>> = Vec::new();
+    let mut index: std::collections::HashMap<CopyKey, usize> = std::collections::HashMap::new();
+    for row in rows {
+        let next = groups.len();
+        let i = *index.entry(copy_key(row)).or_insert(next);
+        if i == next {
+            groups.push(vec![row]);
+        } else {
+            groups[i].push(row);
+        }
+    }
+    let mut conversation: Vec<(i64, &HermRow)> = Vec::new();
+    let mut taken_back: Vec<(i64, &HermRow)> = Vec::new();
+    for group in &groups {
+        // The rows of a group come in id order, so the last is the newest copy.
+        let position = group
+            .iter()
+            .map(|r| r.display_order.unwrap_or(r.id))
+            .min()
+            .unwrap();
+        if removed(group.last().unwrap()) {
+            // Really gone from the display. Keep the generation the display last showed: in the
+            // display set first, then the live row, then the newest.
+            let pick = group
+                .iter()
+                .max_by_key(|r| (in_display(r), r.active.unwrap_or(1) == 1, r.id))
+                .unwrap();
+            taken_back.push((position, *pick));
+        } else {
+            let shown = group
+                .iter()
+                .filter(|r| !removed(r))
+                .max_by_key(|r| (r.active.unwrap_or(1) == 1, r.id))
+                .unwrap();
+            conversation.push((position, *shown));
+        }
+    }
+    conversation.sort_by_key(|(position, _)| *position);
+    taken_back.sort_by_key(|(position, _)| *position);
+    (
+        conversation.into_iter().map(|(_, r)| r).collect(),
+        taken_back.into_iter().map(|(_, r)| r).collect(),
+    )
+}
+
+/// The message one row becomes. A tool answer is its own message with the id of the call, shown
+/// next to the call, not as loose text. When the row carries Hermes' per-occurrence
+/// tool_call_uid, that is the correlation id: provider tool-call ids repeat (Hermes mints
+/// deterministic ids for identical calls and models reuse ids), so the provider id alone cannot
+/// pair each call with its result (session_rules/turns.py:1062-1067).
+fn build_message(
+    row: &HermRow,
+    session_id: &str,
+    provenance: &SourceProvenance,
+    seq: u32,
+) -> Message {
+    let role = row.role.clone().unwrap_or_else(|| "user".to_string());
+    let at = row.ts.and_then(real_to_ms);
+    let mut blocks = Vec::new();
+
+    let is_tool_result = role == "tool"
+        && row.tool_call_id.as_deref().is_some_and(|c| !c.is_empty());
+
+    if is_tool_result {
+        let call_id = row
+            .tool_call_uid
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .or(row.tool_call_id.as_deref().filter(|c| !c.is_empty()))
+            .unwrap_or_default()
+            .to_string();
+        let output = row.content.clone().map(Value::String).unwrap_or(Value::Null);
+        blocks.push(ContentBlock::ToolResult {
+            call_id,
+            output,
+            is_error: None,
+        });
+    } else if let Some(content) = &row.content {
+        if !content.is_empty() {
+            blocks.push(ContentBlock::Text {
+                text: content.clone(),
+            });
+        }
+    }
+
+    if let Some(raw_tc) = &row.tool_calls_raw {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw_tc) {
+            let tc_list = match parsed {
+                Value::Array(arr) => arr,
+                Value::Object(_) => vec![parsed],
+                _ => Vec::new(),
+            };
+
+            // Hermes' per-occurrence uids for this row's calls: {provider id: uid} or
+            // {provider id: [uids]}, a list read positionally, one uid per occurrence of the
+            // provider id, like ordered_tool_call_uids (session_rules/turns.py:1179-1190).
+            let uid_map = row
+                .tool_call_uids
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v.as_object().cloned());
+            let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+            for tc in tc_list {
+                // The released writer stores the OpenAI shape
+                // {"id","type":"function","function":{"name","arguments"}}
+                // where arguments is a JSON text (chat_completion_helpers_tool_calls.py:87-99,
+                // persistence/sqlite/conversation/_store/messages.py:212). Older rows use the
+                // flat shape with name and args or input at the top level.
+                let function = tc.get("function");
+                let name = function
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| tc.get("name").and_then(|v| v.as_str()))
+                    .or(row.tool_name.as_deref())
+                    .unwrap_or("unknown")
+                    .to_string();
+
+                // Arguments that are not valid JSON stay as the text they are, not null.
+                let input_val = function
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        serde_json::from_str::<Value>(s)
+                            .unwrap_or_else(|_| Value::String(s.to_string()))
+                    })
+                    .or_else(|| tc.get("args").cloned())
+                    .or_else(|| tc.get("input").cloned())
+                    .unwrap_or(Value::Null);
+
+                let mut files = Vec::new();
+                extract_files_from_value(&input_val, &mut files);
+
+                let native_id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let occurrence_uid = native_id.as_deref().and_then(|provider_id| {
+                    match uid_map.as_ref().and_then(|m| m.get(provider_id)) {
+                        Some(Value::String(uid)) if !uid.is_empty() => Some(uid.clone()),
+                        Some(Value::Array(list)) => {
+                            let nth = seen.entry(provider_id.to_string()).or_insert(0);
+                            let occurrence = *nth;
+                            *nth += 1;
+                            list.get(occurrence)
+                                .and_then(|v| v.as_str())
+                                .filter(|u| !u.is_empty())
+                                .map(|u| u.to_string())
+                        }
+                        _ => None,
+                    }
+                });
+                let call_id = occurrence_uid.or_else(|| native_id.clone()).unwrap_or_else(|| {
+                    armillary_model::stable_id("tool", &[&format!("{}_{}", row.id, blocks.len())])
+                });
+
+                blocks.push(ContentBlock::ToolCall {
+                    call_id,
+                    native_id,
+                    name,
+                    input: input_val,
+                    files,
+                });
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        blocks.push(ContentBlock::Text {
+            text: String::new(),
+        });
+    }
+
+    let native_msg_id = row.id.to_string();
+    let m_id = normalized_message_id(
+        session_id,
+        Some(&native_msg_id),
+        &provenance.key(),
+        provenance.generation,
+        seq,
+    );
+
+    Message {
+        id: m_id,
+        session_id: session_id.to_string(),
+        native_id: Some(native_msg_id),
+        seq,
+        role,
+        at,
+        blocks,
+    }
 }
 
 fn real_to_ms(seconds: f64) -> Option<i64> {

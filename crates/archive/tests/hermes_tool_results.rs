@@ -238,3 +238,110 @@ fn an_old_archive_moves_taken_back_rows_to_a_session_of_their_own() {
         );
     }
 }
+
+/// A reading of one Hermes session with rows 1 to `n` as its messages, the way the reader
+/// emits it: `conv` lists the row ids in the conversation, `back` the row ids in the taken back
+/// session. Rows 1 and 2 are two copies of one logical message and share their words.
+fn display_reading(
+    n: u32,
+    conv: &[u32],
+    back: &[u32],
+    revision: u64,
+    digest: &str,
+    adapter: &str,
+) -> ImportBatch {
+    let mut b = batch(n, revision, "p");
+    b.source.adapter_version = adapter.into();
+    b.source.checkpoint.digest = digest.into();
+    let whole = b.sessions.remove(0);
+    let native = whole.session.native_id.clone().unwrap();
+    let conv_id = whole.session.id.clone();
+    let message = |row: u32| {
+        let mut m = whole.messages[(row - 1) as usize].clone();
+        m.native_id = Some(row.to_string());
+        // Copies of one logical message carry the same words: rows 1 and 2 share canary1.
+        let words = if row == 2 { 1 } else { row };
+        m.blocks = vec![ContentBlock::Text {
+            text: format!("canary{words}"),
+        }];
+        m
+    };
+
+    let mut c = whole.clone();
+    c.session.provenance = b.source.clone();
+    c.messages = conv.iter().map(|&row| message(row)).collect();
+    for (i, m) in c.messages.iter_mut().enumerate() {
+        m.seq = (i + 1) as u32;
+        m.id = normalized_message_id(&conv_id, m.native_id.as_deref(), &b.source.key(), b.source.generation, m.seq);
+    }
+    c.session.turns = c.messages.iter().filter(|m| m.role == "user").count() as u32;
+
+    let mut sessions = vec![c];
+    if !back.is_empty() {
+        let mut t = whole.clone();
+        let back_native = taken_back_id(&native);
+        let back_id = stable_session_id(&b.source.store.id, &back_native);
+        t.session.id = back_id.clone();
+        t.session.native_id = Some(back_native);
+        t.session.native_parent_id = Some(native.clone());
+        t.session.parent_id = Some(conv_id.clone());
+        t.session.provenance = b.source.clone();
+        t.session.title = Some("Taken back turns".into());
+        t.session.usage = Usage::default();
+        t.messages = back.iter().map(|&row| message(row)).collect();
+        for (i, m) in t.messages.iter_mut().enumerate() {
+            m.seq = (i + 1) as u32;
+            m.session_id = back_id.clone();
+            m.id = normalized_message_id(&back_id, m.native_id.as_deref(), &b.source.key(), b.source.generation, m.seq);
+        }
+        t.session.turns = t.messages.iter().filter(|m| m.role == "user").count() as u32;
+        sessions.push(t);
+    }
+    b.sessions = sessions;
+    b
+}
+
+/// The first taken back reading put every removed row in the taken back session, including a
+/// compaction original that has a live copy: the logical message was stored twice, in two
+/// sessions. The display reading emits the logical message once, the live row, in the
+/// conversation, and only what is really gone from the display in the taken back session. An
+/// archive the first reading filled takes the better reading at the next import, with nothing
+/// lost, mixed or doubled.
+#[test]
+fn an_archive_the_first_taken_back_reading_filled_takes_the_display_reading() {
+    let archive = archive();
+    let digest = stable_id("checkpoint", &["display-reading-a"]);
+
+    // The first reading: conversation rows 2 and 4, taken back rows 1 and 3. Row 1 is the
+    // compaction original of row 2 (same words), row 3 a turn really taken back.
+    let old = display_reading(4, &[2, 4], &[1, 3], 1, &digest, "0.2.0-unverified");
+    archive.import_batch(&old).unwrap();
+    // The fault the review found: canary1 is stored twice, in two sessions.
+    assert_eq!(archive.search("canary1", &Default::default()).unwrap().len(), 2);
+
+    // The display reading of the same file: the logical message of rows 1 and 2 shows once, the
+    // live row 2, in the conversation; only row 3 is taken back.
+    let new = display_reading(4, &[2, 4], &[3], 2, &digest, "0.3.0-unverified");
+    assert!(archive.import_batch(&new).unwrap().applied);
+
+    // Two sessions: the conversation with rows 2 and 4, the taken back session with row 3 only.
+    let h = held(&archive);
+    assert_eq!(h.len(), 2);
+    let conv = h.iter().find(|(is_back, _, _)| !is_back).unwrap();
+    let back = h.iter().find(|(is_back, _, _)| *is_back).unwrap();
+    assert_eq!(conv.1, vec!["2".to_string(), "4".to_string()]);
+    assert_eq!(back.1, vec!["3".to_string()]);
+
+    // Every stored word is still there exactly once (rows 1 and 2 share canary1).
+    for n in [1, 3, 4] {
+        assert_eq!(
+            archive.search(&format!("canary{n}"), &Default::default()).unwrap().len(),
+            1,
+            "canary{n}"
+        );
+    }
+
+    // A second import of the same reading changes nothing.
+    assert!(!archive.import_batch(&new).unwrap().applied);
+    assert_eq!(held(&archive), h);
+}
