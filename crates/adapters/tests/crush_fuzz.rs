@@ -70,10 +70,26 @@ fn build(rng: &mut Rng) -> (String, Vec<Expected>) {
 
     let message_count = 1 + rng.below(25);
     let mut call_counter = 0u64;
+    // Crush uses random UUID message ids. Generate hex strings that sort in random order.
+    let mut last_ts = 1000i64;
 
     for i in 0..message_count {
-        let id = format!("m{i}");
-        let ts = 1000 + i as i64;
+        // Random UUID-like id: 8-4-4-4-12 hex characters.
+        let id = format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            rng.next() as u32,
+            rng.next() as u16,
+            rng.next() as u16,
+            rng.next() as u16,
+            rng.next() & 0xFFFFFFFFFFFF
+        );
+        // created_at has one-second resolution. Sometimes several messages share one second.
+        let ts = if rng.chance(1, 3) && i > 0 {
+            last_ts
+        } else {
+            last_ts + 1 + rng.below(3) as i64
+        };
+        last_ts = ts;
         let kind = rng.below(12);
         let mut parts: Vec<String> = Vec::new();
         let role = if rng.chance(1, 2) { "user" } else { "assistant" };
@@ -223,10 +239,10 @@ fn flatten(session: &NormalizedSession) -> Vec<Expected> {
 }
 
 #[test]
-fn two_thousand_seeded_histories_match_the_generators_list() {
-    let mut rng = Rng(0xDEADBEEFCAFEBABE);
+fn four_thousand_seeded_histories_match_the_generators_list() {
+    let mut rng = Rng(0xC0FFEE1234567890);
     let mut checked = 0usize;
-    for i in 0..2000 {
+    for i in 0..4000 {
         let (sql, expected) = build(&mut rng);
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".crush");
@@ -246,5 +262,5 @@ fn two_thousand_seeded_histories_match_the_generators_list() {
         assert_eq!(got, expected, "history {i}");
         checked += 1;
     }
-    assert_eq!(checked, 2000);
+    assert_eq!(checked, 4000);
 }
