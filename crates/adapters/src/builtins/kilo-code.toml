@@ -10,7 +10,7 @@ name = "Kilo Code"
 vendor = "Kilo AI"
 family = "open-source CLIs"
 kind = "extension"
-adapter_version = "1.1.0"
+adapter_version = "1.2.0"
 homepage = "https://kilo.ai"
 docs_url = "https://github.com/Kilo-Org/kilocode"
 coverage = "history"
@@ -27,6 +27,8 @@ data_folders = [
     "~/Library/Application Support/Cursor/User/globalStorage/kilocode.kilo-code",
     "~/Library/Application Support/Windsurf/User/globalStorage/kilocode.kilo-code",
     "~/Library/Application Support/VSCodium/User/globalStorage/kilocode.kilo-code",
+    "~/.local/share/kilo",
+    "$XDG_DATA_HOME/kilo",
     "~/.kilo"
 ]
 config_files = [
@@ -39,6 +41,8 @@ data_folders = [
     "~/.config/Cursor/User/globalStorage/kilocode.kilo-code",
     "~/.config/Windsurf/User/globalStorage/kilocode.kilo-code",
     "~/.config/VSCodium/User/globalStorage/kilocode.kilo-code",
+    "~/.local/share/kilo",
+    "$XDG_DATA_HOME/kilo",
     "~/.kilo"
 ]
 config_files = [
@@ -51,6 +55,8 @@ data_folders = [
     "%APPDATA%\\Cursor\\User\\globalStorage\\kilocode.kilo-code",
     "%APPDATA%\\Windsurf\\User\\globalStorage\\kilocode.kilo-code",
     "%APPDATA%\\VSCodium\\User\\globalStorage\\kilocode.kilo-code",
+    "%USERPROFILE%\\.local\\share\\kilo",
+    "%XDG_DATA_HOME%\\kilo",
     "%USERPROFILE%\\.kilo"
 ]
 config_files = [
@@ -78,3 +84,17 @@ windows = [
     "%APPDATA%\\Cursor\\User\\globalStorage\\kilocode.kilo-code\\tasks\\*",
     "%APPDATA%\\Windsurf\\User\\globalStorage\\kilocode.kilo-code\\tasks\\*"
 ]
+
+# Kilo 7 uses OpenCode's SQLite tables under its own XDG data directory.
+# Keep the former extension tasks above as a separate source.
+[[history_sources]]
+id = "kilo-code-sqlite"
+format = "sqlite"
+module = "opencode"
+source_unit = "shared_database"
+fixture_paths = ["kilo.db"]
+
+[history_sources.paths]
+macos = ["~/.local/share/kilo/kilo.db", "$XDG_DATA_HOME/kilo/kilo.db"]
+linux = ["~/.local/share/kilo/kilo.db", "$XDG_DATA_HOME/kilo/kilo.db"]
+windows = ["%USERPROFILE%\\.local\\share\\kilo\\kilo.db", "%XDG_DATA_HOME%\\kilo\\kilo.db"]

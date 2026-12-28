@@ -14,6 +14,8 @@ use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
 use crate::model::{ContentBlock, ImportBatch};
+use crate::readers::jsonl::ReaderError;
+use rusqlite::Connection;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -182,4 +184,40 @@ fn parse_kilo_task_dir(
     );
 
     Some(make_batch(session))
+}
+
+/// A complete snapshot replaces earlier messages of every session it contains.
+/// Do not let a damaged part become a blank replacement for a stored reply.
+pub(super) fn check_database(conn: &Connection) -> Result<(), ReaderError> {
+    if !super::table_columns(conn, "session").contains("id") {
+        return Err(ReaderError::Parse("Kilo database has no session table with IDs".into()));
+    }
+    let mut found = false;
+    for table in ["message", "part", "session_message"] {
+        if !super::table_exists(conn, table) {
+            continue;
+        }
+        let columns = super::table_columns(conn, table);
+        let extra: &[&str] = match table {
+            "part" => &["message_id"],
+            "session_message" if !columns.contains("seq") => continue,
+            "session_message" => &["type", "time_created"],
+            _ => &[],
+        };
+        if ["id", "session_id", "data"].iter().chain(extra).any(|name| !columns.contains(*name)) {
+            return Err(ReaderError::Parse(format!("unexpected Kilo {table} schema")));
+        }
+        let filter = if table == "session_message" { "seq IS NOT NULL AND " } else { "" };
+        let sql = format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {filter}(data IS NULL OR NOT json_valid(data)))");
+        let damaged: bool = conn.query_row(&sql, [], |r| r.get(0))
+            .map_err(|e| ReaderError::Parse(e.to_string()))?;
+        if damaged {
+            return Err(ReaderError::Parse(format!("invalid JSON in Kilo {table}")));
+        }
+        found |= table != "part";
+    }
+    if !found || (super::table_exists(conn, "message") && !super::table_exists(conn, "part")) {
+        return Err(ReaderError::Parse("incomplete Kilo history tables".into()));
+    }
+    Ok(())
 }
