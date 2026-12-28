@@ -733,6 +733,35 @@ fn copies_with_different_backfilled_uids_are_found_by_their_display_key() {
     assert_eq!(blocks(&sessions[0]), ["text:backfilled question", "text:live question"]);
 }
 
+/// Hermes shortens the arguments of old calls in the copy it makes. The archive keeps the full call.
+#[test]
+fn a_copy_with_shortened_arguments_does_not_replace_the_call() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, tool_calls, timestamp, active, compacted, message_uid) VALUES
+            ('s1', 'assistant', '', '[{{"id":"c1","type":"function","function":{{"name":"write","arguments":"{{\"text\":\"the whole letter\"}}"}}}}]', 1001.0, 0, 1, 'uid-1'),
+            ('s1', 'assistant', '', '[{{"id":"c1","type":"function","function":{{"name":"write","arguments":"{{\"text\":\"the...\"}}"}}}}]', 1001.0, 1, 0, 'uid-1');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(blocks(&sessions[0]), ["call:c1:write"]);
+    let ContentBlock::ToolCall { input, .. } = &sessions[0].messages[0].blocks[0] else { panic!("a tool call") };
+    assert_eq!(input["text"], "the whole letter");
+}
+
+/// A layout without the time of a message cannot tell a copy from the same words said twice.
+#[test]
+fn equal_texts_without_a_time_stay_two_messages() {
+    let sessions = read(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT);
+         INSERT INTO sessions VALUES ('s1', 1000.0);
+         INSERT INTO messages (session_id, role, content) VALUES ('s1', 'user', 'yes'), ('s1', 'assistant', 'done'), ('s1', 'user', 'yes');",
+    );
+    assert_eq!(blocks(&sessions[0]), ["text:yes", "text:done", "text:yes"]);
+}
+
 /// Identical texts the user sent twice on purpose at different times are two messages, not
 /// copies: the display key includes the timestamp, so different times mean different keys.
 #[test]

@@ -482,6 +482,10 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     let mut by_display: std::collections::HashMap<DisplayKey, usize> =
         std::collections::HashMap::new();
     for (i, row) in rows.iter().enumerate() {
+        // Without a time, two equal texts can just as well be said twice.
+        if row.ts.is_none() {
+            continue;
+        }
         let key = display_key(row);
         match by_display.get(&key) {
             Some(&j) => union(&mut parent, i, j),
@@ -518,6 +522,13 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
         }
     }
 
+    // Hermes shortens the arguments of old tool calls in the copies it writes. When the copies
+    // differ, the first row has what was really said, whatever row the display shows.
+    fn fullest<'a>(group: &[&'a HermRow], shown: &'a HermRow) -> &'a HermRow {
+        let first = group[0];
+        let same = content_key(first) == content_key(shown);
+        if same { shown } else { first }
+    }
     let mut conversation: Vec<(i64, &HermRow)> = Vec::new();
     let mut taken_back: Vec<(i64, &HermRow)> = Vec::new();
     for group in &groups {
@@ -534,14 +545,14 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
                 .iter()
                 .max_by_key(|r| (in_display(r), r.active.unwrap_or(1) == 1, r.id))
                 .unwrap();
-            taken_back.push((position, *pick));
+            taken_back.push((position, fullest(group, pick)));
         } else {
             let shown = group
                 .iter()
                 .filter(|r| !removed(r))
                 .max_by_key(|r| (r.active.unwrap_or(1) == 1, r.id))
                 .unwrap();
-            conversation.push((position, *shown));
+            conversation.push((position, fullest(group, shown)));
         }
     }
     conversation.sort_by_key(|(position, _)| *position);
