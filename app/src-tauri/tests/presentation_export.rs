@@ -156,6 +156,93 @@ fn waiting_count(list: &Value) -> usize {
 }
 
 #[test]
+fn checked_in_snapshot_matches_the_builtin_catalogue() {
+    // The web build serves this file, not a fresh export.
+    let snap = load(&repo_root().join("demo/presentation/snapshot.json"));
+    let mut expected: Vec<String> = orrery_adapters::builtin_adapters()
+        .into_iter()
+        .map(|adapter| adapter.id)
+        .collect();
+    expected.sort();
+
+    let events = snap["firstrun"]["events"].as_array().expect("firstrun.events");
+    let ids = |values: &[Value]| {
+        values
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("catalogue entry id").to_string())
+            .collect::<Vec<String>>()
+    };
+    let sections: Vec<(&str, Vec<String>)> = vec![
+        ("agents_list", ids(snap["agents_list"].as_array().expect("agents_list"))),
+        (
+            "firstrun.plan.entries",
+            ids(snap["firstrun"]["plan"]["entries"].as_array().expect("firstrun.plan.entries")),
+        ),
+        (
+            "firstrun catalogue",
+            ids(events[0]["payload"]["entries"].as_array().expect("firstrun catalogue entries")),
+        ),
+        (
+            "firstrun:agent events",
+            events
+                .iter()
+                .filter(|event| event["event"] == "firstrun:agent")
+                .map(|event| event["payload"]["id"].as_str().expect("agent event id").to_string())
+                .collect(),
+        ),
+    ];
+    for (name, actual) in sections {
+        assert_eq!(actual, expected, "{name} must list every builtin adapter once, in registry order");
+    }
+    assert_eq!(
+        events.last().unwrap()["payload"]["catalogueSize"].as_u64(),
+        Some(expected.len() as u64),
+        "firstrun:done must report the whole catalogue"
+    );
+}
+
+#[test]
+fn checked_in_mock_log_matches_the_builtin_catalogue() {
+    let mock = load(&repo_root().join("ui/firstrun/src/data/mockEventLog.json"));
+    let mut expected: Vec<String> = orrery_adapters::builtin_adapters()
+        .into_iter()
+        .map(|adapter| adapter.id)
+        .collect();
+    expected.sort();
+
+    let events = mock["events"].as_array().expect("mock events");
+    let ids = |values: &[Value]| {
+        values
+            .iter()
+            .map(|entry| entry["id"].as_str().expect("catalogue entry id").to_string())
+            .collect::<Vec<String>>()
+    };
+    let sections: Vec<(&str, Vec<String>)> = vec![
+        ("mock plan", ids(mock["plan"]["entries"].as_array().expect("mock plan entries"))),
+        (
+            "mock catalogue",
+            ids(events[0]["payload"]["entries"].as_array().expect("mock catalogue entries")),
+        ),
+        (
+            "mock agent events",
+            events
+                .iter()
+                .filter(|event| event["name"] == "firstrun:agent")
+                .map(|event| event["payload"]["id"].as_str().expect("agent event id").to_string())
+                .collect(),
+        ),
+    ];
+    for (name, actual) in sections {
+        assert_eq!(actual, expected, "{name} must list every builtin adapter once, in registry order");
+    }
+    assert_eq!(
+        events.last().unwrap()["payload"]["catalogueSize"].as_u64(),
+        Some(expected.len() as u64),
+        "mock firstrun:done must report the whole catalogue"
+    );
+}
+
+#[test]
 fn export_is_deterministic_complete_and_leaves_the_input_untouched() {
     let tmp = tempdir().unwrap();
     let scratch = tempdir().unwrap();

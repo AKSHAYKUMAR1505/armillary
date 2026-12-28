@@ -11,7 +11,7 @@ use crate::model::{
     normalized_message_id, normalized_session_id, ContentBlock, Message, NormalizedSession,
     Session, SourceProvenance, Usage, UsageObservation, UsageSemantics,
 };
-use crate::modules::{extract_files_from_value, table_columns, table_exists};
+use crate::modules::{extract_files_from_value, table_columns, table_exists, table_has_rowid};
 use crate::readers::jsonl::ReaderError;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -27,6 +27,9 @@ pub fn read_from_snapshot(
     provenance: &SourceProvenance,
     conn: &Connection,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
+    if adapter.id == "kilo-code" {
+        super::kilo_code::check_database(conn)?;
+    }
     let mut sessions = Vec::new();
     if table_exists(conn, "session_v2") {
         sessions = read_tables(adapter, source, provenance, conn, "session_v2")?;
@@ -246,7 +249,7 @@ fn read_tables(
         Some("message")
     } else if table_exists(conn, "messages") {
         Some("messages")
-    } else if table_exists(conn, "session_message") {
+    } else if adapter.id != "kilo-code" && table_exists(conn, "session_message") {
         Some("session_message")
     } else {
         None
@@ -260,6 +263,10 @@ fn read_tables(
         None
     };
 
+    // Kilo 7 projects both message formats into a single session table. Released
+    // clients leave rows with no durable sequence in session_message. Kilo ignores
+    // those rows too (packages/core/src/session/history.ts).
+    let kilo = adapter.id == "kilo-code" && table_columns(conn, "session_message").contains("seq");
     let mut sessions = Vec::new();
 
     for row_res in rows {
@@ -303,7 +310,10 @@ fn read_tables(
 
         let mut messages = Vec::new();
         if is_v2 {
-            messages = read_v2_messages(conn, &raw_id, &session_id, provenance);
+            messages = read_v2_messages(conn, &raw_id, &session_id, provenance)
+                .into_iter()
+                .map(|(m, _)| m)
+                .collect();
         }
 
         if let Some(msg_tbl) = message_table {
@@ -319,8 +329,11 @@ fn read_tables(
                 "NULL"
             };
 
+            // Equal created times keep the insertion order (rowid), which for the
+            // migrated rows is the conversation order; their hash ids must not decide.
+            let msg_tie = if table_has_rowid(conn, msg_tbl) { "rowid" } else { "id" };
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {} FROM {} WHERE session_id = ?1 ORDER BY {} ASC, id ASC",
+                "SELECT id, {}, {}, {}, {} FROM {} WHERE session_id = ?1 ORDER BY {} ASC, {} ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content {
                     if msg_cols.contains("content") {
@@ -334,7 +347,8 @@ fn read_tables(
                 if has_data { "data" } else { "NULL" },
                 if time_col != "NULL" { time_col } else { "NULL" },
                 msg_tbl,
-                if time_col != "NULL" { time_col } else { "id" }
+                if time_col != "NULL" { time_col } else { "id" },
+                msg_tie
             );
 
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
@@ -383,11 +397,15 @@ fn read_tables(
                                 "NULL"
                             };
 
+                            // The parts of one message share one created time after a
+                            // migration, so they keep their insertion order too.
+                            let part_tie = if table_has_rowid(conn, prt_tbl) { "rowid" } else { "id" };
                             let part_sql = format!(
-                                "SELECT id, {} FROM {} WHERE message_id = ?1 ORDER BY {} ASC, id ASC",
+                                "SELECT id, {} FROM {} WHERE message_id = ?1 ORDER BY {} ASC, {} ASC",
                                 p_data_col,
                                 prt_tbl,
-                                if p_time_col != "NULL" { p_time_col } else { "id" }
+                                if p_time_col != "NULL" { p_time_col } else { "id" },
+                                part_tie
                             );
 
                             if let Ok(mut p_stmt) = conn.prepare(&part_sql) {
@@ -409,6 +427,14 @@ fn read_tables(
                                                         text: t.to_string(),
                                                     });
                                                 }
+                                            } else if p_type == "file" && adapter.id == "kilo-code" {
+                                                let field = |key: &str| p_val.get(key).and_then(Value::as_str).map(str::to_owned);
+                                                let url = field("url").filter(|u| !u.starts_with("data:"));
+                                                blocks.push(ContentBlock::Attachment {
+                                                    reference: field("filename").or(url).unwrap_or_else(|| "inline file".into()),
+                                                    mime_type: field("mime"),
+                                                    label: Some("file".into()),
+                                                });
                                             } else if p_type == "tool" && p_val.get("tool").is_some() {
                                                 blocks.extend(tool_blocks(&p_val, "callID", "tool"));
                                             } else if p_type == "tool" || p_type == "tool_call" {
@@ -526,6 +552,93 @@ fn read_tables(
             }
         }
 
+        if kilo {
+            // The same message can be present in both projections. Prefer the
+            // durable version on an ID match. Order the merged list with a
+            // stable merge: durable rows keep their session_message.seq order;
+            // version-1-only rows (no durable seq) are inserted by their own
+            // created time before the first durable row that is newer. This
+            // keeps an upgraded session's old half before its new half instead
+            // of behind it.
+            let v2 = read_v2_messages(conn, &raw_id, &session_id, provenance);
+            let mut durable_seq: HashMap<String, u32> = HashMap::new();
+            for (message, seq) in &v2 {
+                durable_seq.insert(message.id.clone(), *seq);
+            }
+
+            // Separate rows into durable (have a session_message.seq) and
+            // version-1-only (no durable counterpart).
+            let mut durable_rows: Vec<(u32, Message)> = Vec::new();
+            let mut v1_only_rows: Vec<Message> = Vec::new();
+            let mut seen_durable: HashSet<String> = HashSet::new();
+
+            // Version-1 rows: those with a durable counterpart go to durable_rows
+            // (we will replace them with the durable version below); those without
+            // go to v1_only_rows.
+            for message in messages.iter() {
+                if durable_seq.contains_key(&message.id) {
+                    // Will be replaced by the durable version below.
+                    continue;
+                }
+                v1_only_rows.push(message.clone());
+            }
+            // Durable rows from session_message, in seq order. This includes both
+            // rows that have a V1 counterpart (replacing them) and durable-only rows.
+            for (message, seq) in v2 {
+                if seen_durable.insert(message.id.clone()) {
+                    durable_rows.push((seq, message));
+                }
+            }
+            durable_rows.sort_by_key(|(seq, _)| *seq);
+
+            // Stable merge: insert each V1-only row before the first durable
+            // row whose created time is strictly newer. Missing time on
+            // either side: treated as i64::MAX (sorts last). Equal times inside
+            // the version-1 half keep the order the query returned, which is the
+            // insertion order (rowid): for migrated rows that is the conversation
+            // order, and their hash ids must not decide. sort_by is stable, so
+            // ties keep it. Across the halves an exactly equal time is still
+            // decided by the native id, because rowid and seq are not comparable.
+            fn native_id(m: &Message) -> &str {
+                m.native_id.as_deref().unwrap_or(&m.id)
+            }
+            let mut v1_sorted: Vec<&Message> = v1_only_rows.iter().collect();
+            v1_sorted.sort_by(|a, b| {
+                let ta = a.at.unwrap_or(i64::MAX);
+                let tb = b.at.unwrap_or(i64::MAX);
+                ta.cmp(&tb)
+            });
+            let mut v1_iter = v1_sorted.iter().peekable();
+
+            let mut merged: Vec<Message> = Vec::new();
+            for (_, durable_msg) in &durable_rows {
+                let durable_time = durable_msg.at.unwrap_or(i64::MAX);
+                while let Some(v1_msg) = v1_iter.peek() {
+                    let v1_time = v1_msg.at.unwrap_or(i64::MAX);
+                    if v1_time < durable_time
+                        || (v1_time == durable_time && native_id(v1_msg) < native_id(durable_msg))
+                    {
+                        merged.push((**v1_msg).clone());
+                        v1_iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                merged.push(durable_msg.clone());
+            }
+            for v1_msg in v1_iter {
+                merged.push((**v1_msg).clone());
+            }
+
+            messages = merged
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut m)| {
+                    m.seq = i as u32 + 1;
+                    m
+                })
+                .collect();
+        }
         let turns = count_turns(&messages);
 
         let mut observations = Vec::new();
@@ -620,25 +733,35 @@ fn read_v2_messages(
     raw_id: &str,
     session_id: &str,
     provenance: &SourceProvenance,
-) -> Vec<Message> {
+) -> Vec<(Message, u32)> {
     // Newer databases have the content of an assistant message in a table of its own, older ones in `content`.
     let mut parts = if table_exists(conn, "session_part") {
         conn.prepare("SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal").ok()
     } else {
         None
     };
-    let Ok(mut rows) = conn
-        .prepare("SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq")
-    else {
+    let kilo = provenance.adapter_id == "kilo-code";
+    let sql = if kilo {
+        "SELECT id, type, data, time_created, seq FROM session_message WHERE session_id = ?1 AND seq IS NOT NULL ORDER BY seq"
+    } else {
+        "SELECT id, type, data, time_created, seq FROM session_message WHERE session_id = ?1 ORDER BY seq"
+    };
+    let Ok(mut rows) = conn.prepare(sql) else {
         return vec![];
     };
     let Ok(rows) = rows.query_map([raw_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3).ok()))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3).ok(),
+            r.get::<_, Option<i64>>(4).ok().flatten(),
+        ))
     }) else {
         return vec![];
     };
-    let mut messages: Vec<Message> = Vec::new();
-    for (id, kind, data, at) in rows.flatten() {
+    let mut messages: Vec<(Message, u32)> = Vec::new();
+    for (id, kind, data, at, db_seq) in rows.flatten() {
         let Ok(data) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
@@ -672,9 +795,33 @@ fn read_v2_messages(
                     }
                 }
             }
+            "shell" if kilo => {
+                if let Some(call_id) = data.get("callID").and_then(Value::as_str) {
+                    blocks.push(ContentBlock::ToolCall {
+                        call_id: call_id.into(),
+                        native_id: Some(call_id.into()),
+                        name: "shell".into(),
+                        input: serde_json::json!({"command": data["command"]}),
+                        files: Vec::new(),
+                    });
+                    if let Some(output) = data.get("output") {
+                        blocks.push(ContentBlock::ToolResult {
+                            call_id: call_id.into(),
+                            output: output.clone(),
+                            is_error: None,
+                        });
+                    }
+                }
+            }
             // The summary that takes the place of the earlier messages in the model's context.
-            "compaction" if data.get("status").and_then(Value::as_str) == Some("completed") => {
-                let summary = data.get("summary").and_then(Value::as_str).filter(|t| !t.is_empty());
+            "compaction" if kilo || data.get("status").and_then(Value::as_str) == Some("completed") => {
+                // Released Kilo stores the canonical summary as kilo_summary next to
+                // the summary it shows; read it when the row has no summary of its own.
+                let summary = data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| data.get("kilo_summary").and_then(Value::as_str).filter(|t| !t.is_empty()));
                 blocks.extend(summary.map(|text| ContentBlock::Text { text: text.into() }));
             }
             _ => {}
@@ -683,15 +830,19 @@ fn read_v2_messages(
             continue;
         }
         let seq = messages.len() as u32 + 1;
-        messages.push(Message {
-            id: normalized_message_id(session_id, Some(&id), &provenance.key(), provenance.generation, seq),
-            session_id: session_id.to_string(),
-            native_id: Some(id),
-            seq,
-            role: if kind == "compaction" { "assistant".into() } else { kind },
-            at: at.map(normalize_ms),
-            blocks,
-        });
+        let durable_seq = db_seq.map(|s| s as u32).unwrap_or(seq);
+        messages.push((
+            Message {
+                id: normalized_message_id(session_id, Some(&id), &provenance.key(), provenance.generation, seq),
+                session_id: session_id.to_string(),
+                native_id: Some(id),
+                seq,
+                role: if matches!(kind.as_str(), "compaction" | "shell") { "assistant".into() } else { kind },
+                at: at.map(normalize_ms),
+                blocks,
+            },
+            durable_seq,
+        ));
     }
     messages
 }

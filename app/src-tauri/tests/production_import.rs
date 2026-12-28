@@ -2038,6 +2038,49 @@ fn current_codex_home_keeps_unrelated_stores_apart() {
     }
 }
 
+#[test]
+fn current_kilo_database_survives_growth_pruning_and_replay() {
+    let lab = Lab::staged("kilo-code");
+    assert!(lab.import().is_empty());
+    let original = lab.sessions();
+    let dir = lab.home.join(".local/share/kilo");
+    fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER,
+            time_updated INTEGER, tokens_input INTEGER, tokens_output INTEGER);
+        CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_blue','/work','Color',1796126400000,1796126401000,6,2);
+        INSERT INTO message VALUES ('msg_a','ses_blue',1796126400000,1796126400000,'{"role":"user"}');
+        INSERT INTO part VALUES ('prt_a','msg_a','ses_blue',1796126400000,1796126400000,'{"type":"text","text":"Which color?"}');
+    "#).unwrap();
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        assert_eq!(lab.sessions().len(), original.len() + 1);
+        assert!(lab.sessions().contains(&("ses_blue".into(), 1, Some(6), Some(2))));
+    }
+    db.execute_batch(r#"
+        INSERT INTO message VALUES ('msg_b','ses_blue',1796126401000,1796126401000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('prt_b','msg_b','ses_blue',1796126401000,1796126401000,'{"type":"text","text":"Cerulean"}');
+        UPDATE session SET tokens_input=11, tokens_output=3;
+    "#).unwrap();
+    let mut expected = original;
+    expected.push(("ses_blue".into(), 2, Some(11), Some(3)));
+    expected.sort();
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        assert_eq!(lab.sessions(), expected);
+    }
+    db.execute_batch("DELETE FROM part; DELETE FROM message; DELETE FROM session;").unwrap();
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        assert_eq!(lab.sessions(), expected);
+        assert_eq!(lab.archive.search("Cerulean", &Default::default()).unwrap().len(), 1);
+    }
+}
+
 /// How version 0.1.0-unverified read a rollout of Open Interpreter.
 const FIRST_OPEN_INTERPRETER: &str = r#"
 [session]

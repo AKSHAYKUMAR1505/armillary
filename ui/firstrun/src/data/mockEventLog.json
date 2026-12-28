@@ -823,6 +823,17 @@
             "vendor": "Sweep AI"
           },
           {
+            "family": "other",
+            "folders": [
+              "~/.t3/userdata"
+            ],
+            "history": true,
+            "id": "t3-code",
+            "kind": "desktop",
+            "name": "T3 Code",
+            "vendor": "T3 Tools"
+          },
+          {
             "family": "open-source-clis",
             "folders": [
               "~/.tabby",
@@ -1736,6 +1747,17 @@
         "found": false,
         "history": false,
         "id": "sweep",
+        "version": null
+      }
+    },
+    {
+      "at": 30,
+      "name": "firstrun:agent",
+      "payload": {
+        "folders": [],
+        "found": false,
+        "history": true,
+        "id": "t3-code",
         "version": null
       }
     },
@@ -2892,7 +2914,7 @@
       "name": "firstrun:done",
       "payload": {
         "agentsFound": 14,
-        "catalogueSize": 80,
+        "catalogueSize": 81,
         "constellations": [
           {
             "agents": [
@@ -3881,6 +3903,17 @@
         "vendor": "Sweep AI"
       },
       {
+        "family": "other",
+        "folders": [
+          "~/.t3/userdata"
+        ],
+        "history": true,
+        "id": "t3-code",
+        "kind": "desktop",
+        "name": "T3 Code",
+        "vendor": "T3 Tools"
+      },
+      {
         "family": "open-source-clis",
         "folders": [
           "~/.tabby",
@@ -4105,6 +4138,7 @@
       "~/.qwen/tmp",
       "~/.roo",
       "~/.sweep",
+      "~/.t3/userdata",
       "~/.tabby",
       "~/.tabby/ee",
       "~/.tabby/events",

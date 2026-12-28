@@ -243,6 +243,7 @@ impl AdapterEngine {
                 digest: String::new(),
             },
         };
+        let mut notices: Vec<ImportDiagnostic> = Vec::new();
         let result = (|| -> Result<Vec<NormalizedSession>, ReaderError> {
             adapter
                 .validate()
@@ -273,7 +274,21 @@ impl AdapterEngine {
                     bytes.bytes = codex::decompress(&bytes.bytes)?;
                 }
                 if codex::keeps_rollouts(&adapter.id) {
-                    bytes.bytes = codex::with_history(bytes.bytes, files, boundary)?;
+                    let (joined, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
+                    bytes.bytes = joined;
+                    if shortened {
+                        // No parent copy has the part this fork starts from. The child's own rows
+                        // still come in, and a later scan drops the notice when the parent is back.
+                        // The archive needs to know: it must not replace a longer reading with this one.
+                        notices.push(ImportDiagnostic {
+                            source_key: provenance.key(),
+                            code: "fork_boundary".into(),
+                            message: format!(
+                                "Read without the parent history: no parent rollout has the part that {relative} starts from"
+                            ),
+                            retryable: true,
+                        });
+                    }
                 }
                 provenance.file_identity = bytes.file_identity;
                 provenance.checkpoint.offset = bytes.bytes.len() as u64;
@@ -338,7 +353,7 @@ impl AdapterEngine {
                 mode: ImportMode::Snapshot,
                 read_status: ReadStatus::Complete,
                 sessions,
-                diagnostics: vec![],
+                diagnostics: notices,
                 live_updates: vec![],
             },
             Err(e) => {
