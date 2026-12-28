@@ -1570,7 +1570,7 @@ fn append_to(previous: Session, session: &mut Session, earlier: Option<EarlierUs
 /// file was replaced.
 fn keep_earlier(previous: Session, session: &mut Session) {
     session.started_at = previous.started_at.or(session.started_at);
-    if session.completion.is_none() {
+    if session.completion.is_none() && !tells_its_end(session) {
         session.completion = previous.completion;
         session.ended_at = previous.ended_at;
         if session.completion.is_some() {
@@ -1749,15 +1749,16 @@ fn holds_accepted(conn: &Connection, key: &str, generation: u64, sessions: &[Nor
             .one("SELECT payload FROM sessions WHERE id=?1", params![new.session.id], |r| r.get(0))
             .optional()?;
         let Some(old) = old else { continue };
-        let (old, new) = (without_guessed_end(serde_json::from_str(&old)?), &new.session);
+        let (old, new): (Session, _) = (serde_json::from_str(&old)?, &new.session);
+        let end_can_go = tells_its_end(new);
         if new.usage.input_tokens < old.usage.input_tokens
             || new.usage.output_tokens < old.usage.output_tokens
             || (old.title.is_some() && new.title.is_none())
             || (old.project_root.is_some() && new.project_root.is_none())
             || (old.model.is_some() && new.model.is_none())
             || (old.started_at.is_some() && new.started_at.is_none())
-            || (old.ended_at.is_some() && new.ended_at.is_none())
-            || (old.completion.is_some() && new.completion.is_none())
+            || (old.ended_at.is_some() && new.ended_at.is_none() && !end_can_go)
+            || (old.completion.is_some() && new.completion.is_none() && !end_can_go)
             || (old.installation_id.is_some() && new.installation_id.is_none())
             || (old.parent_id.is_some() && new.parent_id.is_none())
             || (old.native_parent_id.is_some() && new.native_parent_id.is_none())
@@ -1787,6 +1788,11 @@ fn holds_messages(new: &[Message], old: &[Message]) -> bool {
         let role = |n: &Message| n.role == o.role || (o.role == "user" && n.role == "system");
         new.any(|n| role(n) && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
     })
+}
+/// Whether every reading of the session says if it is over. In Kimi Code the user archives a session and can bring it
+/// back, and its file says which of the two holds now. So a reading without an end takes an earlier end away.
+fn tells_its_end(session: &Session) -> bool {
+    session.agent_id == "kimi-code-cli"
 }
 /// Up to 0.1.8 the time of the last change of a Kimi Code session was stored as its end. It is not one, so nothing
 /// has to keep it.

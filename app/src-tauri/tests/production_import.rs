@@ -1316,6 +1316,40 @@ fn what_0_1_8_imported_of_kimi_stays_but_for_the_end() {
     }
 }
 
+/// The user archives a session and brings it back later. Kimi Code writes a new state.json each time.
+#[test]
+fn a_kimi_session_that_is_brought_back_is_not_over() {
+    let lines = KimiSession::lines();
+    for replaced in [false, true] {
+        let lab = Lab::empty("kimi-code-cli");
+        let kimi = KimiSession::new(&lab);
+        let save = |n: usize, archived: bool| {
+            if replaced {
+                KimiSession::replace(&kimi.log(), &lines[..n].concat());
+            } else {
+                fs::write(kimi.log(), lines[..n].concat()).unwrap();
+            }
+            let mut state = serde_json::json!({"id": "session_1", "version": 2, "cwd": "/work/app",
+                "createdAt": 1_798_000_000_000_i64, "updatedAt": 1_798_000_000_000_i64 + n as i64});
+            if archived {
+                state["archived"] = true.into();
+                state["archivedAt"] = 1_798_000_000_050_i64.into();
+            }
+            KimiSession::replace(&kimi.folder.join("state.json"), &state.to_string());
+        };
+        let over = ("completed".to_string(), Some(1_798_000_000_050), true);
+        // Brought back with and without new words, and archived once more.
+        for (n, archived) in [(9, false), (9, true), (9, false), (12, true), (14, false), (18, true)] {
+            save(n, archived);
+            for _ in 0..2 {
+                assert_eq!(lab.import(), [""; 0], "{n} lines, archived: {archived}, replaced: {replaced}");
+                assert_eq!(end_of(&lab), if archived { over.clone() } else { no_end() }, "{n} lines, replaced: {replaced}");
+            }
+        }
+        assert_eq!(the_session(&lab.archive).5.len(), 10);
+    }
+}
+
 /// The parent and what Kimi Code's older engine wrote for its fork (writeForkedState): the parent's state.json with
 /// other times and a title, so with the parent's `id`, and a copy of the log.
 struct KimiFork {
