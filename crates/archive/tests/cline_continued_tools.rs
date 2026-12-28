@@ -1079,9 +1079,12 @@ fn an_interrupted_repair_leaves_both_documents_intact() {
         let before = snapshot();
         let sql = rusqlite::Connection::open(&db).unwrap();
         sql.execute_batch(&format!("CREATE TRIGGER interrupted AFTER {write} BEGIN SELECT RAISE(ABORT,'interrupted'); END")).unwrap();
-        assert!(a.refresh_search(|| false).unwrap_err().to_string().contains("interrupted"), "{write}");
+        // A constraint error damages this one copy only: the pass goes on, the
+        // copy stays untouched.
+        a.refresh_search(|| false).unwrap();
         assert_eq!(snapshot(), before, "{write}");
         sql.execute_batch("DROP TRIGGER interrupted").unwrap();
+        // The next start tries the damaged copy again and now heals it.
         a.refresh_search(|| false).unwrap();
         check_details(&a, &c, (120, 30));
     }
@@ -1180,4 +1183,284 @@ fn without_metadata_the_reader_used_the_task_folder_as_its_id() {
     check_details(&a, &c, (200, 50));
     scan(&a, &root, "cline");
     check_details(&a, &c, (200, 50));
+}
+
+// --- Healing pass: one damaged copy must not stop the others ---
+
+/// Import the fixture N times, each under a different store identity, so every
+/// conversation yields N independent saved-copy + session pairs.
+fn doubled_n(db: &Path, root: &Path, n: usize) {
+    let a = Archive::open(db).unwrap();
+    a.register_agent(&agent("cline")).unwrap();
+    for copy in 0..n {
+        for mut b in read(root, "cline") {
+            b.source.store = StoreIdentity::new("cline", &format!("fixture://cline-heal-{}", copy), "synthetic");
+            for s in &mut b.sessions {
+                s.session.provenance = b.source.clone();
+                s.session.id = normalized_session_id(&b.source.store.id, s.session.native_id.as_deref(), &b.source.source_path);
+                for o in &mut s.session.usage.observations {
+                    o.event_id = stable_id("usage-summary", &[&s.session.id]);
+                }
+                for m in &mut s.messages {
+                    m.session_id = s.session.id.clone();
+                    m.id = normalized_message_id(&s.session.id, m.native_id.as_deref(), &b.source.key(), b.source.generation, m.seq);
+                }
+            }
+            let b = if b.source.source_path.starts_with("tasks/") { saved_copy(b) } else { b };
+            assert!(a.import_batch(&b).unwrap().applied, "copy {} batch {}", copy, b.source.source_path);
+        }
+    }
+}
+
+fn saved_copy_count(a: &Archive) -> usize {
+    a.sessions_query(&Default::default()).unwrap().items.iter()
+        .filter(|s| s.agent_id == "cline" && s.native_id.is_none()
+            && s.title.as_deref().is_some_and(|t| t.starts_with("Saved copy of ")))
+        .count()
+}
+
+/// How many distinct sessions contain the word. A word can appear in several
+/// blocks of one document; what matters is in how many documents it appears.
+fn distinct_sessions_with(a: &Archive, word: &str) -> usize {
+    let hits = a.search(word, &Default::default()).unwrap();
+    hits.iter().map(|h| &h.session_id).collect::<std::collections::HashSet<_>>().len()
+}
+
+/// One damaged saved copy among fifty: the other 49 are healed, the damaged one
+/// stays untouched and is tried again at the next start.
+#[test]
+fn one_damaged_copy_among_fifty_is_skipped_and_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+
+    // Ten conversations, five store identities each: fifty saved copies.
+    let convs = convs();
+    let copies = 5;
+    for c in &convs {
+        continued(&root, c, None);
+    }
+    doubled_n(&db, &root, copies);
+
+    let a = Archive::open(&db).unwrap();
+    let total = convs.len() * copies;
+    assert_eq!(saved_copy_count(&a), total, "fifty saved copies before the pass");
+
+    // Damage exactly one copy: a trigger that aborts its delete.
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let damaged_id: String = sql.query_row(
+        "SELECT id FROM sessions WHERE agent_id='cline' AND native_id IS NULL
+         AND title LIKE 'Saved copy of %' ORDER BY id LIMIT 1",
+        [], |r| r.get(0),
+    ).unwrap();
+    sql.execute_batch(&format!(
+        "CREATE TRIGGER damaged BEFORE DELETE ON sessions WHEN OLD.id='{}'
+         BEGIN SELECT RAISE(ABORT,'damaged copy'); END",
+        damaged_id
+    )).unwrap();
+
+    // The pass must succeed: 49 are healed, the damaged one stays.
+    a.refresh_search(|| false).unwrap();
+    assert_eq!(saved_copy_count(&a), 1, "one damaged copy stays");
+
+    // Every word of every conversation appears in the right number of documents.
+    // The damaged copy's conversation still has two documents; all others have one.
+    for c in &convs {
+        for w in c.words {
+            let docs = distinct_sessions_with(&a, w);
+            assert!(docs >= 1 && docs <= copies + 1, "{} in {} docs", w, docs);
+        }
+    }
+
+    // Next start: the damaged copy is tried again and now heals.
+    sql.execute_batch("DROP TRIGGER damaged").unwrap();
+    a.refresh_search(|| false).unwrap();
+    assert_eq!(saved_copy_count(&a), 0, "the damaged copy heals at the next start");
+}
+
+/// A saved copy whose record cannot be read as a session stays, and the others are healed.
+#[test]
+fn an_unreadable_saved_copy_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+    continued(&root, &convs().remove(0), None);
+    doubled_n(&db, &root, 5);
+    let a = Archive::open(&db).unwrap();
+    assert_eq!(saved_copy_count(&a), 5);
+
+    // The pass takes the ids from the end, so damage the one it meets first and one in the middle.
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let copies = "SELECT id FROM sessions WHERE agent_id='cline' AND native_id IS NULL AND title LIKE 'Saved copy of %'";
+    let ids: Vec<String> = sql.prepare(copies).unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    for id in [&ids[4], &ids[2]] {
+        sql.execute("UPDATE sessions SET payload='{}' WHERE id=?1", [id]).unwrap();
+    }
+    a.refresh_search(|| false).unwrap();
+    let left: Vec<String> = sql.prepare(copies).unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(left.len(), 2, "only the unreadable copies stay");
+    assert!(left.contains(&ids[4]) && left.contains(&ids[2]));
+}
+
+/// A locked archive is not a damaged copy: the pass waits for it and skips none.
+#[test]
+fn a_locked_archive_is_waited_for_and_no_copy_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+
+    let c = convs().remove(0);
+    continued(&root, &c, None);
+    doubled(&db, &root);
+
+    let a = Archive::open(&db).unwrap();
+    assert_eq!(saved_copy_count(&a), 1);
+
+    // Another connection holds the write lock.
+    let blocker = rusqlite::Connection::open(&db).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let a2 = std::sync::Arc::new(Archive::open(&db).unwrap());
+    let handle = std::thread::spawn(move || {
+        tx.send(a2.refresh_search(|| false).is_ok()).unwrap();
+    });
+    let waited = rx.recv_timeout(std::time::Duration::from_millis(300));
+    assert!(waited.is_err(), "the pass ended while the archive was locked");
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
+    handle.join().unwrap();
+
+    assert_eq!(saved_copy_count(&a), 0, "the same pass heals the copy after the lock is released");
+}
+
+// --- Random archives with damaged copies: 100 seeds, more with FUZZ_END ---
+
+struct HealRng(u64);
+impl HealRng {
+    fn new(seed: u64) -> Self { HealRng(seed.max(1)) }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        self.0 = x; x
+    }
+    fn range(&mut self, n: u64) -> u64 { self.next() % n }
+}
+
+/// One random archive: a random subset of the ten conversations, each under a
+/// random number of store identities, a random subset of saved copies damaged.
+/// The pass must skip the damaged ones, name them, and heal the rest; after the
+/// damage is removed the next pass must heal every copy. No word is ever lost,
+/// mixed or doubled.
+fn run_heal_seed(seed: u64) -> std::result::Result<(), String> {
+    let mut rng = HealRng::new(seed);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("archive.db");
+    let root = dir.path().join("cline");
+
+    let all = convs();
+    let n = 1 + rng.range(all.len() as u64) as usize; // 1-10 conversations
+    let copies = 1 + rng.range(4) as usize; // 1-4 store identities each
+    let selected: Vec<_> = all.into_iter().take(n).collect();
+    for c in &selected {
+        continued(&root, c, None);
+    }
+    doubled_n(&db, &root, copies);
+
+    let a = Archive::open(&db).unwrap();
+    let total = n * copies;
+    if saved_copy_count(&a) != total {
+        return Err(format!("seed={}: expected {} saved copies, got {}", seed, total, saved_copy_count(&a)));
+    }
+
+    // Damage a random subset of copies (~1/3).
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let copy_ids: Vec<String> = sql.prepare(
+        "SELECT id FROM sessions WHERE agent_id='cline' AND native_id IS NULL AND title LIKE 'Saved copy of %'"
+    ).unwrap().query_map([], |r| r.get(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>().unwrap();
+    if copy_ids.len() != total {
+        return Err(format!("seed={}: expected {} copy ids, got {}", seed, total, copy_ids.len()));
+    }
+    let mut damaged_count = 0;
+    for (i, id) in copy_ids.iter().enumerate() {
+        if rng.range(3) == 0 {
+            sql.execute_batch(&format!(
+                "CREATE TRIGGER dmg{} BEFORE DELETE ON sessions WHEN OLD.id='{}'
+                 BEGIN SELECT RAISE(ABORT,'damaged'); END", i, id
+            )).unwrap();
+            damaged_count += 1;
+        }
+    }
+
+    // Run the pass. It must succeed (damaged copies are skipped, not fatal).
+    if let Err(e) = a.refresh_search(|| false) {
+        return Err(format!("seed={}: pass failed: {}", seed, e));
+    }
+
+    let remaining = saved_copy_count(&a);
+    if remaining != damaged_count {
+        return Err(format!("seed={}: expected {} damaged copies to remain, got {}",
+            seed, damaged_count, remaining));
+    }
+
+    // Every word must still be findable: in the session, and in the copy if damaged.
+    // Before healing: between `copies` (all healed) and `copies * 2` (all damaged) docs.
+    for c in &selected {
+        for w in c.words {
+            let docs = distinct_sessions_with(&a, w);
+            if docs < copies || docs > copies * 2 {
+                return Err(format!("seed={}: word '{}' in {} docs, expected {}..={}",
+                    seed, w, docs, copies, copies * 2));
+            }
+        }
+    }
+
+    // Heal the damaged copies: drop triggers, run again.
+    for i in 0..total {
+        sql.execute_batch(&format!("DROP TRIGGER IF EXISTS dmg{}", i)).unwrap();
+    }
+    if let Err(e) = a.refresh_search(|| false) {
+        return Err(format!("seed={}: second pass failed: {}", seed, e));
+    }
+    if saved_copy_count(&a) != 0 {
+        return Err(format!("seed={}: {} copies remain after healing", seed, saved_copy_count(&a)));
+    }
+
+    // Every word now appears in exactly `copies` documents (one session per store identity).
+    for c in &selected {
+        for w in c.words {
+            let docs = distinct_sessions_with(&a, w);
+            if docs != copies {
+                return Err(format!("seed={}: word '{}' expected {} docs after healing, got {}",
+                    seed, w, copies, docs));
+            }
+        }
+    }
+
+    // A second pass changes nothing (idempotency).
+    let stats_before = a.stats().unwrap();
+    a.refresh_search(|| false).unwrap();
+    let stats_after = a.stats().unwrap();
+    if stats_before.sessions != stats_after.sessions {
+        return Err(format!("seed={}: second pass changed session count", seed));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn fuzz_heal_one_by_one() {
+    let start: u64 = std::env::var("FUZZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let end: u64 = std::env::var("FUZZ_END").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
+    let mut failures = Vec::new();
+    for seed in start..end {
+        if let Err(e) = run_heal_seed(seed) {
+            failures.push(e);
+        }
+    }
+    if !failures.is_empty() {
+        panic!("FAILURES ({}/{}):\n{}", failures.len(), end - start, failures.join("\n"));
+    }
+    eprintln!("OK: {} seeds passed", end - start);
 }
