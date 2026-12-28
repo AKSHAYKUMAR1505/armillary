@@ -216,6 +216,71 @@ describe("FolioView on the contract", () => {
     }
   });
 
+  it("builds the reader of a long session a few times, not once for every page", async () => {
+    const all = conversation(SID, 6000);
+    let pages = 0;
+    shim = installIpcShim(async (command, args) => {
+      if (command === "session_get") return session(SID, "Long session");
+      if (command === "sessions_query") return { items: [], total: 0, limit: 1, offset: 0 };
+      pages += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const offset = Number(args.offset);
+      return { items: all.slice(offset, offset + Number(args.limit)), total: all.length, limit: args.limit, offset };
+    });
+    const built: number[] = [];
+    const observer = new MutationObserver(() => {
+      const blocks = Number(document.querySelector("[data-folio-scroll]")?.getAttribute("data-total-blocks") ?? 0);
+      if (blocks && blocks !== built.at(-1)) built.push(blocks);
+    });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+    try {
+      render(
+        <StandaloneNavigation initialView="search">
+          <Opener id={SID} />
+          <FolioView />
+        </StandaloneNavigation>,
+      );
+      act(() => screen.getByRole("button", { name: /open a/ }).click());
+      await waitFor(() => expect(built.at(-1)).toBe(4000), { timeout: 20_000 });
+    } finally {
+      observer.disconnect();
+    }
+    expect(pages).toBe(30);
+    // The first page is there at once, the last one completes it.
+    expect(built[0]).toBe(134);
+    expect(built.length).toBeLessThan(8);
+    expect(document.body.textContent).not.toContain("Loaded ");
+  }, 30_000);
+
+  it.each([{ seq: 1000 }, { message_id: `${SID}-1000` }])("shows the page with the anchor %o as soon as it is there", async (anchor) => {
+    const all = conversation(SID, 3000);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    shim = installIpcShim(async (command, args) => {
+      if (command === "session_get") return session(SID, "Long session");
+      if (command === "sessions_query") return { items: [], total: 0, limit: 1, offset: 0 };
+      const offset = Number(args.offset);
+      if (offset >= 1000) await held;
+      return { items: all.slice(offset, offset + Number(args.limit)), total: all.length, limit: args.limit, offset };
+    });
+    function Open() {
+      const nav = useNavigation();
+      return <button type="button" onClick={() => nav.openSession(SID, anchor)}>open</button>;
+    }
+    render(
+      <StandaloneNavigation initialView="search">
+        <Open />
+        <FolioView />
+      </StandaloneNavigation>,
+    );
+    act(() => screen.getByRole("button", { name: "open" }).click());
+    // 1,000 is on the fifth page, which is neither the first one nor twice as much as shown before.
+    await waitFor(() => expect(document.querySelector<HTMLElement>(".folio-row[data-current='true']")?.dataset.seq).toBe("1000"));
+    release();
+    await waitFor(() => expect(document.querySelector("[data-folio-scroll]")?.getAttribute("data-total-blocks")).toBe("2000"));
+    expect(document.querySelector<HTMLElement>(".folio-row[data-current='true']")?.dataset.seq).toBe("1000");
+  });
+
   it("warns when a search hit is beyond the reader limit and keeps the partial session readable", async () => {
     const messages = Array.from({ length: 20001 }, (_, i): Message => ({
       id: `${SID}-${i + 1}`, session_id: SID, seq: i + 1, role: "assistant",
