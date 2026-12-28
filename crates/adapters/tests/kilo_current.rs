@@ -98,29 +98,27 @@ fn broken_kilo_part_cannot_replace_a_complete_snapshot() {
 fn interleaved_projection_rows_keep_causal_order() {
     let root = tempfile::tempdir().unwrap();
     let db = database(root.path());
-    // Session ses_a has V1 messages msg_a/msg_b and V2 rows at seq 1,2,5,6
-    // matching them, plus a compaction at seq 3 and a shell at seq 4 that
-    // exist only in session_message.
+    // Session ses_a already has V1 messages msg_a/msg_b from the helper.
+    // Add V2 rows at seq 1,2 matching them, plus compaction at seq 3 and
+    // shell at seq 4 that exist only in session_message, then V1+V2 rows
+    // at seq 5,6. Use fresh IDs to avoid colliding with the helper's rows.
     db.execute_batch(r#"
-        INSERT INTO session_message VALUES ('msg_a','ses_a','user',1,1796126400000,1796126400000,
+        INSERT INTO session_message VALUES ('sm_a','ses_a','user',1,1796126400000,1796126400000,
             '{"time":{"created":1796126400000},"text":"First","files":[],"agents":[]}');
-        INSERT INTO session_message VALUES ('msg_b','ses_a','assistant',2,1796126401000,1796126401000,
+        INSERT INTO session_message VALUES ('sm_b','ses_a','assistant',2,1796126401000,1796126401000,
             '{"time":{"created":1796126401000},"content":[{"type":"text","text":"Second"}]}');
-        INSERT INTO session_message VALUES ('msg_compact','ses_a','compaction',3,1796126402000,1796126402000,
+        INSERT INTO session_message VALUES ('sm_compact','ses_a','compaction',3,1796126402000,1796126402000,
             '{"time":{"created":1796126402000},"reason":"manual","summary":"Summary so far"}');
-        INSERT INTO session_message VALUES ('msg_shell','ses_a','shell',4,1796126403000,1796126403000,
+        INSERT INTO session_message VALUES ('sm_shell','ses_a','shell',4,1796126403000,1796126403000,
             '{"time":{"created":1796126403000,"completed":1796126404000},"callID":"sh_1","command":"pwd","output":"/work"}');
-        INSERT INTO session_message VALUES ('msg_c','ses_a','user',5,1796126405000,1796126405000,
+        INSERT INTO session_message VALUES ('sm_c','ses_a','user',5,1796126405000,1796126405000,
             '{"time":{"created":1796126405000},"text":"Third","files":[],"agents":[]}');
-        INSERT INTO session_message VALUES ('msg_d','ses_a','assistant',6,1796126406000,1796126406000,
+        INSERT INTO session_message VALUES ('sm_d','ses_a','assistant',6,1796126406000,1796126406000,
             '{"time":{"created":1796126406000},"content":[{"type":"text","text":"Fourth"}]}');
-    "#).unwrap();
-    // V1 counterparts for msg_a and msg_b (same IDs, so the merge matches them).
-    db.execute_batch(r#"
-        INSERT INTO message VALUES ('msg_c','ses_a',1796126405000,1796126405000,'{"role":"user"}');
-        INSERT INTO part VALUES ('prt_c','msg_c','ses_a',1796126405000,1796126405000,'{"type":"text","text":"Third"}');
-        INSERT INTO message VALUES ('msg_d','ses_a',1796126406000,1796126406000,'{"role":"assistant"}');
-        INSERT INTO part VALUES ('prt_d','msg_d','ses_a',1796126406000,1796126406000,'{"type":"text","text":"Fourth"}');
+        INSERT INTO message VALUES ('sm_c','ses_a',1796126405000,1796126405000,'{"role":"user"}');
+        INSERT INTO part VALUES ('sp_c','sm_c','ses_a',1796126405000,1796126405000,'{"type":"text","text":"Third"}');
+        INSERT INTO message VALUES ('sm_d','ses_a',1796126406000,1796126406000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('sp_d','sm_d','ses_a',1796126406000,1796126406000,'{"type":"text","text":"Fourth"}');
     "#).unwrap();
     drop(db);
     let agent = get_builtin_adapter("kilo-code").unwrap();
@@ -132,8 +130,8 @@ fn interleaved_projection_rows_keep_causal_order() {
             _ => None,
         }
     }).collect();
-    // Causal order: First, Second, Summary so far, Third, Fourth.
-    // The shell row produces a ToolCall/ToolResult, not a Text block.
+    // The helper's msg_a/msg_b ("Read blue"/"Sky") come first, then our rows.
+    // Causal order for our rows: First, Second, Summary so far, Third, Fourth.
     assert!(texts.contains(&"First"), "First missing: {:?}", texts);
     assert!(texts.contains(&"Second"), "Second missing: {:?}", texts);
     assert!(texts.contains(&"Summary so far"), "Summary missing: {:?}", texts);
