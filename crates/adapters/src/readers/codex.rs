@@ -37,6 +37,11 @@ fn rollout(path: &Path) -> Option<(&str, &str)> {
 
 /// Only a visible fork inherits messages. An attached worker's prefix is
 /// model context. Never use later parent records, even on a subsequent scan.
+/// When several copies of a parent rollout exist, try them in the order Codex
+/// itself searches: sessions before archived_sessions, plain before compressed.
+/// A copy that cannot be read or validate is skipped; if none can be used the
+/// child is read alone so its own messages are never lost, and a later scan
+/// picks the parent up when it becomes readable.
 pub(crate) fn with_history(
     bytes: Vec<u8>,
     files: &[PathBuf],
@@ -65,39 +70,60 @@ pub(crate) fn with_history(
         if !seen.insert(id.to_owned()) || current["ordinal"].as_u64() != Some(end) {
             return Err(invalid());
         }
-        let mut matches = files.iter().filter_map(|file| {
-            let (thread, rollout) = rollout(file)?;
-            (rollout == id && !shadowed("codex-cli", file)).then_some((file, thread))
-        });
-        let (file, thread) = matches.next().ok_or_else(invalid)?;
-        if matches.next().is_some() {
-            return Err(ReaderError::Parse("ambiguous Codex fork history".into()));
-        }
-        let mut parent = boundary.read(file)?.bytes;
-        if file.extension().is_some_and(|e| e == "zst") {
-            parent = decompress(&parent)?;
-        }
-        if offset > parent.len() as u64 || offset == 0 || parent[offset as usize - 1] != b'\n' {
-            return Err(invalid());
-        }
-        parent.truncate(offset as usize);
-        parent.shrink_to_fit();
-        size += parent.len();
-        if size as u64 > MAX_SOURCE_BYTES {
-            return Err(ReaderError::Limit("Codex fork history exceeds the source size limit".into()));
-        }
-        let records = parse_jsonl(&parent[..])?;
-        let first = records.first().ok_or_else(invalid)?;
-        if first["type"] != "session_meta" || first["payload"]["id"] != thread
-            || first["payload"]["history_mode"] != "paginated"
-            || end < records.len() as u64
-            || records.iter().rev().enumerate().any(|(i, row)| {
-                row["ordinal"].as_u64() != end.checked_sub(i as u64 + 1)
+        // Collect every copy of the parent rollout, best first: the sessions
+        // tree before archived_sessions, a plain file before its .zst sibling.
+        let mut candidates: Vec<(&PathBuf, &str)> = files
+            .iter()
+            .filter_map(|file| {
+                let (thread, rollout) = rollout(file)?;
+                (rollout == id && !shadowed("codex-cli", file)).then_some((file, thread))
             })
-        {
-            return Err(invalid());
+            .collect();
+        candidates.sort_by_key(|(file, _)| {
+            let archived = file.to_string_lossy().contains("archived_sessions");
+            let compressed = file.extension().is_some_and(|e| e == "zst");
+            (archived, compressed)
+        });
+        let mut resolved = None;
+        for (file, thread) in &candidates {
+            let Ok(raw) = boundary.read(file) else { continue };
+            let mut parent = raw.bytes;
+            if file.extension().is_some_and(|e| e == "zst") {
+                let Ok(plain) = decompress(&parent) else { continue };
+                parent = plain;
+            }
+            if offset > parent.len() as u64 || offset == 0 || parent[offset as usize - 1] != b'\n' {
+                continue;
+            }
+            parent.truncate(offset as usize);
+            parent.shrink_to_fit();
+            if size + parent.len() > MAX_SOURCE_BYTES as usize {
+                return Err(ReaderError::Limit(
+                    "Codex fork history exceeds the source size limit".into(),
+                ));
+            }
+            let Ok(records) = parse_jsonl(&parent[..]) else { continue };
+            let Some(first) = records.first() else { continue };
+            if first["type"] != "session_meta"
+                || first["payload"]["id"] != *thread
+                || first["payload"]["history_mode"] != "paginated"
+                || end < records.len() as u64
+                || records.iter().rev().enumerate().any(|(i, row)| {
+                    row["ordinal"].as_u64() != end.checked_sub(i as u64 + 1)
+                })
+            {
+                continue;
+            }
+            resolved = Some((parent, first.clone()));
+            break;
         }
-        current = first.clone();
+        let Some((parent, first)) = resolved else {
+            // No copy of the parent can be used right now. Read the child
+            // alone; a later scan retries and repairs when the parent appears.
+            break;
+        };
+        size += parent.len();
+        current = first;
         prefixes.push(parent);
     }
     if prefixes.is_empty() {
@@ -129,13 +155,19 @@ pub(crate) fn project(rows: &mut [Value]) {
         }
     }
     let owner = rows.first().and_then(|r| r.pointer("/payload/id")).cloned();
+    let owner_session = rows.first().and_then(|r| r.pointer("/payload/session_id")).cloned();
     for row in rows {
-        if row["type"] == "token_usage_record" && owner.is_some() && owner.as_ref() == row.pointer("/payload/thread_id") {
-            if let Some(usage) = row.pointer("/payload/thread_token_usage").cloned() {
-                row["type"] = "event_msg".into();
-                row["payload"] = serde_json::json!({"type":"token_count","info":{"total_token_usage":usage}});
+        if row["type"] == "token_usage_record" {
+            let thread_match = owner.is_some() && owner.as_ref() == row.pointer("/payload/thread_id");
+            let session_match = owner_session.is_some()
+                && owner_session.as_ref() == row.pointer("/payload/session_id");
+            if thread_match || session_match {
+                if let Some(usage) = row.pointer("/payload/thread_token_usage").cloned() {
+                    row["type"] = "event_msg".into();
+                    row["payload"] = serde_json::json!({"type":"token_count","info":{"total_token_usage":usage}});
+                }
+                continue;
             }
-            continue;
         }
         if row["type"] != "event_msg" || row["payload"]["type"] != "item_completed" {
             continue;
