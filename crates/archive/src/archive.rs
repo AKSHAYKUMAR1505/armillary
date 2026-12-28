@@ -374,7 +374,10 @@ impl Archive {
         }
         validate_batch(batch)?;
         let dated = with_task_times(tx, batch)?;
-        let batch = dated.as_ref().unwrap_or(batch);
+        // A growing fork child read without its parent is merged with what is stored, see the guard below.
+        let mut merged_batch: Option<ImportBatch> = None;
+        let mut fork_merged: BTreeSet<String> = BTreeSet::new();
+        let mut batch = dated.as_ref().unwrap_or(batch);
         let prior: Option<(String, bool)> = tx
             .one(
                 "SELECT provenance,tombstoned FROM sources WHERE source_key=?1",
@@ -401,18 +404,37 @@ impl Archive {
                     reason: Some("stale".into()),
                 });
             }
-            // A fork child whose frozen boundary does not fit a readable parent copy is read
-            // shortened and says so with a "fork_boundary" diagnostic. That reading must never
-            // replace a longer reading already stored for the same conversation: refuse it,
-            // keep the accepted data, and let a later scan retry when a fitting parent appears.
-            if batch.diagnostics.iter().any(|d| d.code == "fork_boundary")
-                && !holds_accepted(tx, &key, old.generation, &batch.sessions)?
+            // A fork child whose parent copy is cut or gone reads without the inherited prefix, and
+            // says so with a "fork_boundary" diagnostic when a readable copy did not fit. While the
+            // child only grows, that reading must not freeze it out: the stored inherited prefix
+            // stays and the new messages go in after them. A reading that drops or changes the
+            // child's own stored messages is still refused, and so is one that adds nothing, so a
+            // shortened reading never replaces a longer one. The strict check is needed alongside
+            // holds_accepted because that compares words only: equal words said twice can make a
+            // shortened reading look complete.
+            let named = batch.diagnostics.iter().any(|d| d.code == "fork_boundary");
+            let fork_child = keeps_fork_rollouts(&batch.source.adapter_id)
+                && batch.sessions.iter().any(|s| s.session.native_parent_id.is_some());
+            if (named || fork_child)
+                && (!holds_accepted(tx, &key, old.generation, &batch.sessions)?
+                    || !strictly_held(tx, &key, &batch.sessions)?)
             {
-                return Ok(ImportOutcome {
-                    applied: false,
-                    sessions: 0,
-                    reason: Some("shorter_fork_reading".into()),
-                });
+                match merge_growing_fork(tx, &key, batch)? {
+                    ForkMerge::Merged(merged, sessions) => {
+                        fork_merged = sessions;
+                        merged_batch = Some(merged);
+                        batch = merged_batch.as_ref().expect("just set");
+                    }
+                    ForkMerge::Refused(reason) if named => {
+                        return Ok(ImportOutcome {
+                            applied: false,
+                            sessions: 0,
+                            reason: Some(reason.into()),
+                        });
+                    }
+                    // Silent and not merged: the normal rules below decide, as before.
+                    ForkMerge::Refused(_) => {}
+                }
             }
             if same_revision {
                 if p.checkpoint != old.checkpoint || p.file_identity != old.file_identity {
@@ -532,6 +554,8 @@ impl Archive {
                 }
             }
         }
+        // Sessions whose shortened fork reading was merged with what is stored replace their rows.
+        carried_on.extend(fork_merged);
         // Refuse rebased or conflicting event sequences before any write. A
         // message at an already-accepted (session, seq) with a different id
         // cannot be stored; rows a same-generation snapshot replaces are exempt.
@@ -1824,6 +1848,214 @@ fn holds_messages(new: &[Message], old: &[Message]) -> bool {
         let old = Accepted::new(o);
         let role = |n: &Message| n.role == o.role || (o.role == "user" && n.role == "system");
         new.any(|n| role(n) && (n.at.is_some() || o.at.is_none()) && old.is(|o| has_blocks(n, o)))
+    })
+}
+/// Whether every stored row still appears in the reading by the native-id-aware rule, in order.
+fn rows_held(stored: &[Message], new: &[Message]) -> bool {
+    let mut reading = new.iter();
+    stored.iter().all(|row| reading.any(|m| held_row(row, m)))
+}
+/// Whether every stored row of these sessions, from this file, still appears in the reading by the
+/// native-id-aware rule, in order. `holds_accepted` compares words only, so equal words said twice
+/// can make a shortened reading look complete; this check cannot.
+fn strictly_held(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedSession]) -> Result<bool> {
+    for normalized in sessions {
+        let mut stmt = tx.prepare_cached(
+            "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq",
+        )?;
+        let stored: Vec<Message> = decode_rows(&mut stmt, params![&normalized.session.id, key])?;
+        if !rows_held(&stored, &normalized.messages) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+/// The rollout readers that prepend a fork's inherited history, see `keeps_rollouts` in the adapters.
+fn keeps_fork_rollouts(adapter_id: &str) -> bool {
+    matches!(adapter_id, "codex-cli" | "open-interpreter")
+}
+/// What merging a growing fork child's shortened reading with the stored conversation decided.
+enum ForkMerge {
+    /// The batch with each merged session's messages replaced by the stored inherited prefix plus
+    /// the new reading, and the sessions whose stored rows the merged reading replaces.
+    Merged(ImportBatch, BTreeSet<String>),
+    /// The reading must be refused, with the reason the outcome carries.
+    Refused(&'static str),
+}
+enum ForkSession {
+    /// Nothing is stored from this file, or the reading still holds every stored row.
+    Skip,
+    Merged(Vec<Message>),
+    Refused(&'static str),
+}
+/// A fork child read without its parent history lacks the inherited prefix, so `holds_accepted`
+/// fails for it while the parent stays cut or gone. While the child only grows, the archive keeps
+/// what is stored and takes the new messages in after them, instead of refusing the child for ever.
+/// The inherited rows are the ones the parent session still holds. The child's own stored rows must
+/// be the start of the new reading, in order, same message by same message; what comes beyond them
+/// is appended after everything stored. Anything else is refused, so a shortened reading still
+/// never replaces a longer one and a changed own history still loses nothing.
+fn merge_growing_fork(tx: &Transaction<'_>, key: &str, batch: &ImportBatch) -> Result<ForkMerge> {
+    if !matches!(batch.mode, ImportMode::Snapshot) || !keeps_fork_rollouts(&batch.source.adapter_id) {
+        return Ok(ForkMerge::Refused("shorter_fork_reading"));
+    }
+    let mut merged = batch.clone();
+    let mut replaced = BTreeSet::new();
+    for (index, normalized) in batch.sessions.iter().enumerate() {
+        match merge_fork_session(tx, key, &batch.source, normalized)? {
+            ForkSession::Skip => {}
+            ForkSession::Merged(messages) => {
+                merged.sessions[index].messages = messages;
+                replaced.insert(normalized.session.id.clone());
+            }
+            ForkSession::Refused(reason) => return Ok(ForkMerge::Refused(reason)),
+        }
+    }
+    if replaced.is_empty() {
+        return Ok(ForkMerge::Refused("shorter_fork_reading"));
+    }
+    Ok(ForkMerge::Merged(merged, replaced))
+}
+fn merge_fork_session(
+    tx: &Transaction<'_>,
+    key: &str,
+    source: &SourceProvenance,
+    normalized: &NormalizedSession,
+) -> Result<ForkSession> {
+    let id = &normalized.session.id;
+    let mut stmt = tx.prepare_cached(
+        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq",
+    )?;
+    let stored: Vec<Message> = decode_rows(&mut stmt, params![id, key])?;
+    if stored.is_empty() {
+        return Ok(ForkSession::Skip);
+    }
+    // Whether the reading still holds every stored row, by the same rule that decides which stored
+    // row a new message is, so equal words said twice are not taken for one message.
+    if rows_held(&stored, &normalized.messages) {
+        return Ok(ForkSession::Skip);
+    }
+    // Only a file that solely holds the session can merge: another file's rows or a recovered copy
+    // decide by the rules for several files, not by this one.
+    let foreign: bool = tx.one(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND (source_key<>?2 OR restored<>0))",
+        params![id, key],
+        |r| r.get(0),
+    )?;
+    let shared: bool = tx.one(
+        "SELECT EXISTS(SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2)",
+        params![id, key],
+        |r| r.get(0),
+    )?;
+    if foreign || shared {
+        return Ok(ForkSession::Refused("shorter_fork_reading"));
+    }
+    // The inherited rows are the ones the parent session holds. Without a parent to compare with, a
+    // missing row cannot be told from a lost own message, and the reading is refused.
+    let Some(parent) = normalized.session.native_parent_id.as_deref() else {
+        return Ok(ForkSession::Refused("shorter_fork_reading"));
+    };
+    let parent_id: Option<String> = tx
+        .one(
+            "SELECT id FROM sessions WHERE store_id=?1 AND native_id=?2",
+            params![source.store.id, parent],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(parent_id) = parent_id else {
+        return Ok(ForkSession::Refused("shorter_fork_reading"));
+    };
+    if parent_id == *id {
+        // A session that names itself as its parent has no inherited rows to tell apart.
+        return Ok(ForkSession::Refused("shorter_fork_reading"));
+    }
+    let inherited_of = load_messages(tx, &parent_id)?;
+    // The inherited rows must be a prefix of what is stored; an inherited row after an own one
+    // means the rows cannot be told apart, and the reading is refused.
+    let mut split = stored.len();
+    for (index, row) in stored.iter().enumerate() {
+        if !inherited_of.iter().any(|p| same_logical_message(row, p)) {
+            split = index;
+            break;
+        }
+    }
+    if stored[split..].iter().any(|row| inherited_of.iter().any(|p| same_logical_message(row, p))) {
+        return Ok(ForkSession::Refused("fork_own_messages_changed"));
+    }
+    let own = &stored[split..];
+    let new = &normalized.messages;
+    if own.len() > new.len() {
+        return Ok(ForkSession::Refused("fork_own_messages_changed"));
+    }
+    // The own rows must be the start of the new reading, in order, same message by same message.
+    // A message inserted or changed among them breaks the pairwise match and is refused.
+    for (index, row) in own.iter().enumerate() {
+        if !held_row(row, &new[index]) {
+            return Ok(ForkSession::Refused("fork_own_messages_changed"));
+        }
+    }
+    let appended = &new[own.len()..];
+    if appended.is_empty() {
+        // Nothing new comes in; the refusal of a shortened reading stands.
+        return Ok(ForkSession::Refused("shorter_fork_reading"));
+    }
+    let mut messages: Vec<Message> = Vec::with_capacity(stored.len() + appended.len());
+    messages.extend(stored[..split].iter().cloned());
+    for (index, row) in own.iter().enumerate() {
+        // The new reading's words keep the id and the number of the stored row, so the same
+        // logical message stays the same row.
+        let mut message = new[index].clone();
+        message.id = row.id.clone();
+        message.seq = row.seq;
+        messages.push(message);
+    }
+    // New messages go in after everything stored, in the reading's order. Their numbers cannot be
+    // the ones a full reading would give them (the parent prefix records are unknown here), but
+    // the order is what the display follows, and a returning parent replaces the rows wholesale.
+    let mut next = stored.last().map_or(0, |m| m.seq);
+    for message in appended {
+        let mut message = message.clone();
+        next += 1;
+        message.seq = next;
+        message.id =
+            normalized_message_id(id, message.native_id.as_deref(), key, source.generation, message.seq);
+        messages.push(message);
+    }
+    Ok(ForkSession::Merged(messages))
+}
+/// Whether two stored copies name the same logical message, to tell the inherited rows from the
+/// child's own. The id the agent gave decides when both copies have one, so equal words said twice
+/// stay two messages; without one, who wrote the message and what it says decide.
+fn same_logical_message(a: &Message, b: &Message) -> bool {
+    if let (Some(x), Some(y)) = (&a.native_id, &b.native_id) {
+        if x != y {
+            return false;
+        }
+    }
+    let role = |x: &Message, y: &Message| x.role == y.role || (x.role == "user" && y.role == "system");
+    if !role(a, b) && !role(b, a) {
+        return false;
+    }
+    let fits = |old: &Message, new: &Message| {
+        let mut blocks = new.blocks.iter();
+        old.blocks.iter().all(|o| blocks.any(|n| n == o))
+    };
+    Accepted::new(a).is(|a| fits(a, b)) || Accepted::new(b).is(|b| fits(b, a))
+}
+/// Whether a new reading still holds a stored row: the same logical message, with no word lost, as
+/// `holds_messages` compares. The id the agent gave gates the comparison when both readings have
+/// one, so a shifted number or a new id does not make a different message, and equal words said
+/// twice are not taken for one another.
+fn held_row(stored: &Message, new: &Message) -> bool {
+    if let (Some(x), Some(y)) = (&stored.native_id, &new.native_id) {
+        if x != y {
+            return false;
+        }
+    }
+    let role = new.role == stored.role || (stored.role == "user" && new.role == "system");
+    role && (new.at.is_some() || stored.at.is_none()) && Accepted::new(stored).is(|s| {
+        let mut blocks = new.blocks.iter();
+        s.blocks.iter().all(|o| blocks.any(|n| n == o))
     })
 }
 /// Whether every reading of the session says if it is over. In Kimi Code the user archives a session and can bring it
