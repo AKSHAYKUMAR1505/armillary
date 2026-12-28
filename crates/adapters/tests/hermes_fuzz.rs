@@ -51,7 +51,7 @@ fn text(rng: &mut Rng) -> String {
 }
 
 /// Which layout the generated database uses.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Layout {
     /// No tool_call_id, no active, no compacted (oldest).
     Old,
