@@ -50,51 +50,95 @@ fn text(rng: &mut Rng) -> String {
     s
 }
 
+/// Which layout the generated database uses.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    /// No tool_call_id, no active, no compacted (oldest).
+    Old,
+    /// Has tool_call_id, no active, no compacted.
+    Mid,
+    /// Has tool_call_id, active and compacted (current).
+    Current,
+}
+
 /// Build one random database and the list of what each message should become.
-fn build(rng: &mut Rng, with_column: bool) -> (String, Vec<Expected>) {
+fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>) {
     let mut sql = String::new();
     let mut expected = Vec::new();
 
-    let col = if with_column {
-        "tool_call_id TEXT,"
-    } else {
-        ""
-    };
     let _ = write!(
         sql,
-        "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL, ended_at REAL, model TEXT, cwd TEXT, title TEXT, input_tokens INTEGER, output_tokens INTEGER, status TEXT);\
-         CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, {col} tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL);\
-         INSERT INTO sessions VALUES ('s', 1000.0, NULL, 'm', '/w', 't', 0, 0, NULL);"
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL, ended_at REAL, model TEXT, cwd TEXT, title TEXT, input_tokens INTEGER, output_tokens INTEGER, status TEXT);\n"
     );
+    match layout {
+        Layout::Old => {
+            let _ = write!(sql, "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL);\n");
+        }
+        Layout::Mid => {
+            let _ = write!(sql, "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL);\n");
+        }
+        Layout::Current => {
+            let _ = write!(sql, "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0);\n");
+        }
+    }
+    let _ = write!(sql, "INSERT INTO sessions VALUES ('s', 1000.0, NULL, 'm', '/w', 't', 0, 0, NULL);\n");
 
     let message_count = 1 + rng.below(30);
     let mut call_counter = 0u64;
     let mut open_calls: Vec<String> = Vec::new();
+    // Row ids are assigned by AUTOINCREMENT in insertion order. We track the id of each row
+    // so the expected order can follow id even when timestamps go back.
+    let mut row_id = 0i64;
 
-    for i in 0..message_count {
-        let ts = 1000.0 + i as f64;
+    for _i in 0..message_count {
+        row_id += 1;
+        // Timestamps can go back (a rewind gives a later row an earlier time).
+        let ts = if rng.chance(1, 5) {
+            1000.0 + rng.below(5) as f64
+        } else {
+            1000.0 + row_id as f64
+        };
+        // Whether this row is taken back (only in the current layout).
+        let taken_back = layout == Layout::Current && rng.chance(1, 4);
+        let compacted = layout == Layout::Current && !taken_back && rng.chance(1, 8);
+        let active = if taken_back { 0 } else { 1 };
+        let ac_values = if layout == Layout::Current {
+            format!(", {active}, {}", if compacted { 1 } else { 0 })
+        } else {
+            String::new()
+        };
+        let ac_cols = if layout == Layout::Current {
+            ", active, compacted"
+        } else {
+            ""
+        };
+
         let kind = rng.below(10);
         match kind {
             // User text message.
             0..=2 => {
                 let t = text(rng);
                 let esc = t.replace('\'', "''");
-                let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s', 'user', '{esc}', {ts});");
-                if t.is_empty() {
-                    expected.push(Expected::Empty);
-                } else {
-                    expected.push(Expected::Text(t));
+                let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp{ac_cols}) VALUES ('s', 'user', '{esc}', {ts}{ac_values});\n");
+                if !taken_back {
+                    if t.is_empty() {
+                        expected.push(Expected::Empty);
+                    } else {
+                        expected.push(Expected::Text(t));
+                    }
                 }
             }
             // Assistant text message.
             3..=4 => {
                 let t = text(rng);
                 let esc = t.replace('\'', "''");
-                let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s', 'assistant', '{esc}', {ts});");
-                if t.is_empty() {
-                    expected.push(Expected::Empty);
-                } else {
-                    expected.push(Expected::Text(t));
+                let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp{ac_cols}) VALUES ('s', 'assistant', '{esc}', {ts}{ac_values});\n");
+                if !taken_back {
+                    if t.is_empty() {
+                        expected.push(Expected::Empty);
+                    } else {
+                        expected.push(Expected::Text(t));
+                    }
                 }
             }
             // Assistant message with a tool call.
@@ -103,61 +147,76 @@ fn build(rng: &mut Rng, with_column: bool) -> (String, Vec<Expected>) {
                 let call_id = format!("call_{call_counter}");
                 let name = if rng.chance(1, 2) { "read" } else { "bash" };
                 let input = format!("{{\"path\":\"{}\"}}", text(rng));
-                let tc_json = format!("[{{\"id\":\"{call_id}\",\"name\":\"{name}\",\"args\":{input}}}]");
+                // Sometimes use the OpenAI function shape, sometimes the flat shape.
+                let tc_json = if rng.chance(1, 2) {
+                    format!("[{{\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{}\"}}}}]", input.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    format!("[{{\"id\":\"{call_id}\",\"name\":\"{name}\",\"args\":{input}}}]")
+                };
                 let tc_esc = tc_json.replace('\'', "''");
                 let t = text(rng);
                 let esc = t.replace('\'', "''");
-                if with_column {
-                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, timestamp) VALUES ('s', 'assistant', '{esc}', NULL, '{tc_esc}', {ts});");
+                if layout == Layout::Old {
+                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_calls, timestamp{ac_cols}) VALUES ('s', 'assistant', '{esc}', '{tc_esc}', {ts}{ac_values});\n");
                 } else {
-                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_calls, timestamp) VALUES ('s', 'assistant', '{esc}', '{tc_esc}', {ts});");
+                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, timestamp{ac_cols}) VALUES ('s', 'assistant', '{esc}', NULL, '{tc_esc}', {ts}{ac_values});\n");
                 }
-                if !t.is_empty() {
-                    expected.push(Expected::Text(t));
-                }
-                expected.push(Expected::Call(call_id.clone(), name.to_string()));
-                // The call may get its answer later, or never.
-                if rng.chance(3, 4) {
-                    open_calls.push(call_id);
+                if !taken_back {
+                    if !t.is_empty() {
+                        expected.push(Expected::Text(t));
+                    }
+                    expected.push(Expected::Call(call_id.clone(), name.to_string()));
+                    // The call may get its answer later, or never.
+                    if rng.chance(3, 4) {
+                        open_calls.push(call_id);
+                    }
                 }
             }
             // Tool result message.
             7..=8 => {
                 let t = text(rng);
                 let esc = t.replace('\'', "''");
-                if with_column && !open_calls.is_empty() && rng.chance(4, 5) {
+                if layout != Layout::Old && !open_calls.is_empty() && rng.chance(4, 5) {
                     // Answer one of the open calls.
                     let idx = rng.below(open_calls.len() as u64) as usize;
                     let call_id = open_calls.remove(idx);
-                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp) VALUES ('s', 'tool', '{esc}', '{call_id}', {ts});");
-                    expected.push(Expected::Result(call_id, t));
-                } else if with_column && rng.chance(1, 3) {
+                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'tool', '{esc}', '{call_id}', {ts}{ac_values});\n");
+                    if !taken_back {
+                        expected.push(Expected::Result(call_id, t));
+                    }
+                } else if layout != Layout::Old && rng.chance(1, 3) {
                     // A result without a matching call (orphaned).
                     let orphan = format!("orphan_{}", rng.below(1000));
-                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp) VALUES ('s', 'tool', '{esc}', '{orphan}', {ts});");
-                    expected.push(Expected::Result(orphan, t));
+                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'tool', '{esc}', '{orphan}', {ts}{ac_values});\n");
+                    if !taken_back {
+                        expected.push(Expected::Result(orphan, t));
+                    }
                 } else {
                     // A tool message without a call id: stays text.
-                    if with_column {
-                        let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp) VALUES ('s', 'tool', '{esc}', NULL, {ts});");
+                    if layout == Layout::Old {
+                        let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp{ac_cols}) VALUES ('s', 'tool', '{esc}', {ts}{ac_values});\n");
                     } else {
-                        let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s', 'tool', '{esc}', {ts});");
+                        let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'tool', '{esc}', NULL, {ts}{ac_values});\n");
                     }
-                    if t.is_empty() {
-                        expected.push(Expected::Empty);
-                    } else {
-                        expected.push(Expected::Text(t));
+                    if !taken_back {
+                        if t.is_empty() {
+                            expected.push(Expected::Empty);
+                        } else {
+                            expected.push(Expected::Text(t));
+                        }
                     }
                 }
             }
             // Empty message.
             _ => {
-                if with_column {
-                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp) VALUES ('s', 'assistant', '', NULL, {ts});");
+                if layout == Layout::Old {
+                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp{ac_cols}) VALUES ('s', 'assistant', '', {ts}{ac_values});\n");
                 } else {
-                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s', 'assistant', '', {ts});");
+                    let _ = write!(sql, "INSERT INTO messages (session_id, role, content, tool_call_id, timestamp{ac_cols}) VALUES ('s', 'assistant', '', NULL, {ts}{ac_values});\n");
                 }
-                expected.push(Expected::Empty);
+                if !taken_back {
+                    expected.push(Expected::Empty);
+                }
             }
         }
     }
@@ -200,13 +259,17 @@ fn flatten(session: &NormalizedSession) -> Vec<Expected> {
 }
 
 #[test]
-fn two_thousand_seeded_histories_match_the_generators_list() {
-    let mut rng = Rng(0x9E3779B97F4A7C15);
+fn four_thousand_seeded_histories_match_the_generators_list() {
+    let mut rng = Rng(0xDEADBEEFCAFEF00D);
     let mut checked = 0usize;
-    for i in 0..2000 {
-        // Alternate between the current layout (with tool_call_id) and the old one (without).
-        let with_column = i % 2 == 0;
-        let (sql, expected) = build(&mut rng, with_column);
+    for i in 0..4000 {
+        // Cycle through the three layouts.
+        let layout = match i % 3 {
+            0 => Layout::Old,
+            1 => Layout::Mid,
+            _ => Layout::Current,
+        };
+        let (sql, expected) = build(&mut rng, layout);
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("state.db");
         rusqlite::Connection::open(&path)
@@ -220,8 +283,8 @@ fn two_thousand_seeded_histories_match_the_generators_list() {
         .unwrap();
         assert_eq!(sessions.len(), 1, "history {i}: expected one session");
         let got = flatten(&sessions[0]);
-        assert_eq!(got, expected, "history {i} (with_column={with_column})");
+        assert_eq!(got, expected, "history {i} (layout={layout:?})");
         checked += 1;
     }
-    assert_eq!(checked, 2000);
+    assert_eq!(checked, 4000);
 }
