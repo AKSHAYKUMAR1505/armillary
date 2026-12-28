@@ -156,17 +156,17 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                 i += fresh_at.len();
             }
             places = places_of(&live);
-        } else if let Some(id) = rows[i]["id"].as_str() {
+        } else if let Some(id) = rows[i]["id"].as_str().map(str::to_owned) {
             let by = match rows[i]["type"].as_str() {
                 Some("user") => Some(true),
                 Some("gemini") => Some(false),
                 _ => None,
             };
             let said = said(&rows[i]["content"], &rows[i]["toolCalls"]);
-            if let Some(&at) = places.get(id) {
+            if let Some(&at) = places.get(id.as_str()) {
                 live[at].records.push(i);
                 live[at].said = said;
-            } else if let Some(mut turn) = absent.remove(id) {
+            } else if let Some(mut turn) = absent.remove(id.as_str()) {
                 // The message returns after an absence. The writer's loader takes it as a new
                 // insertion at the end, so this row is its row now; the rows it had are superseded
                 // and must not stand beside it as taken back.
@@ -177,11 +177,11 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                 turn.since = i;
                 turn.by = by;
                 turn.said = said;
-                places.insert(id.to_owned(), live.len());
+                places.insert(id.clone(), live.len());
                 live.push(turn);
             } else {
-                places.insert(id.to_owned(), live.len());
-                live.push(Turn { id: id.to_owned(), records: vec![i], since: i, by, said });
+                places.insert(id.clone(), live.len());
+                live.push(Turn { id, records: vec![i], since: i, by, said });
             }
         }
         i += 1;
