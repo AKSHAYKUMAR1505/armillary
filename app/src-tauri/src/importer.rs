@@ -966,10 +966,15 @@ impl Importer {
                             batches = wanted;
                         } else {
                             // What an earlier version read of a file is brought up to date before other files
-                            // are compared with it.
+                            // are compared with it. A rollout that gets a session of its own only now comes first:
+                            // its messages can still be in the session of the thread that started it.
                             batches.sort_by_cached_key(|b| {
                                 let known = self.archive.source_checkpoint(&b.source.key()).ok().flatten();
-                                known.is_none_or(|old| old.adapter_version == b.source.adapter_version)
+                                let has = |s: &NormalizedSession| self.archive.get_session(&s.session.id).ok().flatten().is_some();
+                                (
+                                    !codex || b.sessions.iter().all(has),
+                                    known.is_none_or(|old| old.adapter_version == b.source.adapter_version),
+                                )
                             });
                             let before = counted.len();
                             for session in batches.iter().flat_map(|b| &b.sessions) {

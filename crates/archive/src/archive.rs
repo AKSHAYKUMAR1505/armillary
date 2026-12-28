@@ -520,6 +520,7 @@ impl Archive {
         }
         if !replay && matches!(batch.mode, ImportMode::Snapshot) {
             drop_fork_under_another_id(tx, &key, batch)?;
+            take_out_started_thread(tx, batch)?;
         }
         if !replay {
             tx.run("INSERT INTO sources(source_key,store_id,source_path,provenance,tombstoned) VALUES(?1,?2,?3,?4,0) ON CONFLICT(source_key) DO UPDATE SET provenance=excluded.provenance,tombstoned=0",params![key,batch.source.store.id,batch.source.source_path,serde_json::to_string(&batch.source)?])?;
@@ -1825,6 +1826,68 @@ fn drop_fork_under_another_id(tx: &Transaction<'_>, key: &str, batch: &ImportBat
         if !fewer_tokens && holds_messages(&now.messages, &load_messages(tx, &id)?) {
             drop_session(tx, &id)?;
         }
+    }
+    Ok(())
+}
+/// Up to 0.1.8 a thread that Open Interpreter started was stored under the id of the thread that a session began
+/// with, together with it if no two of their messages had the same number. What was stored there from this very
+/// file goes, if this reading has every message of it at the same place. The file is known by its name, because
+/// it can have been archived or compressed since. The other thread keeps its own messages and tokens.
+fn take_out_started_thread(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<()> {
+    let [now] = &batch.sessions[..] else { return Ok(()) };
+    if batch.source.adapter_id != "open-interpreter" {
+        return Ok(());
+    }
+    let name = batch.source.source_path.rsplit('/').next().unwrap_or_default();
+    let mut held = tx.prepare(
+        "SELECT o.session_id,s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+         WHERE s.store_id=?1 AND o.session_id<>?2 AND substr('/'||s.source_path,-length(?3)-1)='/'||?3",
+    )?;
+    let held: Vec<(String, String)> = held
+        .query_map(params![batch.source.store.id, now.session.id, name.trim_end_matches(".zst")], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let places: HashMap<_, _> = now.messages.iter().map(|m| (m.seq, m)).collect();
+    for (id, file) in held {
+        let file: SourceProvenance = serde_json::from_str(&file)?;
+        let key = file.key();
+        let mut stored = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq")?;
+        let mut stored: Vec<Message> = decode_rows(&mut stored, params![id, key])?;
+        let is_here = |old: &mut Message| {
+            old.session_id.clone_from(&now.session.id);
+            places.get(&old.seq).is_some_and(|m| Accepted::new(old).is(|old| same_message(old, m) || adds_answers(old, m)))
+        };
+        if stored.is_empty() || !stored.iter_mut().all(is_here) {
+            continue;
+        }
+        tx.run("DELETE FROM messages WHERE session_id=?1 AND source_key=?2", params![id, key])?;
+        tx.run("DELETE FROM source_sessions WHERE session_id=?1 AND source_key=?2", params![id, key])?;
+        let left = load_messages(tx, &id)?;
+        let Some(mut other) = stored_session(tx, &id)?.filter(|_| !left.is_empty()) else {
+            drop_session(tx, &id)?;
+            continue;
+        };
+        // That version named a count after the file and the number of the record.
+        let of_file: BTreeSet<_> = (1..=file.checkpoint.records as u32)
+            .map(|n| normalized_usage_id(&id, None, &key, file.generation, n))
+            .collect();
+        other.usage.observations.retain(|o| !of_file.contains(&o.event_id));
+        other.usage = Usage::from_observations(other.usage.observations).map_err(ArchiveError::Invalid)?;
+        if other.provenance.key() == key {
+            // The file that is named after the thread, if there is one.
+            let own: String = tx.one(
+                "SELECT s.provenance FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+                 WHERE o.session_id=?1 ORDER BY instr(s.source_path,?2)=0,s.source_path LIMIT 1",
+                params![id, other.native_id],
+                |r| r.get(0),
+            )?;
+            other.provenance = serde_json::from_str(&own)?;
+            other.started_at = left.iter().filter_map(|m| m.at).min();
+        }
+        if let Some(mut earlier) = EarlierUsage::load(tx, &key, &id)? {
+            earlier.observations.retain(|o| !of_file.contains(&o.event_id));
+            earlier.save(tx, &other.provenance.key(), &id)?;
+        }
+        finish_session(tx, &mut other)?;
     }
     Ok(())
 }

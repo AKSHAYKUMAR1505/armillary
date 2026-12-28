@@ -2000,6 +2000,31 @@ tokens_in_pointer = "/payload/info/last_token_usage/input_tokens"
 tokens_out_pointer = "/payload/info/last_token_usage/output_tokens"
 "#;
 
+/// What version 0.1.0 of the reader put into the archive.
+fn import_as_first_open_interpreter(lab: &Lab) {
+    let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+    let mut adapter = importer::builtin_adapters().into_iter().find(|a| a.id == lab.agent).unwrap();
+    let store = importer::store_identity(&adapter, &lab.home.join(".openinterpreter/sessions"));
+    // No reader knows this name, so the records are taken as they are.
+    adapter.id = "before".into();
+    adapter.history_sources[0].mapping = Some(toml::from_str(FIRST_OPEN_INTERPRETER).unwrap());
+    lab.archive.register_agent(&armillary_model::Agent {
+        id: lab.agent.into(), name: "o".into(), vendor: "v".into(), family: "f".into(), kind: "cli".into(),
+    }).unwrap();
+    let context = orrery_adapters::engine::SourceContext {
+        approved_roots: vec![PathBuf::from(&store.canonical_root)], store, installation_id: None, generation: 1, revision: 1,
+    };
+    for mut batch in AdapterEngine::source_batches(&adapter, &adapter.history_sources[0], &context, &env).unwrap() {
+        batch.source.adapter_id = lab.agent.into();
+        batch.source.adapter_version = "0.1.0-unverified".into();
+        for s in &mut batch.sessions {
+            s.session.agent_id = lab.agent.into();
+            s.session.provenance = batch.source.clone();
+        }
+        lab.archive.import_batch(&batch).unwrap();
+    }
+}
+
 #[test]
 fn current_open_interpreter_threads_come_into_an_existing_archive() {
     let id = |end: &str| format!("12345678-1234-4123-8123-123456789{end}");
@@ -2029,27 +2054,7 @@ fn current_open_interpreter_threads_come_into_an_existing_archive() {
             write(&lab, &format!("{folder}/{}", name("abc")), &thread);
         }
         if !before.is_empty() {
-            let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
-            let mut adapter = importer::builtin_adapters().into_iter().find(|a| a.id == lab.agent).unwrap();
-            let store = importer::store_identity(&adapter, &lab.home.join(".openinterpreter/sessions"));
-            // No reader knows this name, so the records are taken as they are.
-            adapter.id = "before".into();
-            adapter.history_sources[0].mapping = Some(toml::from_str(FIRST_OPEN_INTERPRETER).unwrap());
-            lab.archive.register_agent(&armillary_model::Agent {
-                id: lab.agent.into(), name: "o".into(), vendor: "v".into(), family: "f".into(), kind: "cli".into(),
-            }).unwrap();
-            let context = orrery_adapters::engine::SourceContext {
-                approved_roots: vec![PathBuf::from(&store.canonical_root)], store, installation_id: None, generation: 1, revision: 1,
-            };
-            for mut batch in AdapterEngine::source_batches(&adapter, &adapter.history_sources[0], &context, &env).unwrap() {
-                batch.source.adapter_id = lab.agent.into();
-                batch.source.adapter_version = "0.1.0-unverified".into();
-                for s in &mut batch.sessions {
-                    s.session.agent_id = lab.agent.into();
-                    s.session.provenance = batch.source.clone();
-                }
-                lab.archive.import_batch(&batch).unwrap();
-            }
+            import_as_first_open_interpreter(&lab);
             assert_eq!(lab.sessions().len(), 1, "both were taken for one");
         }
         // The thread was archived meanwhile, and its file compressed.
@@ -2072,5 +2077,108 @@ fn current_open_interpreter_threads_come_into_an_existing_archive() {
         write(&lab, &format!("{folder}/{}", name("abc")), &thread);
         check("opened again");
         check("the last time");
+    }
+}
+
+/// A thread and the one that it started were taken for one session when no two of their messages had the same number.
+#[test]
+fn a_started_open_interpreter_thread_leaves_the_session_of_the_first() {
+    let id = |end: &str| format!("12345678-1234-4123-8123-123456789{end}");
+    let name = |end: &str| format!("rollout-2026-12-01T12-00-00-{}.jsonl", id(end));
+    let line = |second: u32, kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp":format!("2026-12-01T12:00:{second:02}.000Z"),"type":kind,"payload":payload}).to_string()
+    };
+    let header = |end: &str| line(0, "session_meta", serde_json::json!({"session_id":id("abc"),"id":id(end),
+        "timestamp":"2026-12-01T12:00:00.000Z","cwd":format!("/{end}"),"originator":"codex_cli_rs","cli_version":"0.0.71","source":"cli",
+        "model_provider":"openai","base_instructions":null,"history_mode":"legacy"}));
+    let said = |n: u32, kind: &str, text: &str| line(n, "event_msg", serde_json::json!({"type":kind,"message":text}));
+    let used = |n: u32, input: u64| line(n, "event_msg", serde_json::json!({"type":"token_count","info":{
+        "total_token_usage":{"input_tokens":input,"output_tokens":1},"last_token_usage":{"input_tokens":input,"output_tokens":1}}}));
+    let call = line(4, "response_item", serde_json::json!({"type":"function_call","name":"exec_command","arguments":"{}","call_id":"call_a"}));
+    let result = line(5, "response_item", serde_json::json!({"type":"function_call_output","call_id":"call_a","output":"Cerulean"}));
+    let turn = |n: u32| line(n, "turn_context", serde_json::json!({"cwd":"/work","model":"blue-1"}));
+    let first = [header("abc"), said(1, "user_message", "Question"), turn(2), turn(3), call, result, said(6, "agent_message", "Answer"), used(7, 100)];
+    // Its messages are between those of the first one, or all behind them.
+    let between = vec![header("def"), turn(1), said(12, "user_message", "Errand"), said(13, "agent_message", "Finding"), turn(14), used(15, 40)];
+    let behind = [vec![header("def")], (1..8).map(turn).collect(), vec![said(12, "user_message", "Errand"), said(13, "agent_message", "Finding"), used(15, 40)]].concat();
+    let folder = ".openinterpreter/sessions/2026/12/01";
+    let write = |lab: &Lab, path: &str, lines: &[String]| lab.write(path, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+
+    for started in [&between, &behind] {
+        // Before the update both files stayed, or were archived and compressed, or the started one was deleted or went on.
+        for since in ["", "first", "started", "both", "deleted", "went on"] {
+            let lab = Lab::empty("open-interpreter");
+            write(&lab, &format!("{folder}/{}", name("abc")), &first);
+            write(&lab, &format!("{folder}/{}", name("def")), started);
+            import_as_first_open_interpreter(&lab);
+            assert_eq!(lab.sessions(), [(id("abc"), 5, Some(140), Some(2))], "both were taken for one");
+            for (end, moved) in [("abc", ["first", "both"]), ("def", ["started", "both"])] {
+                let file = lab.home.join(folder).join(name(end));
+                if moved.contains(&since) {
+                    let cold = lab.home.join(".openinterpreter/archived_sessions").join(format!("{}.zst", name(end)));
+                    fs::create_dir_all(cold.parent().unwrap()).unwrap();
+                    fs::write(&cold, zstd::encode_all(&fs::read(&file).unwrap()[..], 3).unwrap()).unwrap();
+                    fs::remove_file(&file).unwrap();
+                }
+            }
+            if since == "deleted" {
+                fs::remove_file(lab.home.join(folder).join(name("abc"))).unwrap();
+            }
+            let mut words = vec!["Question", "Answer", "Errand", "Finding"];
+            let mut of_started = 2;
+            if since == "went on" {
+                let more = [&started[..], &[said(20, "agent_message", "Later")]].concat();
+                write(&lab, &format!("{folder}/{}", name("def")), &more);
+                words.push("Later");
+                of_started = 3;
+            }
+            for run in ["first", "second"] {
+                let place = format!("{since}, {run} run, {} lines", started.len());
+                assert_eq!(lab.import(), [""; 0], "{place}");
+                assert_eq!(lab.sessions(), [(id("abc"), if since == "deleted" { 3 } else { 4 }, Some(100), Some(1)),
+                    (id("def"), of_started, Some(40), Some(1))], "{place}");
+                for word in &words {
+                    assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word}, {place}");
+                }
+                for s in lab.archive.sessions_query(&SessionFilter::default()).unwrap().items {
+                    let own = s.native_id.as_deref().unwrap();
+                    assert!(s.provenance.source_path.contains(own), "{place}: {own} from {}", s.provenance.source_path);
+                    assert_eq!(s.turns, 1, "{place}");
+                    // The old session had only the folder that was read last. A file that is there says it again.
+                    if since != "deleted" {
+                        assert_eq!(s.project_root.as_deref(), Some(if own == id("abc") { "/abc" } else { "/def" }), "{place}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the archive has beyond the file of the started thread stays where it is.
+#[test]
+fn a_started_open_interpreter_thread_that_lost_words_takes_nothing_away() {
+    let id = |end: &str| format!("12345678-1234-4123-8123-123456789{end}");
+    let file = |end: &str| format!(".openinterpreter/sessions/2026/12/01/rollout-2026-12-01T12-00-00-{}.jsonl", id(end));
+    let line = |kind: &str, payload: serde_json::Value| {
+        serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":kind,"payload":payload}).to_string()
+    };
+    let write = |lab: &Lab, end: &str, words: &[&str]| {
+        let mut lines = vec![line("session_meta", serde_json::json!({"session_id":id("abc"),"id":id(end),"cwd":"/work"}))];
+        lines.extend(words.iter().map(|w| match *w {
+            "" => line("turn_context", serde_json::json!({"cwd":"/work"})),
+            w => line("event_msg", serde_json::json!({"type":"user_message","message":w})),
+        }));
+        lab.write(&file(end), &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    };
+    let lab = Lab::empty("open-interpreter");
+    write(&lab, "abc", &["Question"]);
+    write(&lab, "def", &["", "Errand", "Finding"]);
+    import_as_first_open_interpreter(&lab);
+    write(&lab, "def", &["", "Errand", "Another"]);
+    for _ in 0..2 {
+        lab.import();
+        for word in ["Question", "Finding", "Another"] {
+            assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word}");
+        }
     }
 }
