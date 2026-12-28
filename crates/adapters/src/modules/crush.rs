@@ -171,13 +171,17 @@ pub fn read_from_snapshot(
                 "NULL"
             };
 
+            // Crush writes created_at with one-second resolution (internal/db/sql/messages.sql:35)
+            // and random UUID message ids (internal/message/message.go:325-327). Upstream breaks
+            // ties by rowid (internal/db/sql/messages.sql:14-20), the insertion order. Using the
+            // random id as the tiebreak can show a later message first.
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC, id ASC",
+                "SELECT id, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC, rowid ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_parts { "parts" } else { "NULL" },
                 if has_model { "model" } else { "NULL" },
                 m_created_col,
-                msg_cols.contains("created_at").then(|| "created_at").unwrap_or("id")
+                msg_cols.contains("created_at").then(|| "created_at").unwrap_or("rowid")
             );
 
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
@@ -297,6 +301,49 @@ pub fn read_from_snapshot(
                                                 .and_then(|v| v.as_str())
                                                 .map(|s| s.to_string());
                                             blocks.push(ContentBlock::Code { code, language });
+                                        }
+                                        // A bang-mode shell command and what it printed.
+                                        "shell_command" => {
+                                            let command = data
+                                                .get("command")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if !command.is_empty() {
+                                                blocks.push(ContentBlock::Code {
+                                                    code: command,
+                                                    language: Some("shell".into()),
+                                                });
+                                            }
+                                            let output = data
+                                                .get("output")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if !output.is_empty() {
+                                                blocks.push(ContentBlock::Text { text: output });
+                                            }
+                                        }
+                                        // A subagent or background job reported back.
+                                        "sub_agent_report" => {
+                                            let label = data
+                                                .get("label")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let output = data
+                                                .get("output")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let text = if label.is_empty() {
+                                                output.to_string()
+                                            } else if output.is_empty() {
+                                                label.to_string()
+                                            } else {
+                                                format!("{label}: {output}")
+                                            };
+                                            if !text.is_empty() {
+                                                blocks.push(ContentBlock::Text { text });
+                                            }
                                         }
                                         _ => {}
                                     }

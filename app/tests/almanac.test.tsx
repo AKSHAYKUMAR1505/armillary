@@ -92,9 +92,9 @@ describe("Almanac view", () => {
         f.querySelector(".obs-figure__value")?.textContent,
       ]);
       expect(labels).toEqual([
-        ["sessions", "5"],
-        ["days", "3"],
-        ["projects", "3"],
+        ["sessions", (5).toLocaleString()],
+        ["days", (3).toLocaleString()],
+        ["projects", (3).toLocaleString()],
       ]);
 
       expect(container.querySelector("[class*='badge']")).toBeNull();

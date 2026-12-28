@@ -11,7 +11,7 @@ import {
   type AgentFamily,
 } from "@orrery/design";
 import {
-  search,
+  searchPage,
   getProjectBasename,
   type SearchResult,
   type SearchFilter,
@@ -21,7 +21,7 @@ import { agents_list, type Agent } from "../../api/agents";
 import { useAccess } from "../../access";
 import { appNow } from "../../api/client";
 import { Snippet } from "./snippet";
-import { useProjectRoots } from "../../api/hooks";
+import { useProjects } from "../../api/hooks";
 import "./Search.css";
 
 export interface SearchProps {
@@ -109,6 +109,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
   const [query, setQuery] = useState<string>(initialQuery);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [hits, setHits] = useState<SearchResult[]>([]);
+  const [newestFirst, setNewestFirst] = useState(false);
   const [searchFailed, setSearchFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [loading, setLoading] = useState<boolean>(false);
@@ -121,6 +122,8 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
   const [selectedProject, setSelectedProject] = useState<string>("");
   const [datePreset, setDatePreset] = useState<DatePreset>("any");
 
+  /** Settles when no search runs. A search waits for it, so of what is typed meanwhile only the last is looked up. */
+  const idle = useRef<Promise<unknown>>(Promise.resolve());
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -184,10 +187,13 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     if (range.from !== undefined) filter.from = range.from;
     if (range.to !== undefined) filter.to = range.to;
 
-    search(query, filter)
-      .then((results) => {
-        if (!active) return;
-        setHits(results);
+    const run = idle.current.then(() => (active ? searchPage(query, filter) : null));
+    idle.current = run.catch(() => {});
+    run
+      .then((page) => {
+        if (!active || !page) return;
+        setHits(page.items);
+        setNewestFirst(page.newest_first ?? false);
         setSettledQuery(query);
         setResultSet((n) => n + 1);
         setSelectedHitIndex(0);
@@ -212,7 +218,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     setRetryCount((count) => count + 1);
   };
 
-  const projectOptions = useProjectRoots();
+  const projectOptions = useProjects();
   const groups = useMemo(() => groupHits(hits), [hits]);
 
   const familyOf = (agentId?: string): AgentFamily => {
@@ -356,7 +362,13 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
             ? "Searching"
             : hasQuery && hits.length > 0
               ? `${plural(hits.length, "hit", "hits")} in ${plural(groups.length, "session", "sessions")}${
-                  hits.length >= HIT_LIMIT ? `. Showing the first ${HIT_LIMIT}` : ""
+                  newestFirst
+                    ? hits.length < HIT_LIMIT
+                      ? ". The newest sessions come first"
+                      : ". Too many matches to rank, so the newest sessions come first"
+                    : hits.length < HIT_LIMIT
+                      ? ""
+                      : `. Showing the first ${HIT_LIMIT}`
                 }`
               : ""}
         </p>

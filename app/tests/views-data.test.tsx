@@ -458,7 +458,7 @@ describe("Almanac data", () => {
   it("loads every session by pages of 200 (never above 200)", async () => {
     archive(many(450));
     render(<Almanac />);
-    await expectSummary("450", "sessions");
+    await expectSummary((450).toLocaleString(), "sessions");
 
     const queries = callsOf("sessions_query").map((a) => a.query as { limit?: number; offset?: number });
     expect(queries.length).toBeGreaterThan(0);
@@ -525,7 +525,7 @@ describe("Almanac data", () => {
   it("offers the 3 project basenames with full roots as values, and filters by the full root", async () => {
     archive(many(450));
     render(<Almanac />);
-    await expectSummary("450", "sessions", SLOW);
+    await expectSummary((450).toLocaleString(), "sessions", SLOW);
 
     await waitFor(() => expect(selectOptions(/^Project$/)).toHaveLength(4), { timeout: SLOW });
     expect(selectOptions(/^Project$/)).toEqual([
@@ -536,7 +536,7 @@ describe("Almanac data", () => {
     ]);
 
     fireEvent.change(screen.getByLabelText(/^Project$/), { target: { value: "/srv/beta" } });
-    await expectSummary("150", "sessions", SLOW);
+    await expectSummary((150).toLocaleString(), "sessions", SLOW);
     const projectQueries = callsOf("sessions_query")
       .map((a) => a.query as { project?: string })
       .filter((q) => q.project !== undefined);
@@ -549,7 +549,7 @@ describe("Almanac data", () => {
   it("builds the status options from the statuses present in the loaded sessions", async () => {
     archive(many(450));
     render(<Almanac />);
-    await expectSummary("450", "sessions");
+    await expectSummary((450).toLocaleString(), "sessions");
     // two statuses: a segmented control, "All" first, then one segment per status present
     const group = await screen.findByRole("radiogroup", { name: "Status" });
     await waitFor(() =>

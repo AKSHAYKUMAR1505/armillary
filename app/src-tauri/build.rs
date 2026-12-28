@@ -16,6 +16,7 @@ const COMMANDS: &[&str] = &[
     // archive: import, query, search
     "import_now",
     "sessions_query",
+    "projects_list",
     "session_get",
     "messages_page",
     "import_diagnostics",

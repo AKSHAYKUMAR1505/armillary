@@ -56,8 +56,18 @@ export const FolioView: React.FC = () => {
         return;
       }
       const opened = session;
+      const anchor = folioTarget?.anchor;
+      let shown = 0;
+      let anchorShown = !anchor;
       const result = await loadSessionMessages(opened.id, {
+        // Every page shown builds the whole reader anew. Show the first page, the one with the anchor, and
+        // then only twice as much each time, so a long session costs a few builds and not one per page.
         onPage: (soFar, total) => {
+          const hasAnchor = !anchorShown && soFar.slice(shown).some((m) =>
+            typeof anchor?.seq === "number" ? m.seq >= anchor.seq : m.id === anchor?.message_id);
+          if (shown > 0 && soFar.length < Math.min(shown * 2, total) && !hasAnchor) return;
+          shown = soFar.length;
+          if (hasAnchor) anchorShown = true;
           if (active) setLoad({ status: "ready", session: opened, messages: soFar, total, finished: soFar.length >= total });
         },
       });
