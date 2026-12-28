@@ -143,14 +143,16 @@ pub fn read_from_snapshot(
             let has_content = msg_cols.contains("content");
             let has_tool_name = msg_cols.contains("tool_name");
             let has_tool_calls = msg_cols.contains("tool_calls");
+            let has_tool_call_id = msg_cols.contains("tool_call_id");
             let has_ts = msg_cols.contains("timestamp");
 
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC, id ASC",
+                "SELECT id, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC, id ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content { "content" } else { "NULL" },
                 if has_tool_name { "tool_name" } else { "NULL" },
                 if has_tool_calls { "tool_calls" } else { "NULL" },
+                if has_tool_call_id { "tool_call_id" } else { "NULL" },
                 if has_ts { "timestamp" } else { "NULL" },
                 if has_ts { "timestamp" } else { "id" }
             );
@@ -162,17 +164,33 @@ pub fn read_from_snapshot(
                     let content: Option<String> = m_row.get(2).ok();
                     let tool_name: Option<String> = m_row.get(3).ok();
                     let tool_calls_raw: Option<String> = m_row.get(4).ok();
-                    let ts: Option<f64> = m_row.get(5).ok();
-                    Ok((id, role, content, tool_name, tool_calls_raw, ts))
+                    let tool_call_id: Option<String> = m_row.get(5).ok();
+                    let ts: Option<f64> = m_row.get(6).ok();
+                    Ok((id, role, content, tool_name, tool_calls_raw, tool_call_id, ts))
                 }) {
                     for m_res in m_rows.flatten() {
-                        let (id, role_opt, content_opt, tool_name_opt, tool_calls_raw, ts_f64) =
+                        let (id, role_opt, content_opt, tool_name_opt, tool_calls_raw, tool_call_id_opt, ts_f64) =
                             m_res;
                         let role = role_opt.unwrap_or_else(|| "user".to_string());
                         let at = ts_f64.and_then(real_to_ms);
                         let mut blocks = Vec::new();
 
-                        if let Some(content) = content_opt {
+                        // A tool answer is its own message with the id of the call. Show it next to the call,
+                        // not as loose text.
+                        let is_tool_result = role == "tool"
+                            && tool_call_id_opt.as_deref().is_some_and(|c| !c.is_empty());
+
+                        if is_tool_result {
+                            let call_id = tool_call_id_opt.unwrap_or_default();
+                            let output = content_opt
+                                .map(Value::String)
+                                .unwrap_or(Value::Null);
+                            blocks.push(ContentBlock::ToolResult {
+                                call_id,
+                                output,
+                                is_error: None,
+                            });
+                        } else if let Some(content) = content_opt {
                             if !content.is_empty() {
                                 blocks.push(ContentBlock::Text { text: content });
                             }
