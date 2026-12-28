@@ -592,7 +592,7 @@ fn read_tables(
                     if v1_time < durable_time
                         || (v1_time == durable_time && v1_msg.id < durable_msg.id)
                     {
-                        merged.push((*v1_msg).clone());
+                        merged.push((**v1_msg).clone());
                         v1_iter.next();
                     } else {
                         break;
@@ -601,7 +601,7 @@ fn read_tables(
                 merged.push(durable_msg.clone());
             }
             for v1_msg in v1_iter {
-                merged.push((*v1_msg).clone());
+                merged.push((**v1_msg).clone());
             }
 
             messages = merged
