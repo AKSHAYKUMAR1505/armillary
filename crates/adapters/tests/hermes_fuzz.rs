@@ -100,11 +100,13 @@ fn build(rng: &mut Rng, layout: Layout) -> (String, Vec<Expected>, Vec<Expected>
 
     for _i in 0..message_count {
         row_id += 1;
-        // Timestamps can go back (a rewind gives a later row an earlier time).
+        // Timestamps can go back (a rewind gives a later row an earlier time), but every row
+        // gets a unique timestamp: two rows with the same role, content and timestamp are copies
+        // of one logical message by their display key, and this generator makes no copies.
         let ts = if rng.chance(1, 5) {
-            1000.0 + rng.below(5) as f64
+            1000.0 + row_id as f64 * 2.0 - 1.0
         } else {
-            1000.0 + row_id as f64
+            1000.0 + row_id as f64 * 2.0
         };
         // Whether this row is taken back (only in the current layout, which has active).
         let taken_back = layout == Layout::Current && rng.chance(1, 4);
