@@ -5,7 +5,7 @@
 
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::get_builtin_adapter;
-use orrery_adapters::model::{ImportBatch, ImportDiagnostic};
+use orrery_adapters::model::{ImportBatch};
 use orrery_archive::{Archive, Agent, SessionFilter};
 use serde_json::json;
 use std::fs;
@@ -177,18 +177,10 @@ fn archive_refuses_a_fork_boundary_batch_that_drops_accepted_messages() {
     let mut before = fork_texts(&archive);
     before.sort();
 
-    // Build the shortened reading the way the reader would produce it when a
-    // readable parent copy no longer fits the boundary: the child alone, under
-    // the new generation the importer would use, carrying the diagnostic.
+    // The parent is deleted. The child is read alone and says so.
     fs::remove_file(&parent_path).unwrap();
-    let mut batch = fork_batch(&batches(root, 1, 2));
-    assert!(batch.diagnostics.is_empty(), "an absent parent stays silent");
-    batch.diagnostics.push(ImportDiagnostic {
-        source_key: batch.source.key(),
-        code: "fork_boundary".into(),
-        message: "Read without the parent history".into(),
-        retryable: true,
-    });
+    let batch = fork_batch(&batches(root, 1, 2));
+    assert!(batch.diagnostics.iter().any(|d| d.code == "fork_boundary"));
 
     let outcome = archive.import_batch(&batch).unwrap();
     assert!(!outcome.applied, "the shortened reading must be refused");

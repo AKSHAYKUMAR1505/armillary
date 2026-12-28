@@ -274,18 +274,17 @@ impl AdapterEngine {
                     bytes.bytes = codex::decompress(&bytes.bytes)?;
                 }
                 if codex::keeps_rollouts(&adapter.id) {
-                    let (joined, boundary_mismatch) = codex::with_history(bytes.bytes, files, boundary)?;
+                    let (joined, shortened) = codex::with_history(bytes.bytes, files, boundary)?;
                     bytes.bytes = joined;
-                    if boundary_mismatch {
-                        // A readable parent copy exists but the child's frozen boundary does not
-                        // fit it. The child's own rows still come in; the shortened reading is
-                        // named once, and a later scan drops the notice when a fitting parent
-                        // appears. The archive refuses this reading where a longer one is stored.
+                    if shortened {
+                        // No parent copy has the part this fork starts from. The child's own rows
+                        // still come in, and a later scan drops the notice when the parent is back.
+                        // The archive needs to know: it must not replace a longer reading with this one.
                         notices.push(ImportDiagnostic {
                             source_key: provenance.key(),
                             code: "fork_boundary".into(),
                             message: format!(
-                                "Read without the parent history: the fork boundary in {relative} does not fit a readable parent rollout"
+                                "Read without the parent history: no parent rollout has the part that {relative} starts from"
                             ),
                             retryable: true,
                         });

@@ -388,7 +388,7 @@ fn parent_missing_child_grows() {
     let pairs = run_scan(&archive, &f.root, f.adapter);
     assert!(
         outcome_for(&pairs, FORK).applied,
-        "a missing parent stays silent, and the grown child must still be taken in"
+        "the grown child of a missing parent must still be taken in"
     );
     assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
     f.grow("And more");
@@ -567,18 +567,7 @@ fn archive_written_by_the_old_reader_line_takes_the_growth() {
 fn a_newer_reader_with_other_words_does_not_double_a_fork_without_own_messages() {
     let mut f = ForkFiles::new("codex-cli", &["Shared", "parent two"]);
     let archive = make_archive("codex-cli");
-    for mut b in scan(&archive, &f.root, f.adapter) {
-        b.source.adapter_version = "1.1.0".into();
-        for s in &mut b.sessions {
-            s.session.provenance.adapter_version = "1.1.0".into();
-            for block in s.messages.iter_mut().flat_map(|m| &mut m.blocks) {
-                if let ContentBlock::Text { text } = block {
-                    *text = format!("old {text}");
-                }
-            }
-        }
-        archive.import_batch(&b).unwrap();
-    }
+    store_as_old_reader(&archive, &f);
     assert_eq!(texts(&archive, FORK), vec!["old Shared", "old parent two"]);
 
     f.grow("First own");
@@ -592,6 +581,160 @@ fn a_newer_reader_with_other_words_does_not_double_a_fork_without_own_messages()
     assert_eq!(texts(&archive, FORK), vec!["Shared", "parent two", "First own"]);
     run_scan(&archive, &f.root, f.adapter);
     assert_eq!(texts(&archive, FORK), vec!["Shared", "parent two", "First own"]);
+}
+
+/// Stores what a scan reads as an older reader with other words wrote it.
+fn store_as_old_reader(archive: &Archive, f: &ForkFiles) {
+    for mut b in scan(archive, &f.root, f.adapter) {
+        b.source.adapter_version = "1.1.0".into();
+        for s in &mut b.sessions {
+            s.session.provenance.adapter_version = "1.1.0".into();
+            for block in s.messages.iter_mut().flat_map(|m| &mut m.blocks) {
+                if let ContentBlock::Text { text } = block {
+                    *text = format!("old {text}");
+                }
+            }
+        }
+        archive.import_batch(&b).unwrap();
+    }
+}
+
+/// The child file gets longer than the first whole reading, but says nothing new.
+#[test]
+fn a_child_that_only_counts_tokens_keeps_the_messages_of_a_missing_parent() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    run_scan(&archive, &f.root, f.adapter);
+    f.set_parent(ParentState::Missing);
+    for _ in 0..20 {
+        f.tokens += 100;
+        f.child_records.push(used(f.ordinal, f.tokens));
+        f.ordinal += 1;
+        f.write_child();
+        run_scan(&archive, &f.root, f.adapter);
+        assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork"]);
+    }
+    f.grow("Fork continues");
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
+}
+
+#[test]
+fn a_copy_that_is_gone_does_not_stop_the_growing_child() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    run_scan(&archive, &f.root, f.adapter);
+    // Codex puts the finished chat away in compressed form, and takes it out again to go on with it.
+    let away = f.root.join("archived_sessions");
+    fs::create_dir_all(&away).unwrap();
+    let packed = away.join(format!("{}.zst", rollout_name(FORK)));
+    fs::write(&packed, zstd::stream::encode_all(&fs::read(&f.child_path).unwrap()[..], 0).unwrap()).unwrap();
+    fs::remove_file(&f.child_path).unwrap();
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork"]);
+    fs::remove_file(&packed).unwrap();
+    f.write_child();
+    run_scan(&archive, &f.root, f.adapter);
+    for state in [ParentState::Cut, ParentState::Missing] {
+        f.set_parent(state);
+        f.grow("Fork continues");
+        run_scan(&archive, &f.root, f.adapter);
+    }
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues", "Fork continues"]);
+}
+
+#[test]
+fn a_parent_that_never_came_in_does_not_stop_the_growing_child() {
+    for own in [&["Only fork"][..], &[]] {
+        let mut f = ForkFiles::new("codex-cli", &["Shared", "parent two"]);
+        for &text in own {
+            f.grow(text);
+        }
+        let archive = make_archive("codex-cli");
+        for b in scan(&archive, &f.root, f.adapter) {
+            if b.sessions.iter().any(|s| s.session.native_id.as_deref() == Some(FORK)) {
+                archive.import_batch(&b).unwrap();
+            }
+        }
+        let mut expected = vec!["Shared", "parent two"];
+        expected.extend(own);
+        assert_eq!(texts(&archive, FORK), expected);
+        f.set_parent(ParentState::Missing);
+        for text in ["Fork continues", "And more"] {
+            f.grow(text);
+            run_scan(&archive, &f.root, f.adapter);
+            expected.push(text);
+            assert_eq!(texts(&archive, FORK), expected);
+        }
+    }
+}
+
+/// The parent of the parent is gone. The reading still starts with what the parent said.
+#[test]
+fn a_fork_of_a_fork_grows_without_the_first_chat() {
+    for own in [&["Only grandchild"][..], &[]] {
+        let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+        f.grow("Only fork");
+        let child = fs::read(&f.child_path).unwrap();
+        let end = f.ordinal;
+        let path = f.dir.join(rollout_name(FORK2));
+        let mut lines = vec![header(FORK2, end, Some(FORK), Some((FORK.into(), end, child.len())))];
+        let mut ordinal = end + 1;
+        let mut say = |text: &str| {
+            lines.push(said(FORK2, ordinal, text));
+            ordinal += 1;
+            fs::write(&path, log(&lines)).unwrap();
+        };
+        let mut expected = vec!["Shared", "Only fork"];
+        say("First");
+        expected.push("First");
+        for &text in own {
+            say(text);
+            expected.push(text);
+        }
+        let archive = make_archive("codex-cli");
+        run_scan(&archive, &f.root, f.adapter);
+        assert_eq!(texts(&archive, FORK2), expected);
+        f.set_parent(ParentState::Missing);
+        for text in ["Goes on", "And on"] {
+            say(text);
+            run_scan(&archive, &f.root, f.adapter);
+            expected.push(text);
+            assert_eq!(texts(&archive, FORK2), expected);
+        }
+    }
+}
+
+#[test]
+fn a_newer_reader_with_other_words_keeps_the_messages_of_a_missing_parent() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    store_as_old_reader(&archive, &f);
+    assert_eq!(texts(&archive, FORK), vec!["old Shared", "old Only fork"]);
+    f.set_parent(ParentState::Missing);
+    f.grow("Fork continues");
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["old Shared", "Only fork", "Fork continues"]);
+}
+
+/// Up to 0.1.8 no inherited message was stored, so there is none to keep.
+#[test]
+fn a_newer_reader_replaces_a_fork_that_was_never_read_whole() {
+    let mut f = ForkFiles::new("codex-cli", &["Shared"]);
+    f.set_parent(ParentState::Missing);
+    f.grow("Only fork");
+    let archive = make_archive("codex-cli");
+    store_as_old_reader(&archive, &f);
+    assert_eq!(texts(&archive, FORK), vec!["old Only fork"]);
+    f.grow("Fork continues");
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Only fork", "Fork continues"]);
+    f.set_parent(ParentState::Readable);
+    run_scan(&archive, &f.root, f.adapter);
+    assert_eq!(texts(&archive, FORK), vec!["Shared", "Only fork", "Fork continues"]);
 }
 
 #[test]

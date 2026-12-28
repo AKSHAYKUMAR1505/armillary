@@ -48,10 +48,10 @@ fn rollout(path: &Path) -> Option<(&str, &str)> {
 /// child is read alone so its own messages are never lost, and a later scan
 /// picks the parent up when it becomes readable.
 ///
-/// The returned flag says that a parent copy was readable but the child's
-/// frozen boundary did not fit it (beyond the end, or not at a line break).
-/// That is not an absent parent: the reading is shortened and the caller says
-/// so with a diagnostic. An absent or unreadable parent stays silent.
+/// The returned flag says that the reading lacks an inherited part: no copy of
+/// a parent rollout is there, can be read, and fits the child's frozen
+/// boundary. The caller says so with a diagnostic, because the archive must
+/// not take a shortened reading for the whole conversation.
 pub(crate) fn with_history(
     bytes: Vec<u8>,
     files: &[PathBuf],
@@ -62,7 +62,7 @@ pub(crate) fn with_history(
     let mut prefixes = Vec::new();
     let mut seen = HashSet::new();
     let mut size = bytes.len();
-    let mut boundary_mismatch = false;
+    let mut shortened = false;
     let invalid = || ReaderError::Parse("invalid or missing Codex fork history".into());
     while let Some(base) = current.pointer("/payload/history_base").filter(|b| !b.is_null()) {
         if current["type"] != "session_meta" || current["payload"]["history_mode"] != "paginated" {
@@ -98,7 +98,6 @@ pub(crate) fn with_history(
             (archived, compressed)
         });
         let mut resolved = None;
-        let mut mismatch_here = false;
         for (file, thread) in &candidates {
             let Ok(raw) = boundary.read(file) else { continue };
             let mut parent = raw.bytes;
@@ -107,11 +106,6 @@ pub(crate) fn with_history(
                 parent = plain;
             }
             if offset > parent.len() as u64 || offset == 0 || parent[offset as usize - 1] != b'\n' {
-                // A readable parent whose frozen boundary does not fit it is
-                // not the same as an absent parent. A zero offset is a
-                // degenerate empty boundary and stays silent.
-                mismatch_here |= offset > parent.len() as u64
-                    || (offset > 0 && parent[offset as usize - 1] != b'\n');
                 continue;
             }
             parent.truncate(offset as usize);
@@ -139,9 +133,7 @@ pub(crate) fn with_history(
         let Some((parent, first)) = resolved else {
             // No copy of the parent can be used right now. Read the child
             // alone; a later scan retries and repairs when the parent appears.
-            // When a readable copy existed but the boundary did not fit it,
-            // say so: the reading is shortened, not clean.
-            boundary_mismatch |= mismatch_here;
+            shortened = true;
             break;
         };
         size += parent.len();
@@ -149,7 +141,7 @@ pub(crate) fn with_history(
         prefixes.push(parent);
     }
     if prefixes.is_empty() {
-        return Ok((bytes, boundary_mismatch));
+        return Ok((bytes, shortened));
     }
     // The child's metadata must still be the first header, as for copied forks.
     let mut joined = Vec::with_capacity(size);
@@ -158,7 +150,7 @@ pub(crate) fn with_history(
         joined.extend_from_slice(prefix);
     }
     joined.extend_from_slice(&bytes[header.len()..]);
-    Ok((joined, boundary_mismatch))
+    Ok((joined, shortened))
 }
 
 /// Paginated history also stores completed turn items. Prefer the original

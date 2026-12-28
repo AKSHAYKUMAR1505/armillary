@@ -240,7 +240,7 @@ fn missing_parent_reads_child_alone_without_losing_its_messages() {
 /// SWE review Must 1: a readable parent exists but the child's frozen boundary
 /// does not fit it (beyond the end, or not at a line break). The child's own
 /// rows still come in as a complete batch, but the shortened reading is named
-/// with one diagnostic; an absent parent stays silent.
+/// with one diagnostic, as with an absent parent.
 #[test]
 fn codex_fork_boundary_that_does_not_fit_is_reported() {
     use serde_json::json;
@@ -298,7 +298,7 @@ fn codex_fork_boundary_that_does_not_fit_is_reported() {
         batch.diagnostics
     );
 
-    // An absent parent stays as it is now: read alone, nothing said.
+    // An absent parent: read alone too, and named too.
     fs::remove_file(&parent_path).unwrap();
     fs::write(&child_path, child_file(prefix.len())).unwrap();
     let batches = read(temp.path());
@@ -306,8 +306,8 @@ fn codex_fork_boundary_that_does_not_fit_is_reported() {
     assert_eq!(batch.read_status, ReadStatus::Complete);
     assert_eq!(batch.sessions[0].messages.len(), 1);
     assert!(
-        batch.diagnostics.is_empty(),
-        "an absent parent stays silent: {:?}",
+        batch.diagnostics.iter().any(|d| d.code == "fork_boundary"),
+        "a reading without its absent parent must be said: {:?}",
         batch.diagnostics
     );
 }
