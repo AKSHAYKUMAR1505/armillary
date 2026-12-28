@@ -29,13 +29,14 @@ struct Said {
 }
 
 /// Names the parent of a subagent's chat, and tells which records were taken back.
-pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
+pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
     name_parent(rows, path);
     let mut gone = vec![false; rows.len()];
     let mut live: Vec<Turn> = Vec::new();
     let mut places = HashMap::new();
     let mut last_patch = 0;
-    for i in 0..rows.len() {
+    let mut i = 0;
+    while i < rows.len() {
         if let Some(id) = rows[i]["$rewindTo"].as_str() {
             if let Some(&at) = places.get(id) {
                 live.drain(at..).flat_map(|t| t.records).for_each(|r| gone[r] = true);
@@ -47,6 +48,33 @@ pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
                 places = places_of(&live);
             }
             last_patch = i;
+        } else if rows[i]["$set"]["messages"].is_array() {
+            // A legacy full-history checkpoint (chatRecordingTypes.ts marks $set.messages deprecated).
+            // The writer clears the message list and rebuilds it from the checkpoint
+            // (chatRecordingService.ts, "Checkpoint: clear and rebuild"), so a turn it does not
+            // restate leaves the conversation; we keep it apart as taken back, like a rewind.
+            let messages = rows[i]["$set"].as_object_mut().and_then(|set| set.remove("messages"));
+            let Some(Value::Array(messages)) = messages else {
+                i += 1;
+                continue;
+            };
+            let restated: HashSet<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
+            let mut kept = Vec::with_capacity(live.len());
+            for turn in live.drain(..) {
+                if restated.contains(turn.id.as_str()) {
+                    kept.push(turn);
+                } else {
+                    turn.records.iter().for_each(|r| gone[*r] = true);
+                }
+            }
+            live = kept;
+            places = places_of(&live);
+            // The checkpoint's messages are records of their own (the writer appends them as
+            // MessageRecords too); read them where the checkpoint stands, as the rows that follow.
+            for (n, m) in messages.into_iter().filter(|m| m["id"].is_string()).enumerate() {
+                rows.insert(i + 1 + n, m);
+                gone.insert(i + 1 + n, false);
+            }
         } else if let Some(id) = rows[i]["id"].as_str() {
             let by = match rows[i]["type"].as_str() {
                 Some("user") => Some(true),
@@ -62,6 +90,7 @@ pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
                 live.push(Turn { id: id.to_owned(), records: vec![i], since: i, by, said });
             }
         }
+        i += 1;
     }
     gone
 }
