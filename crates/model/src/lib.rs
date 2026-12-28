@@ -361,10 +361,15 @@ pub enum ContentBlock {
 pub fn drop_inline_data(content: &mut Value) -> bool {
     let mut dropped = false;
     for part in content.as_array_mut().into_iter().flatten() {
-        if !matches!(part.get("type").and_then(Value::as_str), Some("image" | "document")) {
+        if !matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("image" | "document")
+        ) {
             continue;
         }
-        let Some(source) = part.get_mut("source").and_then(Value::as_object_mut) else { continue };
+        let Some(source) = part.get_mut("source").and_then(Value::as_object_mut) else {
+            continue;
+        };
         match source.get("type").and_then(Value::as_str) {
             Some("base64") => dropped |= source.remove("data").is_some(),
             Some("content") => dropped |= source.get_mut("content").is_some_and(drop_inline_data),
@@ -436,9 +441,9 @@ fn tool_result_text(output: &Value) -> String {
 
 /// The words of a list of content parts as Cline writes it, or None when the list is empty or any
 /// element is not one, so the caller keeps the raw text. A text part is exactly an object with
-/// "type" "text" and a string "text", taken straight from the parsed string; an image part gives
-/// no words. Anything else, including a text part carrying another key, is not the shape the
-/// migration writes and keeps its raw text, so no word is found less than before.
+/// "type" "text" and a string "text", taken straight from the parsed string. An image part is
+/// exactly an object with "type" "image" and a base64 "source", and gives no words. Anything else,
+/// such as a part with a title or a url, keeps its raw text, so no word is found less than before.
 fn content_parts_text(parts: &[Value]) -> Option<String> {
     if parts.is_empty() {
         return None;
@@ -450,7 +455,15 @@ fn content_parts_text(parts: &[Value]) -> Option<String> {
             Some("text") if object.len() == 2 => {
                 texts.push(object.get("text").and_then(Value::as_str)?);
             }
-            Some("image") => {}
+            Some("image") if object.len() == 2 => {
+                let source = object.get("source").and_then(Value::as_object)?;
+                let known = |k: &String| matches!(k.as_str(), "type" | "media_type" | "data");
+                if source.get("type").and_then(Value::as_str) != Some("base64")
+                    || !source.keys().all(known)
+                {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
@@ -528,7 +541,9 @@ impl Session {
     /// For agents that scan an entire directory, prefer the usual transcript
     /// location over a backup. Cline can continue an extension task in sessions.
     pub fn transcript_priority(&self) -> u8 {
-        let Some(id) = self.native_id.as_deref() else { return 0 };
+        let Some(id) = self.native_id.as_deref() else {
+            return 0;
+        };
         let path = &self.provenance.source_path;
         // macOS opens a folder by any letter case, and a copied one can come back with another.
         let mut parts = path.split('/').enumerate().map(|(at, part)| match at {
@@ -543,9 +558,16 @@ impl Session {
         match (self.provenance.adapter_id.as_str(), first, second, third) {
             ("cline", Some("sessions"), Some(folder), Some(_)) if folder == id => 2,
             ("cline" | "roo-code" | "kilo-code", Some("tasks"), Some(folder), Some(_))
-                if folder == id => 1,
-            ("continue", Some("sessions"), Some(file), None) | ("continue", Some(file), None, None)
-                if file.strip_suffix(".json") == Some(id) => 1,
+                if folder == id =>
+            {
+                1
+            }
+            ("continue", Some("sessions"), Some(file), None)
+            | ("continue", Some(file), None, None)
+                if file.strip_suffix(".json") == Some(id) =>
+            {
+                1
+            }
             _ => 0,
         }
     }
@@ -587,8 +609,14 @@ pub fn cline_shared_words(task: &[Message], session: &[Message]) -> (Vec<(usize,
     fn units(messages: &[Message]) -> impl Iterator<Item = (usize, &str, &ContentBlock)> {
         messages.iter().enumerate().flat_map(|(at, m)| {
             // Both readers join the text ahead of tool blocks. Cline writes the results first.
-            let tools = m.blocks.iter().filter(|b| !matches!(b, ContentBlock::Text { .. }));
-            let text = m.blocks.iter().filter(|b| matches!(b, ContentBlock::Text { .. }));
+            let tools = m
+                .blocks
+                .iter()
+                .filter(|b| !matches!(b, ContentBlock::Text { .. }));
+            let text = m
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Text { .. }));
             tools.chain(text).map(move |b| (at, m.role.as_str(), b))
         })
     }
@@ -596,22 +624,29 @@ pub fn cline_shared_words(task: &[Message], session: &[Message]) -> (Vec<(usize,
     let mut right = units(session);
     let mut shared = Vec::new();
     while let Some((from, role, a)) = left.next() {
-        let Some((to, other_role, b)) = right.next() else { return (shared, false) };
+        let Some((to, other_role, b)) = right.next() else {
+            return (shared, false);
+        };
         if role != other_role {
             return (shared, false);
         }
         if !blocks_same_words(a, b) {
             // Only the last text can grow. A stopped task can also have the warning
             // joined to its last user text, with exactly one newline between them.
-            let suffix = left.peek().is_none() && match (a, b) {
-                (ContentBlock::Text { text: start }, ContentBlock::Text { text }) => match role {
-                    "assistant" => task[from].blocks.len() == 1 && text.starts_with(start),
-                    "user" => text.strip_suffix(LEGACY_RESUME_WARNING)
-                        .and_then(|rest| rest.strip_suffix('\n')) == Some(start.as_str()),
+            let suffix = left.peek().is_none()
+                && match (a, b) {
+                    (ContentBlock::Text { text: start }, ContentBlock::Text { text }) => match role
+                    {
+                        "assistant" => task[from].blocks.len() == 1 && text.starts_with(start),
+                        "user" => {
+                            text.strip_suffix(LEGACY_RESUME_WARNING)
+                                .and_then(|rest| rest.strip_suffix('\n'))
+                                == Some(start.as_str())
+                        }
+                        _ => false,
+                    },
                     _ => false,
-                },
-                _ => false,
-            };
+                };
             if !suffix {
                 return (shared, false);
             }
@@ -627,8 +662,16 @@ pub fn cline_shared_words(task: &[Message], session: &[Message]) -> (Vec<(usize,
 fn blocks_same_words(a: &ContentBlock, b: &ContentBlock) -> bool {
     match (a, b) {
         (
-            ContentBlock::ToolResult { call_id: c1, output: o1, is_error: e1 },
-            ContentBlock::ToolResult { call_id: c2, output: o2, is_error: e2 },
+            ContentBlock::ToolResult {
+                call_id: c1,
+                output: o1,
+                is_error: e1,
+            },
+            ContentBlock::ToolResult {
+                call_id: c2,
+                output: o2,
+                is_error: e2,
+            },
         ) => c1 == c2 && e1 == e2 && result_output_same_words(o1, o2),
         _ => a == b,
     }
@@ -636,7 +679,9 @@ fn blocks_same_words(a: &ContentBlock, b: &ContentBlock) -> bool {
 
 fn result_output_same_words(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Array(_), Value::String(text)) => serde_json::from_str::<Value>(text).ok().as_ref() == Some(a),
+        (Value::Array(_), Value::String(text)) => {
+            serde_json::from_str::<Value>(text).ok().as_ref() == Some(a)
+        }
         _ => a == b,
     }
 }
