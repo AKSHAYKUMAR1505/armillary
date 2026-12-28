@@ -26,7 +26,7 @@ const IMPORTING: &str = "PRAGMA cache_size=-32768; PRAGMA synchronous=FULL; PRAG
     PRAGMA journal_size_limit=-1";
 const USUAL: &str = "PRAGMA wal_autocheckpoint=1000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2000";
 /// With less free space than this the log must not take what the archive needs to grow.
-const FREE_SPACE: u64 = 1 << 30;
+pub(super) const FREE_SPACE: u64 = 1 << 30;
 
 /// Includes time waiting for the archive connection, not just time inside SQLite.
 #[must_use]
@@ -216,7 +216,7 @@ struct Page {
 }
 
 /// What the disk of the archive has left, if the system says so.
-fn free_space(db: &Connection) -> Option<u64> {
+pub(super) fn free_space(db: &Connection) -> Option<u64> {
     #[cfg(unix)]
     if let Some(path) = db.path().filter(|p| !p.is_empty()) {
         let path = std::ffi::CString::new(path).ok()?;

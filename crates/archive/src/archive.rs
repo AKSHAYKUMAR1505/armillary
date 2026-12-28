@@ -230,6 +230,14 @@ impl Archive {
             }
             tx.commit()?;
         }
+        // The list of sessions, and the first and last time of each, without reading records and messages. Made once
+        // for an older archive. Released versions keep both up to date too. If the disk is nearly full or another
+        // copy of the app writes, a later start tries again: without them the list is only slower.
+        if !conn.query_row(schema::HAS_LIST_INDEXES, [], |r| r.get::<_, bool>(0))?
+            && search_refresh::free_space(&conn).is_none_or(|free| free > search_refresh::FREE_SPACE)
+        {
+            let _ = conn.execute_batch(schema::LIST_INDEXES);
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             imports: AtomicUsize::new(0),
@@ -1049,8 +1057,9 @@ impl Archive {
             params![f.agent, f.project, f.from, f.to, f.status, f.model],
             |r| r.get::<_, i64>(0),
         )? as u64;
+        // Pick the rows first. A record holds the usage of every message, so sorting whole records is slow.
         let mut s = conn.prepare(&format!(
-            "SELECT payload FROM sessions {WHERE} ORDER BY started_at DESC,id LIMIT ?7 OFFSET ?8"
+            "SELECT payload FROM sessions WHERE id IN (SELECT id FROM sessions {WHERE} ORDER BY started_at DESC,id LIMIT ?7 OFFSET ?8) ORDER BY started_at DESC,id"
         ))?;
         Ok(Page {
             items: decode_rows(

@@ -233,3 +233,11 @@ JOIN sessions session ON session.id=o.session_id
 WHERE s.tombstoned=0
   AND s.source_path<>json_extract(session.payload,'$.provenance.source_path');
 "#;
+
+pub const HAS_LIST_INDEXES: &str =
+    "SELECT count(*)=2 FROM sqlite_master WHERE type='index' AND name IN ('idx_sessions_list','idx_messages_time')";
+/// The first holds every column that the list filters and sorts by, so that only the records of one page are read.
+pub const LIST_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions(started_at DESC,id,agent_id,project_root,status,model);
+CREATE INDEX IF NOT EXISTS idx_messages_time ON messages(session_id,at);
+";
