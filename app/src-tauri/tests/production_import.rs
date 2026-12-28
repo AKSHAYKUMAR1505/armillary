@@ -1881,6 +1881,77 @@ fn an_unreadable_copy_is_tried_once_per_import_until_it_can_restore() {
     assert_eq!(lab.archive.stats().unwrap().messages, 2);
 }
 
+/// Tool outputs of Continue came with version 1.1.0 of its reader. An archive from before takes them, also
+/// when a backup of the session lies next to it, and no message is kept twice.
+#[test]
+fn current_continue_tool_outputs_come_into_an_existing_archive() {
+    let id = "12345678-1234-4123-8123-123456789abc";
+    let ask = serde_json::json!({"message":{"role":"user","content":"Question"},"contextItems":[]});
+    let call = serde_json::json!({"id":"call_a","type":"function","function":{"name":"Read","arguments":"{\"filepath\":\"blue.txt\"}"}});
+    let state = serde_json::json!({"toolCallId":"call_a","toolCall":call,"status":"done","parsedArgs":{"filepath":"blue.txt"},
+        "output":[{"content":"Cerulean","name":"Tool Result","description":"Tool execution result"}]});
+    let used = serde_json::json!({"message":{"role":"assistant","content":"","toolCalls":[call]},"contextItems":[],"toolCallStates":[state]});
+    let answer = serde_json::json!({"message":{"role":"assistant","content":"Answer"},"contextItems":[]});
+    let session = |history: &[&serde_json::Value]| serde_json::json!({"sessionId":id,"title":"Blue","workspaceDirectory":"/work","history":history});
+    let whole = session(&[&ask, &used, &answer]);
+    let part = session(&[&ask, &used]);
+    // Saved while the tool was at work.
+    let mut early = session(&[&ask, &used]);
+    early["history"][1]["toolCallStates"][0].as_object_mut().unwrap().remove("output");
+    // The files of the session, by name: those the version before read, whether they are gone since, and those
+    // that came.
+    for (first, gone, second) in [
+        (vec![("a", &whole)], false, vec![]),
+        (vec![("a", &whole), ("b", &whole)], false, vec![]),
+        (vec![("a", &whole), ("b", &part)], false, vec![]),
+        (vec![("a", &part), ("b", &whole)], false, vec![]),
+        (vec![("b", &whole)], false, vec![("a", &part)]),
+        (vec![("b", &whole)], false, vec![("a", &early)]),
+        (vec![("b", &whole)], false, vec![("a", &whole)]),
+        (vec![("b", &part)], false, vec![("a", &whole)]),
+        (vec![("b", &part)], true, vec![("a", &whole)]),
+        (vec![("b", &part)], true, vec![("b", &whole)]),
+        (vec![("a", &early)], false, vec![("a", &whole), ("b", &early)]),
+    ] {
+        let case = format!("{first:?} {gone} {second:?}");
+        let lab = Lab::empty("continue");
+        let write = |files: &[(&str, &serde_json::Value)]| for (name, session) in files {
+            lab.write(&format!(".continue/sessions/{name}.json"), &[&session.to_string()]);
+        };
+        write(&first);
+        // What the version before read: the same without the list of outputs.
+        let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+        let targets = discover_targets(&env, &SystemFileSystem);
+        let mut adapter = targets.into_iter().find(|t| t.adapter.id == "continue").unwrap().adapter;
+        adapter.adapter_version = "1.0.0".into();
+        lab.archive.register_agent(&armillary_model::Agent {
+            id: "continue".into(), name: "Continue".into(), vendor: "v".into(), family: "f".into(), kind: "cli".into(),
+        }).unwrap();
+        let store = importer::store_identity(&adapter, &lab.home.join(".continue/sessions"));
+        let context = orrery_adapters::engine::SourceContext {
+            approved_roots: vec![PathBuf::from(&store.canonical_root)], store, installation_id: None, generation: 1, revision: 1,
+        };
+        for mut batch in AdapterEngine::source_batches(&adapter, &adapter.history_sources[0], &context, &env).unwrap() {
+            for m in batch.sessions.iter_mut().flat_map(|s| &mut s.messages) {
+                m.blocks.retain(|b| !matches!(b, armillary_model::ContentBlock::ToolResult { .. }));
+            }
+            lab.archive.import_batch(&batch).unwrap();
+        }
+        assert!(lab.archive.search("Cerulean", &Default::default()).unwrap().is_empty());
+        if gone {
+            fs::rename(lab.home.join(".continue/sessions"), lab.home.join("gone")).unwrap();
+        }
+        write(&second);
+        for run in 1..=2 {
+            assert_eq!(lab.import(), [""; 0], "{case}, run {run}");
+            assert_eq!(lab.sessions().len(), 1, "{case}, run {run}");
+            for word in ["Question", "Cerulean", "Answer"] {
+                assert_eq!(lab.archive.search(word, &Default::default()).unwrap().len(), 1, "{word} in {case}, run {run}");
+            }
+        }
+    }
+}
+
 #[test]
 fn current_codex_archive_compress_and_resume_keep_one_history() {
     let lab = Lab::empty("codex-cli");
