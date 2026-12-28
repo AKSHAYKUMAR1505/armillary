@@ -1,5 +1,5 @@
-//! Repair the text of individual hits without replacing other hits or
-//! holding a writer while reading and decoding messages.
+//! Repair saved Cline copies one conversation at a time. Then refresh individual
+//! search hits without holding a writer while reading and decoding their messages.
 use super::{index_text, stored_session, writing, Archive, HAS_SEARCH_VERSION, SEARCH_TEXT_VERSION};
 use crate::{ArchiveError, ContentBlock, Message, Result};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
@@ -26,7 +26,7 @@ const IMPORTING: &str = "PRAGMA cache_size=-32768; PRAGMA synchronous=FULL; PRAG
     PRAGMA journal_size_limit=-1";
 const USUAL: &str = "PRAGMA wal_autocheckpoint=1000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2000";
 /// With less free space than this the log must not take what the archive needs to grow.
-const FREE_SPACE: u64 = 1 << 30;
+pub(super) const FREE_SPACE: u64 = 1 << 30;
 
 /// Includes time waiting for the archive connection, not just time inside SQLite.
 #[must_use]
@@ -103,7 +103,7 @@ impl Archive {
 
     fn refresh_step(
         &self,
-        worker: &mut Option<Connection>,
+        worker: &mut Option<(Connection, Vec<String>)>,
         cache: &mut MessageCache,
         after: i64,
         stopped: &mut impl FnMut() -> bool,
@@ -111,7 +111,7 @@ impl Archive {
         if self.imports.load(Ordering::SeqCst) != 0 {
             return Ok(Step::Retry);
         }
-        let Some(db) = worker else {
+        let Some((db, copies)) = worker else {
             let path = match self.conn.try_lock() {
                 Ok(guard) => guard.path().map(str::to_owned),
                 Err(TryLockError::WouldBlock) => return Ok(Step::Retry),
@@ -134,9 +134,33 @@ impl Archive {
                 }
                 tx.commit()?;
             }
-            *worker = Some(db);
+            // Old versions saved a second document for some continued Cline tasks. Their files
+            // need never change again, or even exist. Look for them off the launch and import paths.
+            db.pragma_update(None, "foreign_keys", true)?;
+            let copies = db.prepare(
+                "SELECT id FROM sessions WHERE agent_id='cline' AND native_id IS NULL AND title LIKE 'Saved copy of %'",
+            )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+            *worker = Some((db, copies));
             return Ok(Step::Next(after));
         };
+        // One transaction per candidate. Recheck under the writer lock and keep the id on
+        // a busy retry. A stop or an import can intervene between any two conversations.
+        if let Some(id) = copies.last() {
+            let tx = writing(db)?;
+            let joined = stored_session(&tx, id).and_then(|copy| match copy {
+                Some(copy) if copy.id == *id => super::join_saved_copy(&tx, &copy),
+                _ => Ok(false),
+            });
+            match joined {
+                Ok(true) => tx.commit()?,
+                Err(ArchiveError::Sqlite(e)) if !only_one_record(&e) => return Err(e.into()),
+                // An unreadable, damaged or uncertain copy stays, and the next start tries it again. Dropping the
+                // transaction rolls it back. The others go on.
+                _ => {}
+            }
+            copies.pop();
+            return Ok(Step::Next(after));
+        }
         let version = data_version(db)?;
         let page = prepare_page(db, after, version, cache, stopped)?;
         if page.last == after || stopped() {
@@ -161,7 +185,7 @@ struct Page {
 }
 
 /// What the disk of the archive has left, if the system says so.
-fn free_space(db: &Connection) -> Option<u64> {
+pub(super) fn free_space(db: &Connection) -> Option<u64> {
     #[cfg(unix)]
     if let Some(path) = db.path().filter(|p| !p.is_empty()) {
         let path = std::ffi::CString::new(path).ok()?;
@@ -182,6 +206,15 @@ fn has_space(free: Option<u64>) -> bool {
 /// The size of the log's file. It can be a long one with few pages in it, when the log has just started again.
 fn log_bytes(db: &Connection) -> u64 {
     db.path().and_then(|path| std::fs::metadata(format!("{path}-wal")).ok()).map_or(0, |file| file.len())
+}
+
+/// Whether an error can come from the rows of one copy. Any other one, such as a locked, full or unreadable
+/// archive, would meet the other copies too.
+fn only_one_record(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        None | Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch | ErrorCode::DatabaseCorrupt)
+    )
 }
 
 fn data_version(db: &Connection) -> rusqlite::Result<i64> {
@@ -279,7 +312,7 @@ fn prepare_page(
     let (mut writes, mut bytes) = (0, 0);
     let mut hit = db.prepare_cached(
         "SELECT kind,block_index,
-                CASE WHEN (kind='tool' AND ?4<2) OR instr(text,char(0))>0 THEN text END
+                CASE WHEN (kind='tool' AND ?4<4) OR instr(text,char(0))>0 THEN text END
          FROM search_index
          WHERE rowid=?1 AND session_id=?2 AND message_id=?3",
     )?;
@@ -326,7 +359,7 @@ fn prepare_page(
             if !page.rows.is_empty() && bytes + old.len() > MAX_BYTES {
                 break;
             }
-            let new = if kind == "tool" && version < 2 {
+            let new = if kind == "tool" && version < 4 {
                 let block = cache
                     .get(&mut payload, db_version, sid, mid)?
                     .and_then(|m| m.blocks.get(index as usize));

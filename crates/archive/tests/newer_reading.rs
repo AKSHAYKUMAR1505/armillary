@@ -361,3 +361,36 @@ fn a_newer_reading_can_correct_what_the_older_one_stored() {
     assert_eq!(archive.search("corrected", &Default::default()).unwrap().len(), 1);
     assert!(archive.search("canary2", &Default::default()).unwrap().is_empty());
 }
+
+/// A newer reader can go by another file of the same source, so the identity alone says nothing. Its reading takes the
+/// place of the older one when it has all of it, also a note of the program that was taken for the user's words.
+#[test]
+fn a_newer_reading_can_go_by_another_file_when_it_holds_every_message() {
+    let archive = archive();
+    let old = batch(3, 1, "p");
+    let user = old.sessions[0].messages.iter().position(|m| m.role == "user").unwrap();
+    archive.import_batch(&old).unwrap();
+    let newer = |change: &dyn Fn(&mut Vec<Message>)| {
+        let mut new = batch(4, 2, "p");
+        new.source.adapter_version = "2".into();
+        new.source.file_identity = "another file".into();
+        new.sessions[0].session.provenance = new.source.clone();
+        change(&mut new.sessions[0].messages);
+        new
+    };
+    for refused in [
+        newer(&|m| m[1].blocks = vec![ContentBlock::Text { text: "other words".into() }]),
+        newer(&|m| m[user].role = "assistant".into()),
+        newer(&|m| m.truncate(2)),
+    ] {
+        assert!(archive.import_batch(&refused).is_err());
+        assert_eq!(archive.stats().unwrap().messages, 3);
+    }
+    let mut same_reader = newer(&|_| {});
+    same_reader.source.adapter_version = old.source.adapter_version.clone();
+    same_reader.sessions[0].session.provenance = same_reader.source.clone();
+    assert!(archive.import_batch(&same_reader).is_err(), "for the same reader it is a replaced file");
+
+    assert!(archive.import_batch(&newer(&|m| m[user].role = "system".into())).unwrap().applied);
+    assert_eq!(archive.stats().unwrap().messages, 4);
+}
