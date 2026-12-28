@@ -60,10 +60,10 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
             };
             let msgs: Vec<Value> = messages.into_iter().filter(|m| m["id"].is_string()).collect();
             let restated: HashSet<&str> = msgs.iter().filter_map(|m| m["id"].as_str()).collect();
-            let mut kept = Vec::with_capacity(live.len());
+            let mut kept = HashMap::with_capacity(live.len());
             for turn in live.drain(..) {
                 if restated.contains(turn.id.as_str()) {
-                    kept.push(turn);
+                    kept.insert(turn.id.clone(), turn);
                 } else {
                     turn.records.iter().for_each(|r| gone[*r] = true);
                 }
@@ -78,8 +78,8 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                 if !seen.insert(id.to_owned()) {
                     continue;
                 }
-                if let Some(at) = kept.iter().position(|t| t.id == id) {
-                    ordered.push(kept.remove(at));
+                if let Some(turn) = kept.remove(id) {
+                    ordered.push(turn);
                 } else {
                     let by = match m["type"].as_str() {
                         Some("user") => Some(true),
@@ -95,15 +95,12 @@ pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
                     });
                 }
             }
-            ordered.append(&mut kept);
             live = ordered;
             places = places_of(&live);
             // The checkpoint's messages are records of their own (the writer appends them as
             // MessageRecords too); read them where the checkpoint stands, as the rows that follow.
-            for (n, m) in msgs.into_iter().enumerate() {
-                rows.insert(i + 1 + n, m);
-                gone.insert(i + 1 + n, false);
-            }
+            gone.splice(i + 1..i + 1, vec![false; msgs.len()]);
+            rows.splice(i + 1..i + 1, msgs);
         } else if let Some(id) = rows[i]["id"].as_str() {
             let by = match rows[i]["type"].as_str() {
                 Some("user") => Some(true),
