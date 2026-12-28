@@ -175,8 +175,9 @@ An import may replace a session only when it preserves the earlier content.
 - Cline can give a task new message IDs and times when it continues it in a session of the
   same store. Compare blocks with their roles in order, putting tool blocks before the joined
   text of each message. A result list can become the same list encoded as JSON text, and Search
-  indexes that text as the list it encodes, within a bounded size; above the limit it indexes the
-  text as it is. The final assistant reply may grow, or the last user text may gain Cline's exact
+  indexes that text as the parts' own text when every element is a content part as Cline writes
+  it, within a bounded size; any other text, and anything above the limit, it indexes as it is.
+  The final assistant reply may grow, or the last user text may gain Cline's exact
   resume warning after a newline. Keep the session if it has the entire task, even across message
   boundaries. Keep earlier task times and the higher cumulative token counts. A saved copy of that
   task can go only when its source and original identity are certain, where a saved usage record

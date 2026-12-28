@@ -402,15 +402,16 @@ fn tool_input_text(input: &Value) -> String {
 }
 
 /// A continued Cline task can hold a tool result that was a list of content parts as that list's
-/// JSON text (legacy-task-handling.ts:32). Index the decoded list, not the JSON text: in the text
-/// a line break is the two characters \n, and Search would read the first word of the next line
-/// as part of one longer word. Only a list is decoded, the shape the migration writes and the only
-/// one a join can pair with a list; an object or any other string keeps its text as it is. Above
-/// either limit the text is indexed as it is, exactly as before, so no word is found less than
-/// before. The structure limit keeps a hostile text from decoding into far more memory than its
-/// own size; it also counts structure characters inside strings, which only ever sends a text back
-/// to the way it was indexed before. serde_json rejects nesting beyond its depth limit, so deep
-/// text falls back the same way.
+/// JSON text (legacy-task-handling.ts:32). Index the parts' own text, not the JSON text: in the
+/// JSON text a line break is the two characters \n, and Search would read the first word of the
+/// next line as part of one longer word. Only a list whose every element is a content part as
+/// Cline writes it is decoded, and the words are taken straight from the parsed strings, so no
+/// number, key or other field is ever written again from the parse. Any other string keeps its
+/// text exactly as it is, so every word Search found before is still found. Above either limit
+/// the text is indexed as it is, exactly as before. The structure limit keeps a hostile text from
+/// decoding into far more memory than its own size; it also counts structure characters inside
+/// strings, which only ever sends a text back to the way it was indexed before. serde_json
+/// rejects nesting beyond its depth limit, so deep text falls back the same way.
 const TOOL_RESULT_JSON_BYTES: usize = 16 * 1024 * 1024;
 const TOOL_RESULT_JSON_STRUCTURE: usize = 1_000_000;
 
@@ -422,13 +423,38 @@ fn tool_result_text(output: &Value) -> String {
                 .filter(|&b| matches!(b, b'{' | b'}' | b'[' | b']' | b',' | b':'))
                 .count();
             if structure <= TOOL_RESULT_JSON_STRUCTURE {
-                if let Ok(decoded @ Value::Array(_)) = serde_json::from_str(text) {
-                    return tool_text(&decoded);
+                if let Ok(Value::Array(parts)) = serde_json::from_str(text) {
+                    if let Some(words) = content_parts_text(&parts) {
+                        return words;
+                    }
                 }
             }
         }
     }
     tool_text(output)
+}
+
+/// The words of a list of content parts as Cline writes it, or None when the list is empty or any
+/// element is not one, so the caller keeps the raw text. A text part is exactly an object with
+/// "type" "text" and a string "text", taken straight from the parsed string; an image part gives
+/// no words. Anything else, including a text part carrying another key, is not the shape the
+/// migration writes and keeps its raw text, so no word is found less than before.
+fn content_parts_text(parts: &[Value]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut texts = Vec::new();
+    for part in parts {
+        let object = part.as_object()?;
+        match object.get("type").and_then(Value::as_str) {
+            Some("text") if object.len() == 2 => {
+                texts.push(object.get("text").and_then(Value::as_str)?);
+            }
+            Some("image") => {}
+            _ => return None,
+        }
+    }
+    Some(texts.join(" "))
 }
 
 impl ContentBlock {
