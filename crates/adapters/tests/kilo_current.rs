@@ -354,3 +354,158 @@ fn missing_times_sort_last() {
     assert!(texts.contains(&"Timed durable"), "Timed durable missing: {:?}", texts);
     assert!(texts.contains(&"V1 no time"), "V1 no time missing: {:?}", texts);
 }
+
+/// SWE review Must 1: migrated version-1 rows share one created time and carry
+/// hash ids, so the id tie break mixed the conversation (turns 0,1,2,3 came
+/// back as 2,3,0,1). Equal times must keep the insertion order, which the
+/// migration writes in conversation order. The ids are the exact upstream
+/// createMessageID("task1", 0..3) = msg_migrated_<sha1("task1:n")[:26]>.
+#[test]
+fn kilo_migrated_rows_with_equal_times_keep_conversation_order() {
+    for with_durable_table in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let db = Connection::open(root.path().join("kilo.db")).unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE session(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+                title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+                time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER);
+            CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        "#).unwrap();
+        if with_durable_table {
+            db.execute_batch(r#"
+                CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                    time_created INTEGER, time_updated INTEGER, data TEXT);
+            "#).unwrap();
+        }
+        db.execute_batch(r#"
+            INSERT INTO session VALUES ('ses_mig','global',NULL,'mig','/work','Migrated','7.11.3',NULL,1000,1000,NULL,0,0);
+            INSERT INTO message VALUES ('msg_migrated_331fc73cde3a43d013af0a6f75','ses_mig',1000,1000,'{"role":"user"}');
+            INSERT INTO part VALUES ('prt_m0','msg_migrated_331fc73cde3a43d013af0a6f75','ses_mig',1000,1000,'{"type":"text","text":"turn 0"}');
+            INSERT INTO message VALUES ('msg_migrated_9a28d3698aab3b81176d4612a9','ses_mig',1000,1000,'{"role":"assistant"}');
+            INSERT INTO part VALUES ('prt_m1','msg_migrated_9a28d3698aab3b81176d4612a9','ses_mig',1000,1000,'{"type":"text","text":"turn 1"}');
+            INSERT INTO message VALUES ('msg_migrated_1a4d4a0ed4e9813bdcb39919b4','ses_mig',1000,1000,'{"role":"user"}');
+            INSERT INTO part VALUES ('prt_m2','msg_migrated_1a4d4a0ed4e9813bdcb39919b4','ses_mig',1000,1000,'{"type":"text","text":"turn 2"}');
+            INSERT INTO message VALUES ('msg_migrated_1fb470c48260fd0b98f7d94b7a','ses_mig',1000,1000,'{"role":"assistant"}');
+            INSERT INTO part VALUES ('prt_m3','msg_migrated_1fb470c48260fd0b98f7d94b7a','ses_mig',1000,1000,'{"type":"text","text":"turn 3"}');
+        "#).unwrap();
+        drop(db);
+        let agent = get_builtin_adapter("kilo-code").unwrap();
+        let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+        let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_mig")).unwrap();
+        let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(
+            texts,
+            vec!["turn 0", "turn 1", "turn 2", "turn 3"],
+            "migrated rows must keep conversation order (durable table present: {with_durable_table})"
+        );
+    }
+}
+
+/// The parts of one message share one created time after a migration, so they
+/// must keep their insertion order too, not their hash id order. The ids are
+/// the exact upstream createPartID("task1", 0, 0..2).
+#[test]
+fn kilo_migrated_parts_of_one_message_keep_insertion_order() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE session(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+            title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+            time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER);
+        CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_parts','global',NULL,'parts','/work','Parts','7.11.3',NULL,1000,1000,NULL,0,0);
+        INSERT INTO message VALUES ('msg_migrated_331fc73cde3a43d013af0a6f75','ses_parts',1000,1000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('prt_migrated_9d66cb73a324053939e5203cb9','msg_migrated_331fc73cde3a43d013af0a6f75','ses_parts',1000,1000,'{"type":"text","text":"part 0"}');
+        INSERT INTO part VALUES ('prt_migrated_cda2cfc1d3c9481ecb37eed65b','msg_migrated_331fc73cde3a43d013af0a6f75','ses_parts',1000,1000,'{"type":"text","text":"part 1"}');
+        INSERT INTO part VALUES ('prt_migrated_3b2b3efcece2bd13fa76caeabb','msg_migrated_331fc73cde3a43d013af0a6f75','ses_parts',1000,1000,'{"type":"text","text":"part 2"}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_parts")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(texts, vec!["part 0", "part 1", "part 2"], "parts must keep insertion order: {:?}", texts);
+}
+
+/// Ordinary ascending ids inserted in conversation order already worked; the
+/// rowid tie break must not change them.
+#[test]
+fn kilo_ordinary_ascending_ids_with_equal_times_keep_their_order() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE session(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+            title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+            time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER);
+        CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_ord','global',NULL,'ord','/work','Ordinary','7.11.3',NULL,1000,1000,NULL,0,0);
+        INSERT INTO message VALUES ('msg_1','ses_ord',1000,1000,'{"role":"user"}');
+        INSERT INTO part VALUES ('prt_1','msg_1','ses_ord',1000,1000,'{"type":"text","text":"turn 1"}');
+        INSERT INTO message VALUES ('msg_2','ses_ord',1000,1000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('prt_2','msg_2','ses_ord',1000,1000,'{"type":"text","text":"turn 2"}');
+        INSERT INTO message VALUES ('msg_3','ses_ord',1000,1000,'{"role":"user"}');
+        INSERT INTO part VALUES ('prt_3','msg_3','ses_ord',1000,1000,'{"type":"text","text":"turn 3"}');
+        INSERT INTO message VALUES ('msg_4','ses_ord',1000,1000,'{"role":"assistant"}');
+        INSERT INTO part VALUES ('prt_4','msg_4','ses_ord',1000,1000,'{"type":"text","text":"turn 4"}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_ord")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(texts, vec!["turn 1", "turn 2", "turn 3", "turn 4"], "ordinary ids unchanged: {:?}", texts);
+}
+
+/// Later 3: released Kilo stores the canonical compaction summary as
+/// kilo_summary next to the summary it shows (packages/core/src/kilocode/
+/// session-message.ts). Read kilo_summary when the row has no summary of its
+/// own; when both are present the summary still wins.
+#[test]
+fn kilo_compaction_reads_kilo_summary_when_summary_is_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("kilo.db")).unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE session(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT,
+            title TEXT, version TEXT, model TEXT, time_created INTEGER, time_updated INTEGER,
+            time_archived INTEGER, tokens_input INTEGER, tokens_output INTEGER);
+        CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT);
+        INSERT INTO session VALUES ('ses_sum','global',NULL,'sum','/work','Sum','7.11.3',NULL,1000,9000,NULL,0,0);
+        INSERT INTO session_message VALUES ('sm_sum','ses_sum','compaction',1,2000,2000,
+            '{"time":{"created":2000},"reason":"manual","kilo_summary":"Canonical summary"}');
+        INSERT INTO session_message VALUES ('sm_both','ses_sum','compaction',2,3000,3000,
+            '{"time":{"created":3000},"reason":"manual","summary":"Shown summary","kilo_summary":"Canonical"}');
+    "#).unwrap();
+    drop(db);
+    let agent = get_builtin_adapter("kilo-code").unwrap();
+    let all = AdapterEngine::process_fixture_dir(&agent, root.path()).unwrap();
+    let ses = all.iter().find(|n| n.session.native_id.as_deref() == Some("ses_sum")).unwrap();
+    let texts: Vec<&str> = ses.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(
+        texts.contains(&"Canonical summary"),
+        "kilo_summary must be read when summary is missing: {:?}",
+        texts
+    );
+    assert!(
+        texts.contains(&"Shown summary"),
+        "summary wins when both are present: {:?}",
+        texts
+    );
+}

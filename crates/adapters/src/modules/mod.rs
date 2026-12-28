@@ -140,6 +140,14 @@ pub fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
     cols
 }
 
+/// Whether a table has an implicit rowid, so insertion order is still available.
+/// Kilo's message and part tables are ordinary rowid tables and the migration
+/// inserts rows one at a time in conversation order; a WITHOUT ROWID table has
+/// no rowid and keeps the id as the only order left.
+pub fn table_has_rowid(conn: &Connection, table: &str) -> bool {
+    conn.prepare(&format!("SELECT rowid FROM {table} LIMIT 0")).is_ok()
+}
+
 pub fn extract_files_from_value(val: &Value, files: &mut Vec<String>) {
     match val {
         Value::Object(map) => {

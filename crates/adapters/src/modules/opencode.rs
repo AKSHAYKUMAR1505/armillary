@@ -11,7 +11,7 @@ use crate::model::{
     normalized_message_id, normalized_session_id, ContentBlock, Message, NormalizedSession,
     Session, SourceProvenance, Usage, UsageObservation, UsageSemantics,
 };
-use crate::modules::{extract_files_from_value, table_columns, table_exists};
+use crate::modules::{extract_files_from_value, table_columns, table_exists, table_has_rowid};
 use crate::readers::jsonl::ReaderError;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -318,8 +318,11 @@ fn read_tables(
                 "NULL"
             };
 
+            // Equal created times keep the insertion order (rowid), which for the
+            // migrated rows is the conversation order; their hash ids must not decide.
+            let msg_tie = if table_has_rowid(conn, msg_tbl) { "rowid" } else { "id" };
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {} FROM {} WHERE session_id = ?1 ORDER BY {} ASC, id ASC",
+                "SELECT id, {}, {}, {}, {} FROM {} WHERE session_id = ?1 ORDER BY {} ASC, {} ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content {
                     if msg_cols.contains("content") {
@@ -333,7 +336,8 @@ fn read_tables(
                 if has_data { "data" } else { "NULL" },
                 if time_col != "NULL" { time_col } else { "NULL" },
                 msg_tbl,
-                if time_col != "NULL" { time_col } else { "id" }
+                if time_col != "NULL" { time_col } else { "id" },
+                msg_tie
             );
 
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
@@ -382,11 +386,15 @@ fn read_tables(
                                 "NULL"
                             };
 
+                            // The parts of one message share one created time after a
+                            // migration, so they keep their insertion order too.
+                            let part_tie = if table_has_rowid(conn, prt_tbl) { "rowid" } else { "id" };
                             let part_sql = format!(
-                                "SELECT id, {} FROM {} WHERE message_id = ?1 ORDER BY {} ASC, id ASC",
+                                "SELECT id, {} FROM {} WHERE message_id = ?1 ORDER BY {} ASC, {} ASC",
                                 p_data_col,
                                 prt_tbl,
-                                if p_time_col != "NULL" { p_time_col } else { "id" }
+                                if p_time_col != "NULL" { p_time_col } else { "id" },
+                                part_tie
                             );
 
                             if let Ok(mut p_stmt) = conn.prepare(&part_sql) {
@@ -538,9 +546,9 @@ fn read_tables(
             // durable version on an ID match. Order the merged list with a
             // stable merge: durable rows keep their session_message.seq order;
             // version-1-only rows (no durable seq) are inserted by their own
-            // created time before the first durable row that is newer, with the
-            // message id as a tie break. This keeps an upgraded session's old
-            // half before its new half instead of behind it.
+            // created time before the first durable row that is newer. This
+            // keeps an upgraded session's old half before its new half instead
+            // of behind it.
             let v2 = read_v2_messages(conn, &raw_id, &session_id, provenance);
             let mut durable_seq: HashMap<String, u32> = HashMap::new();
             for (message, seq) in &v2 {
@@ -573,9 +581,13 @@ fn read_tables(
             durable_rows.sort_by_key(|(seq, _)| *seq);
 
             // Stable merge: insert each V1-only row before the first durable
-            // row whose created time is strictly newer. Equal times: compare
-            // native ids (the smaller native id goes first). Missing time on
-            // either side: treated as i64::MAX (sorts last).
+            // row whose created time is strictly newer. Missing time on
+            // either side: treated as i64::MAX (sorts last). Equal times inside
+            // the version-1 half keep the order the query returned, which is the
+            // insertion order (rowid): for migrated rows that is the conversation
+            // order, and their hash ids must not decide. sort_by is stable, so
+            // ties keep it. Across the halves an exactly equal time is still
+            // decided by the native id, because rowid and seq are not comparable.
             fn native_id(m: &Message) -> &str {
                 m.native_id.as_deref().unwrap_or(&m.id)
             }
@@ -583,7 +595,7 @@ fn read_tables(
             v1_sorted.sort_by(|a, b| {
                 let ta = a.at.unwrap_or(i64::MAX);
                 let tb = b.at.unwrap_or(i64::MAX);
-                ta.cmp(&tb).then_with(|| native_id(a).cmp(native_id(b)))
+                ta.cmp(&tb)
             });
             let mut v1_iter = v1_sorted.iter().peekable();
 
@@ -789,7 +801,13 @@ fn read_v2_messages(
             }
             // The summary that takes the place of the earlier messages in the model's context.
             "compaction" if kilo || data.get("status").and_then(Value::as_str) == Some("completed") => {
-                let summary = data.get("summary").and_then(Value::as_str).filter(|t| !t.is_empty());
+                // Released Kilo stores the canonical summary as kilo_summary next to
+                // the summary it shows; read it when the row has no summary of its own.
+                let summary = data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| data.get("kilo_summary").and_then(Value::as_str).filter(|t| !t.is_empty()));
                 blocks.extend(summary.map(|text| ContentBlock::Text { text: text.into() }));
             }
             _ => {}
