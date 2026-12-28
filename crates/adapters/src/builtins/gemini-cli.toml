@@ -13,8 +13,9 @@ homepage = "https://geminicli.com"
 docs_url = "https://geminicli.com/docs/"
 
 # Still "unverified" as a whole (session cwd/model and the user message shape have not been checked
-# against real files); 0.2.0 only corrects the tool call fields below (RV-ADP).
-adapter_version = "0.3.0-unverified"
+# against real files); 0.2.0 only corrects the tool call fields below (RV-ADP). 0.5.0 reads the legacy
+# $set.messages full-history checkpoints that Gemini CLI v0.44.0 to v0.63.0 wrote.
+adapter_version = "0.5.0-unverified"
 
 [detection]
 binaries = ["gemini"]
@@ -54,15 +55,31 @@ config_files = [
 id = "gemini-cli-chats"
 format = "jsonl"
 source_unit = "file_per_session"
-fixture_paths = ["tmp/*/chats/session-*.jsonl"]
+# A subagent's chat is in a folder named after the session that started it.
+fixture_paths = ["tmp/*/chats/session-*.jsonl", "tmp/*/chats/*/*.jsonl"]
 
 [history_sources.paths]
-macos = ["~/.gemini/tmp/*/chats/session-*.jsonl", "~/.cache/.gemini/tmp/*/chats/session-*.jsonl"]
-linux = ["~/.gemini/tmp/*/chats/session-*.jsonl", "~/.cache/.gemini/tmp/*/chats/session-*.jsonl"]
-windows = ["%USERPROFILE%\\.gemini\\tmp\\*\\chats\\session-*.jsonl"]
+macos = [
+    "~/.gemini/tmp/*/chats/session-*.jsonl",
+    "~/.gemini/tmp/*/chats/*/*.jsonl",
+    "~/.cache/.gemini/tmp/*/chats/session-*.jsonl",
+    "~/.cache/.gemini/tmp/*/chats/*/*.jsonl"
+]
+linux = [
+    "~/.gemini/tmp/*/chats/session-*.jsonl",
+    "~/.gemini/tmp/*/chats/*/*.jsonl",
+    "~/.cache/.gemini/tmp/*/chats/session-*.jsonl",
+    "~/.cache/.gemini/tmp/*/chats/*/*.jsonl"
+]
+windows = [
+    "%USERPROFILE%\\.gemini\\tmp\\*\\chats\\session-*.jsonl",
+    "%USERPROFILE%\\.gemini\\tmp\\*\\chats\\*\\*.jsonl"
+]
 
 [history_sources.mapping.session]
 id = "/sessionId"
+# Added by the reader, from the folder.
+parent_id = "/parentSessionId"
 project_root = "/cwd"
 timestamp = "/startTime"
 model = "/model"

@@ -44,3 +44,4 @@ capture = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-
 [dev-dependencies]
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 tempfile = "=3.19.1"
+zstd = "=0.13.3"

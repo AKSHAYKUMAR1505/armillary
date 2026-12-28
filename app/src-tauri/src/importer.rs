@@ -17,7 +17,7 @@ use armillary_model::{
 use orrery_adapters::detection::detect_agent;
 use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::env::{Environment, FileSystem};
-use orrery_adapters::AdapterDef;
+use orrery_adapters::{keeps_rollouts, AdapterDef};
 use orrery_archive::{Archive, ArchiveError};
 
 /// Built-in adapter definitions shipped with the app.
@@ -284,6 +284,13 @@ fn infer_home_dir(targets: &[ImportTarget], base_env: &dyn Environment) -> Optio
 /// and imported archive sessions agree on store identity.
 pub fn store_identity(adapter: &AdapterDef, data_dir: &Path) -> armillary_model::StoreIdentity {
     let canonical_root = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    // The archive is a second directory of the same Codex store. Keep the
+    // existing sessions identity across archive, restore and app upgrades.
+    let canonical_root = if keeps_rollouts(&adapter.id) && canonical_root.ends_with("archived_sessions") {
+        canonical_root.with_file_name("sessions")
+    } else {
+        canonical_root
+    };
     let canonical_root_str = canonical_root.to_string_lossy().to_string();
     let namespace = adapter.store_namespace.as_deref().unwrap_or(&adapter.id);
     armillary_model::StoreIdentity::new(
@@ -364,7 +371,7 @@ impl StoreFinder {
                     {
                         return store_identity(adapter, &can_custom.join("projects"));
                     }
-                    if agent_id == "codex-cli"
+                    if keeps_rollouts(agent_id)
                         && can_custom.join("sessions").exists()
                         && canonical_file.starts_with(&can_custom.join("sessions"))
                     {
@@ -398,7 +405,7 @@ impl StoreFinder {
         while let Some(parent) = curr {
             let name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if (agent_id == "claude-code" && name == "projects")
-                || (agent_id == "codex-cli" && name == "sessions")
+                || (keeps_rollouts(agent_id) && name == "sessions")
                 || (agent_id == "antigravity-cli" && (name == "antigravity-cli" || name == ".gemini"))
             {
                 return store_identity(adapter, parent);
@@ -871,6 +878,7 @@ impl Importer {
                 error,
             };
 
+            let mut visited_codex = std::collections::HashSet::new();
             for data_dir in &target.data_dirs {
                 if self.cancelled() {
                     return Err(IMPORT_CANCELLED.to_string());
@@ -881,10 +889,23 @@ impl Importer {
 
                 let store = store_identity(&target.adapter, data_dir);
                 let canonical_root = PathBuf::from(&store.canonical_root);
-
+                let codex = keeps_rollouts(&target.adapter.id);
+                let approved_roots = if codex {
+                    // A fork can refer to a prefix in the other directory. Group
+                    // only roots already approved for this particular Codex home.
+                    if !visited_codex.insert(store.id.clone()) {
+                        continue;
+                    }
+                    target.data_dirs.iter()
+                        .filter(|dir| dir.exists() && store_identity(&target.adapter, dir).id == store.id)
+                        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+                        .collect()
+                } else {
+                    vec![canonical_root.clone()]
+                };
                 let context = orrery_adapters::engine::SourceContext {
                     store: store.clone(),
-                    approved_roots: vec![canonical_root.clone()],
+                    approved_roots,
                     installation_id: None,
                     generation: 1,
                     revision: 1,
@@ -919,7 +940,7 @@ impl Importer {
                     let files: Vec<PathBuf> = retry.iter().flat_map(|noted| noted.values())
                         .filter(|p| p.store.id == store.id && p.source_id == source_id)
                         .map(|p| canonical_root.join(&p.source_path))
-                        .filter(|p| source.module.is_some() || p.is_file())
+                        .filter(|p| codex || source.module.is_some() || p.is_file())
                         .collect();
                     if reread && files.is_empty() {
                         continue;
@@ -944,6 +965,17 @@ impl Importer {
                             }
                             batches = wanted;
                         } else {
+                            // What an earlier version read of a file is brought up to date before other files
+                            // are compared with it. A rollout that gets a session of its own only now comes first:
+                            // its messages can still be in the session of the thread that started it.
+                            batches.sort_by_cached_key(|b| {
+                                let known = self.archive.source_checkpoint(&b.source.key()).ok().flatten();
+                                let has = |s: &NormalizedSession| self.archive.get_session(&s.session.id).ok().flatten().is_some();
+                                (
+                                    !codex || b.sessions.iter().all(has),
+                                    known.is_none_or(|old| old.adapter_version == b.source.adapter_version),
+                                )
+                            });
                             let before = counted.len();
                             for session in batches.iter().flat_map(|b| &b.sessions) {
                                 counted.entry(session.session.id.clone()).or_default();
@@ -1117,7 +1149,7 @@ impl Importer {
                     let read = self.reading(|| {
                         // Plain file adapters can re-open only the noted manifest
                         // entries, with the same adapter and approved-root checks.
-                        if reread && source.module.is_none() {
+                        if reread && !codex && source.module.is_none() {
                             return AdapterEngine::read_manifest(&target.adapter, source, &context, env, &files)
                                 .map(|batches| { ended = import(batches); });
                         }
