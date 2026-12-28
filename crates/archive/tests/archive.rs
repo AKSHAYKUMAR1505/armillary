@@ -685,7 +685,7 @@ fn search_upgrade_marks_version_two_without_rewriting_clean_hits() {
     ).unwrap();
     a.refresh_search(|| false).unwrap();
     let marked: i64 = db.query_row(
-        "SELECT count(*) FROM search_rows WHERE text_version=3", [], |r| r.get(0)
+        "SELECT count(*) FROM search_rows WHERE text_version=4", [], |r| r.get(0)
     ).unwrap();
     assert_eq!(marked, 4);
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nestedword")), (1, 1));
@@ -740,7 +740,7 @@ fn search_codex_string_arguments() {
 }
 
 #[test]
-fn search_decodes_only_one_bounded_argument_container() {
+fn search_takes_the_words_out_of_one_bounded_argument_container() {
     let rendered = |s: &str| ContentBlock::ToolCall {
         call_id: "c".into(),
         native_id: None,
@@ -748,7 +748,15 @@ fn search_decodes_only_one_bounded_argument_container() {
         input: serde_json::json!(s),
         files: vec![],
     }.search_text();
-    assert_eq!(rendered(r#" ["a\nb", "{\"x\":1}"] "#), "run a\nb {\"x\":1} ");
+    for (input, words) in [
+        (r#" ["a\nb", "{\"x\":1}"] "#, "a\nb {\"x\":1}"),
+        (r#"{"price": 19.90, "id":123456789012345678901234567890,"rate":1.5E+3}"#, "price 19.90 id 123456789012345678901234567890 rate 1.5E+3"),
+        (r#"{"cmd": "echo \"a\\\\\" b", "cwd":"C:\\x\\"}"#, "cmd echo \"a\\\\\" b cwd C:\\x\\"),
+        (r#"["caf\u00e9", "\u6771\u4eac", "\ud83d\ude00", "naïve", "[1,2]:{}", ""]"#, "café 東京 😀 naïve [1,2]:{} "),
+        (r#"{"a":[true,null,{"b":-0.10}],"":{}}"#, "a true null b -0.10 "),
+    ] {
+        assert_eq!(rendered(input), format!("run {words} "), "{input}");
+    }
     for s in [
         r#"echo a\nb"#.to_string(),
         r#""a\nb""#.to_string(),
@@ -758,6 +766,41 @@ fn search_decodes_only_one_bounded_argument_container() {
     ] {
         assert_eq!(rendered(&s), format!("run {s} "));
     }
+}
+
+#[test]
+fn search_finds_number_words_in_tool_input_strings() {
+    let a = archive();
+    let mut b = batch(1, 1, "p");
+    b.sessions[0].messages[0].blocks = vec![
+        ContentBlock::ToolCall {
+            call_id: "c1".into(),
+            native_id: None,
+            name: "shop".into(),
+            input: serde_json::json!(r#"{"price": 19.90, "tag": "tea"}"#),
+            files: vec![],
+        },
+        ContentBlock::ToolCall {
+            call_id: "c2".into(),
+            native_id: None,
+            name: "lookup".into(),
+            input: serde_json::json!(r#"{"id": 123456789012345678901234567890}"#),
+            files: vec![],
+        },
+        ContentBlock::ToolCall {
+            call_id: "c3".into(),
+            native_id: None,
+            name: "version".into(),
+            input: serde_json::json!(r#"{"release": 1.10}"#),
+            files: vec![],
+        },
+    ];
+    a.import_batch(&b).unwrap();
+    assert_eq!(hits(&a, "19.90"), 1);
+    assert_eq!(hits(&a, "19.9"), 0);
+    assert_eq!(hits(&a, "123456789012345678901234567890"), 1);
+    assert_eq!(hits(&a, "1.10"), 1);
+    assert_eq!(hits(&a, "tea"), 1);
 }
 
 fn multiline_tool() -> ImportBatch {
@@ -926,7 +969,7 @@ fn search_upgrade_locked_schema_does_not_block_open_or_require_a_marker_for_impo
         BEGIN SELECT RAISE(ABORT, 'rewriting an ordinary session'); END;").unwrap();
     a.refresh_search(|| false).unwrap();
     assert_eq!(hits(&a, "zebraflag"), 1);
-    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=3",
+    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=4",
                                [], |r| r.get::<_, i64>(0)).unwrap(), 5);
 }
 

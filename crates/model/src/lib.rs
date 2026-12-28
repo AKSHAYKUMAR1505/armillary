@@ -388,17 +388,49 @@ fn tool_text(value: &Value) -> String {
     }
 }
 
-// Codex stores function arguments as one JSON string. Decode that envelope only,
-// never strings inside it. serde_json also rejects nesting beyond its depth limit.
+// Codex stores function arguments as one JSON string. Take the words out of that envelope only,
+// never out of strings inside it. serde_json also rejects nesting beyond its depth limit.
 fn tool_input_text(input: &Value) -> String {
     if let Value::String(text) = input {
-        if text.len() <= 1024 * 1024 && text.trim_start().starts_with(['{', '[']) {
-            if let Ok(decoded @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
-                return tool_text(&decoded);
-            }
+        if text.len() <= 1024 * 1024
+            && text.trim_start().starts_with(['{', '['])
+            && serde_json::from_str::<Value>(text).is_ok()
+        {
+            return json_words(text);
         }
     }
     tool_text(input)
+}
+
+/// The words of a valid JSON text: its strings decoded, and its numbers as they were written. A parsed number would
+/// lose that: 19.90 becomes 19.9, and a long id becomes another one.
+fn json_words(json: &str) -> String {
+    let mut words = Vec::new();
+    let mut rest = json;
+    while let Some(start) = rest.find(|c: char| !c.is_ascii_whitespace() && !"{}[]:,".contains(c)) {
+        rest = &rest[start..];
+        let is_string = rest.starts_with('"');
+        let len = if is_string {
+            let mut escaped = false;
+            rest.bytes()
+                .skip(1)
+                .position(|b| {
+                    let ends = b == b'"' && !escaped;
+                    escaped = b == b'\\' && !escaped;
+                    ends
+                })
+                .map_or(rest.len(), |end| end + 2)
+        } else {
+            rest.find(|c: char| c.is_ascii_whitespace() || "]},".contains(c)).unwrap_or(rest.len())
+        };
+        let (word, after) = rest.split_at(len);
+        words.push(match serde_json::from_str::<String>(word) {
+            Ok(text) if is_string => text,
+            _ => word.to_string(),
+        });
+        rest = after;
+    }
+    words.join(" ")
 }
 
 impl ContentBlock {
