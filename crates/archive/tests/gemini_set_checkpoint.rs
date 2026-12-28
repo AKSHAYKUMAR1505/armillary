@@ -75,7 +75,7 @@ fn chat(root: &Path, sid: &str, lines: &[Value]) {
 /// native id -> (parent, title, words in order, input tokens, output tokens)
 type Held = (String, Option<String>, String, Vec<String>, u64, u64);
 
-fn held(archive: &Archive) -> Vec<Held> {
+fn read_held(archive: &Archive) -> Vec<Held> {
     let mut out = vec![];
     for s in archive.sessions_query(&SessionFilter::default()).unwrap().items {
         let mut words = vec![];
@@ -123,7 +123,7 @@ fn set_checkpoint_after_header_holds_its_messages() {
     let archive = gemini_archive();
     assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
 
-    let held = held(&archive);
+    let held = read_held(&archive);
     assert_eq!(held.len(), 1, "no turn left the conversation: {held:?}");
     assert_eq!(words_of(&held, sid), vec!["ckA_m1", "ckA_m2", "ckA_m3"]);
     assert_eq!(tokens_of(&held, sid), (10, 1), "the checkpoint's tokens count once");
@@ -133,7 +133,7 @@ fn set_checkpoint_after_header_holds_its_messages() {
     // A second read of the same bytes changes nothing.
     let again = import_all(&archive, dir.path(), 1);
     assert_eq!(again[0].reason.as_deref(), Some("replay"));
-    assert_eq!(held(&archive), held);
+    assert_eq!(read_held(&archive), held);
 }
 
 /// A checkpoint mid-file: the writer clears the messages before it and rebuilds from the checkpoint.
@@ -153,7 +153,7 @@ fn set_checkpoint_mid_file_moves_cleared_turns_apart() {
     let archive = gemini_archive();
     assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
 
-    let held = held(&archive);
+    let held = read_held(&archive);
     assert_eq!(held.len(), 2, "the conversation and the turns that left it: {held:?}");
     assert_eq!(words_of(&held, sid), vec!["ckB_u2", "ckB_a2", "ckB_u3"]);
     assert_eq!(tokens_of(&held, sid), (20, 2));
@@ -188,7 +188,7 @@ fn repeated_checkpoints_keep_the_last_list() {
     let archive = gemini_archive();
     assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
 
-    let held = held(&archive);
+    let held = read_held(&archive);
     assert_eq!(held.len(), 1, "nothing left the conversation: {held:?}");
     assert_eq!(words_of(&held, sid), vec!["ckC_m1", "ckC_m2", "ckC_m3", "ckC_m4"]);
     assert_eq!(tokens_of(&held, sid), (10, 1), "restated tokens count once, not per checkpoint");
@@ -214,7 +214,7 @@ fn checkpoint_then_rewind_takes_back_from_the_checkpoint() {
     let archive = gemini_archive();
     assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
 
-    let held = held(&archive);
+    let held = read_held(&archive);
     assert_eq!(held.len(), 2, "{held:?}");
     assert_eq!(words_of(&held, sid), vec!["ckD_m1"]);
     assert_eq!(tokens_of(&held, sid), (0, 0));
@@ -244,7 +244,7 @@ fn set_with_other_keys_only_is_not_a_checkpoint() {
     let archive = gemini_archive();
     assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
 
-    let held = held(&archive);
+    let held = read_held(&archive);
     assert_eq!(held.len(), 1, "no checkpoint, nothing taken back: {held:?}");
     assert_eq!(words_of(&held, sid), vec!["ckE_m1", "ckE_m2", "ckE_m3"]);
     assert_eq!(tokens_of(&held, sid), (10, 1));
@@ -272,14 +272,14 @@ fn cut_checkpoint_line_applies_when_completed() {
     let archive = gemini_archive();
     import_all(&archive, dir.path(), 1);
     assert_eq!(
-        words_of(&held(&archive), sid),
+        words_of(&read_held(&archive), sid),
         vec!["ckF_m1", "ckF_m2"],
         "the cut line is not read yet"
     );
 
     write_lines(&path, &whole);
     assert!(import_all(&archive, dir.path(), 2).iter().all(|o| o.applied));
-    let held = held(&archive);
+    let held = read_held(&archive);
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(words_of(&held, sid), vec!["ckF_m1", "ckF_m2", "ckF_m3"]);
     assert_eq!(tokens_of(&held, sid), (10, 1));
@@ -302,7 +302,7 @@ fn reimport_adds_the_messages_an_old_reading_missed() {
     write_lines(&path, &[header(sid), user("m3", 3, "ckG_m3")]);
     let archive = gemini_archive();
     assert!(import_all(&archive, dir.path(), 1).iter().all(|o| o.applied));
-    assert_eq!(words_of(&held(&archive), sid), vec!["ckG_m3"]);
+    assert_eq!(words_of(&read_held(&archive), sid), vec!["ckG_m3"]);
 
     // The real file, read now: the checkpoint holds m1 and m2, then m3 was appended.
     write_lines(
@@ -314,7 +314,7 @@ fn reimport_adds_the_messages_an_old_reading_missed() {
         ],
     );
     assert!(import_all(&archive, dir.path(), 2).iter().all(|o| o.applied));
-    let held = held(&archive);
+    let held = read_held(&archive);
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(
         words_of(&held, sid),
@@ -328,5 +328,5 @@ fn reimport_adds_the_messages_an_old_reading_missed() {
     // And a further read of the same bytes changes nothing.
     let again = import_all(&archive, dir.path(), 2);
     assert_eq!(again[0].reason.as_deref(), Some("replay"));
-    assert_eq!(held(&archive), held);
+    assert_eq!(read_held(&archive), held);
 }
