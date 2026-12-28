@@ -299,7 +299,10 @@ fn read_tables(
 
         let mut messages = Vec::new();
         if is_v2 {
-            messages = read_v2_messages(conn, &raw_id, &session_id, provenance);
+            messages = read_v2_messages(conn, &raw_id, &session_id, provenance)
+                .into_iter()
+                .map(|(m, _)| m)
+                .collect();
         }
 
         if let Some(msg_tbl) = message_table {
@@ -531,19 +534,49 @@ fn read_tables(
         }
 
         if kilo {
-            // The same message can be present in both projections. Keep its
-            // original position and prefer the durable version on an ID match.
-            let positions: HashMap<_, _> = messages.iter().enumerate()
-                .map(|(i, message)| (message.id.clone(), i)).collect();
-            for mut message in read_v2_messages(conn, &raw_id, &session_id, provenance) {
+            // The same message can be present in both projections. Prefer the
+            // durable version on an ID match, and order the merged list by the
+            // durable sequence so interleaved compaction and shell rows keep
+            // their causal place instead of landing behind the conversation.
+            let v2 = read_v2_messages(conn, &raw_id, &session_id, provenance);
+            let mut durable_seq: HashMap<String, u32> = HashMap::new();
+            for (message, seq) in &v2 {
+                durable_seq.insert(message.id.clone(), *seq);
+            }
+            // Effective order key for every message: the durable seq when the
+            // message exists in session_message, otherwise its position among
+            // the version-1 rows (which have no durable seq of their own).
+            let mut keyed: Vec<(u64, Message)> = Vec::new();
+            for (i, message) in messages.iter().enumerate() {
+                let key = durable_seq
+                    .get(&message.id)
+                    .map(|s| *s as u64)
+                    .unwrap_or(u64::MAX - (messages.len() - i) as u64);
+                keyed.push((key, message.clone()));
+            }
+            let positions: HashMap<_, _> = messages
+                .iter()
+                .enumerate()
+                .map(|(i, message)| (message.id.clone(), i))
+                .collect();
+            for (message, seq) in v2 {
                 if let Some(&i) = positions.get(&message.id) {
-                    message.seq = messages[i].seq;
-                    messages[i] = message;
+                    // Replace the version-1 row in place, keeping its key.
+                    let key = durable_seq.get(&message.id).copied().unwrap_or(seq) as u64;
+                    keyed[i] = (key, message);
                 } else {
-                    message.seq = messages.len() as u32 + 1;
-                    messages.push(message);
+                    keyed.push((seq as u64, message));
                 }
             }
+            keyed.sort_by_key(|(key, _)| *key);
+            messages = keyed
+                .into_iter()
+                .enumerate()
+                .map(|(i, (_, mut m))| {
+                    m.seq = i as u32 + 1;
+                    m
+                })
+                .collect();
         }
         let turns = count_turns(&messages);
 
@@ -636,7 +669,7 @@ fn read_v2_messages(
     raw_id: &str,
     session_id: &str,
     provenance: &SourceProvenance,
-) -> Vec<Message> {
+) -> Vec<(Message, u32)> {
     // Newer databases have the content of an assistant message in a table of its own, older ones in `content`.
     let mut parts = if table_exists(conn, "session_part") {
         conn.prepare("SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal").ok()
@@ -645,20 +678,26 @@ fn read_v2_messages(
     };
     let kilo = provenance.adapter_id == "kilo-code";
     let sql = if kilo {
-        "SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 AND seq IS NOT NULL ORDER BY seq"
+        "SELECT id, type, data, time_created, seq FROM session_message WHERE session_id = ?1 AND seq IS NOT NULL ORDER BY seq"
     } else {
-        "SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq"
+        "SELECT id, type, data, time_created, seq FROM session_message WHERE session_id = ?1 ORDER BY seq"
     };
     let Ok(mut rows) = conn.prepare(sql) else {
         return vec![];
     };
     let Ok(rows) = rows.query_map([raw_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3).ok()))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3).ok(),
+            r.get::<_, Option<i64>>(4).ok().flatten(),
+        ))
     }) else {
         return vec![];
     };
-    let mut messages: Vec<Message> = Vec::new();
-    for (id, kind, data, at) in rows.flatten() {
+    let mut messages: Vec<(Message, u32)> = Vec::new();
+    for (id, kind, data, at, db_seq) in rows.flatten() {
         let Ok(data) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
@@ -721,15 +760,19 @@ fn read_v2_messages(
             continue;
         }
         let seq = messages.len() as u32 + 1;
-        messages.push(Message {
-            id: normalized_message_id(session_id, Some(&id), &provenance.key(), provenance.generation, seq),
-            session_id: session_id.to_string(),
-            native_id: Some(id),
-            seq,
-            role: if matches!(kind.as_str(), "compaction" | "shell") { "assistant".into() } else { kind },
-            at: at.map(normalize_ms),
-            blocks,
-        });
+        let durable_seq = db_seq.map(|s| s as u32).unwrap_or(seq);
+        messages.push((
+            Message {
+                id: normalized_message_id(session_id, Some(&id), &provenance.key(), provenance.generation, seq),
+                session_id: session_id.to_string(),
+                native_id: Some(id),
+                seq,
+                role: if matches!(kind.as_str(), "compaction" | "shell") { "assistant".into() } else { kind },
+                at: at.map(normalize_ms),
+                blocks,
+            },
+            durable_seq,
+        ));
     }
     messages
 }
