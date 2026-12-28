@@ -710,7 +710,11 @@ pub fn sessions_query_core(archive: &Archive, query: &SessionQuery) -> Result<Pa
         limit: query.limit,
         offset: query.offset,
     };
-    let page = archive.sessions_query(&filter).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    let mut page = archive.sessions_query(&filter).map_err(|e| ApiError::archive_failed(e.to_string()))?;
+    // One entry for every message with a token count, which can be megabytes. A list needs the totals only.
+    for session in &mut page.items {
+        session.usage.observations = Vec::new();
+    }
     Ok(Page { items: enrich(archive, page.items)?, total: page.total, limit: page.limit, offset: page.offset })
 }
 
@@ -2276,6 +2280,35 @@ mod tests {
         let listed = sessions_query_core(archive, &SessionQuery::default()).unwrap();
         assert_eq!(listed.items.len(), 1);
         (listed.items[0].clone(), session_get_core(archive, &batch.sessions[0].session.id).unwrap())
+    }
+
+    #[test]
+    fn a_list_carries_the_token_totals_without_the_count_of_every_message() {
+        use armillary_model::{UsageObservation, UsageSemantics};
+        let (archive, mut batch) = synth(&["first prompt text", "reply", "third"]);
+        let id = batch.sessions[0].session.id.clone();
+        batch.sessions[0].session.usage = Usage::from_observations(
+            (0..3)
+                .map(|i| UsageObservation {
+                    event_id: format!("use-{i}"),
+                    semantics: UsageSemantics::Delta,
+                    input_tokens: Some(100),
+                    output_tokens: Some(50),
+                    at: Some(T0 + i),
+                })
+                .collect(),
+        )
+        .unwrap();
+        batch.source.checkpoint.revision += 1;
+        batch.source.checkpoint.digest = armillary_model::stable_id("checkpoint", &["with usage"]);
+        batch.sessions[0].session.provenance = batch.source.clone();
+        assert!(archive.import_batch(&batch).unwrap().applied);
+
+        let (listed, opened) = rows(&archive, &batch);
+        assert_eq!((listed.usage.input_tokens, listed.usage.output_tokens), (Some(300), Some(150)));
+        assert!(listed.usage.observations.is_empty());
+        assert_eq!(opened.usage.observations.len(), 3, "one session still has them");
+        assert_eq!(archive.get_session(&id).unwrap().unwrap().usage.observations.len(), 3, "and so has the archive");
     }
 
     #[test]
