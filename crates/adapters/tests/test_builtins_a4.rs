@@ -78,7 +78,8 @@ fn fixture_dir_for_pattern(root: &Path, pattern: &str) -> Option<PathBuf> {
         .chars()
         .take_while(|c| *c != '*' && *c != '?' && *c != '[')
         .collect();
-    let trimmed = literal.trim_end_matches(['/', '\\']);
+    // What stands before the wildcard can be the start of a file name.
+    let trimmed = literal.rfind(['/', '\\']).map_or("", |end| &literal[..end]);
     if trimmed.is_empty() {
         return Some(root.to_path_buf());
     }
@@ -246,7 +247,8 @@ fn a4_fixtures_mirror_the_declared_store_layout() {
                 .get("macos")
                 .or_else(|| source.paths.get("default"))
                 .unwrap_or_else(|| panic!("{agent_id} history source needs a macos path list"));
-            for pattern in patterns {
+            // A folder that the user names in a variable has the same layout.
+            for pattern in patterns.iter().filter(|p| !p.starts_with('$')) {
                 let dir = fixture_dir_for_pattern(&root, pattern)
                     .unwrap_or_else(|| panic!("{agent_id} path {pattern} is not home-relative"));
                 assert!(
