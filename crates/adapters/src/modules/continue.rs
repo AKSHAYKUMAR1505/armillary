@@ -15,6 +15,7 @@ use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
 use crate::model::{ContentBlock, ImportBatch, Message};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -47,6 +48,16 @@ pub fn parse_batches(
 
     super::shared::sort_transcripts(&mut batches);
     Ok(batches)
+}
+
+/// A tool gives a list of context items. Their contents are put together as Continue does it for the model
+/// (renderContextItems in core/util/messageContent.ts).
+fn output_text(output: &Value) -> Option<String> {
+    let Some(items) = output.as_array() else {
+        return output.as_str().map(str::to_string);
+    };
+    let contents: Vec<_> = items.iter().filter_map(|item| item["content"].as_str()).collect();
+    (!contents.is_empty()).then(|| contents.join("\n\n"))
 }
 
 fn parse_continue_session_file(
@@ -112,6 +123,14 @@ fn parse_continue_session_file(
 
     let mut messages = Vec::new();
 
+    // The editor also puts a tool's output into a message of its own, the terminal version only next to the call.
+    let told: HashSet<&str> = history_arr
+        .iter()
+        .filter_map(|item| item.get("message"))
+        .filter(|m| m["role"] == "tool" && !extract_text_from_content(&m["content"]).is_empty())
+        .filter_map(|m| m["toolCallId"].as_str())
+        .collect();
+
     for item in history_arr {
         let mut blocks = Vec::new();
         let role = item
@@ -169,11 +188,16 @@ fn parse_continue_session_file(
                         files,
                     });
 
-                    if let Some(out) = state.get("output").and_then(|v| v.as_str()) {
+                    let output = state.get("output").and_then(output_text);
+                    if let Some(output) = output.filter(|_| !told.contains(call_id.as_str())) {
                         blocks.push(ContentBlock::ToolResult {
                             call_id,
-                            output: Value::String(out.to_string()),
-                            is_error: None,
+                            output: Value::String(output),
+                            is_error: match state["status"].as_str() {
+                                Some("errored") => Some(true),
+                                Some("done") => Some(false),
+                                _ => None,
+                            },
                         });
                     }
                 }

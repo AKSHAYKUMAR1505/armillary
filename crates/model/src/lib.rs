@@ -31,6 +31,11 @@ pub fn normalized_session_id(store_id: &str, native_id: Option<&str>, source_pat
         None => stable_id("session-path", &[store_id, source_path]),
     }
 }
+/// The native id of the turns that a user or the agent took back in a session, see "Turns that were taken
+/// back" in CONTRACT.md.
+pub fn taken_back_id(native_id: &str) -> String {
+    format!("{native_id}#taken-back")
+}
 pub fn stable_message_id(session_id: &str, native_id: &str) -> String {
     stable_id("message", &[session_id, native_id])
 }
@@ -388,17 +393,110 @@ fn tool_text(value: &Value) -> String {
     }
 }
 
-// Codex stores function arguments as one JSON string. Decode that envelope only,
-// never strings inside it. serde_json also rejects nesting beyond its depth limit.
+// Codex stores function arguments as one JSON string. Take the words out of that envelope only,
+// never out of strings inside it. serde_json also rejects nesting beyond its depth limit.
 fn tool_input_text(input: &Value) -> String {
     if let Value::String(text) = input {
-        if text.len() <= 1024 * 1024 && text.trim_start().starts_with(['{', '[']) {
-            if let Ok(decoded @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
-                return tool_text(&decoded);
-            }
+        if text.len() <= 1024 * 1024
+            && text.trim_start().starts_with(['{', '['])
+            && serde_json::from_str::<Value>(text).is_ok()
+        {
+            return json_words(text);
         }
     }
     tool_text(input)
+}
+
+/// The words of a valid JSON text: its strings decoded, and its numbers as they were written. A parsed number would
+/// lose that: 19.90 becomes 19.9, and a long id becomes another one.
+fn json_words(json: &str) -> String {
+    let mut words = Vec::new();
+    let mut rest = json;
+    while let Some(start) = rest.find(|c: char| !c.is_ascii_whitespace() && !"{}[]:,".contains(c)) {
+        rest = &rest[start..];
+        let is_string = rest.starts_with('"');
+        let len = if is_string {
+            let mut escaped = false;
+            rest.bytes()
+                .skip(1)
+                .position(|b| {
+                    let ends = b == b'"' && !escaped;
+                    escaped = b == b'\\' && !escaped;
+                    ends
+                })
+                .map_or(rest.len(), |end| end + 2)
+        } else {
+            rest.find(|c: char| c.is_ascii_whitespace() || "]},".contains(c)).unwrap_or(rest.len())
+        };
+        let (word, after) = rest.split_at(len);
+        let text = if is_string { serde_json::from_str(word).ok() } else { None };
+        words.push(text.unwrap_or_else(|| word.to_string()));
+        rest = after;
+    }
+    words.join(" ")
+}
+
+/// A continued Cline task can hold a tool result that was a list of content parts as that list's
+/// JSON text (legacy-task-handling.ts:32). Index the parts' own text, not the JSON text: in the
+/// JSON text a line break is the two characters \n, and Search would read the first word of the
+/// next line as part of one longer word. Only a list whose every element is a content part as
+/// Cline writes it is decoded, and the words are taken straight from the parsed strings, so no
+/// number, key or other field is ever written again from the parse. Any other string keeps its
+/// text exactly as it is, so every word Search found before is still found. Above either limit
+/// the text is indexed as it is, exactly as before. The structure limit keeps a hostile text from
+/// decoding into far more memory than its own size; it also counts structure characters inside
+/// strings, which only ever sends a text back to the way it was indexed before. serde_json
+/// rejects nesting beyond its depth limit, so deep text falls back the same way.
+const TOOL_RESULT_JSON_BYTES: usize = 16 * 1024 * 1024;
+const TOOL_RESULT_JSON_STRUCTURE: usize = 1_000_000;
+
+fn tool_result_text(output: &Value) -> String {
+    if let Value::String(text) = output {
+        if text.len() <= TOOL_RESULT_JSON_BYTES && text.trim_start().starts_with('[') {
+            let structure = text
+                .bytes()
+                .filter(|&b| matches!(b, b'{' | b'}' | b'[' | b']' | b',' | b':'))
+                .count();
+            if structure <= TOOL_RESULT_JSON_STRUCTURE {
+                if let Ok(Value::Array(parts)) = serde_json::from_str(text) {
+                    if let Some(words) = content_parts_text(&parts) {
+                        return words;
+                    }
+                }
+            }
+        }
+    }
+    tool_text(output)
+}
+
+/// The words of a list of content parts as Cline writes it, or None when the list is empty or any
+/// element is not one, so the caller keeps the raw text. A text part is exactly an object with
+/// "type" "text" and a string "text", taken straight from the parsed string. An image part is
+/// exactly an object with "type" "image" and a base64 "source", and gives no words. Anything else,
+/// such as a part with a title or a url, keeps its raw text, so no word is found less than before.
+fn content_parts_text(parts: &[Value]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut texts = Vec::new();
+    for part in parts {
+        let object = part.as_object()?;
+        match object.get("type").and_then(Value::as_str) {
+            Some("text") if object.len() == 2 => {
+                texts.push(object.get("text").and_then(Value::as_str)?);
+            }
+            Some("image") if object.len() == 2 => {
+                let source = object.get("source").and_then(Value::as_object)?;
+                let known = |k: &String| matches!(k.as_str(), "type" | "media_type" | "data");
+                let base64 = source.get("type").and_then(Value::as_str) == Some("base64");
+                if !base64 || !source.keys().all(known) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(texts.join(" "))
 }
 
 impl ContentBlock {
@@ -409,7 +507,7 @@ impl ContentBlock {
             Self::ToolCall {
                 name, input, files, ..
             } => format!("{} {} {}", name, tool_input_text(input), files.join(" ")),
-            Self::ToolResult { output, .. } => tool_text(output),
+            Self::ToolResult { output, .. } => tool_result_text(output),
             Self::Edit {
                 path,
                 before,
@@ -506,6 +604,83 @@ pub fn session_continues_task(task: &[Message], session: &[Message]) -> bool {
                 ([ContentBlock::Text { text: start }], [ContentBlock::Text { text }]) if text.starts_with(start));
         a.seq == b.seq && a.role == b.role && (a.blocks == b.blocks || finished)
     })
+}
+
+/// The warning Cline appends when an old task is continued (cline/cline@9989d14,
+/// apps/vscode/src/sdk/legacy-task-handling.ts:6-7). A task that stopped right after a tool result has it
+/// merged into its last text message by the initial message sanitizer (initial-message-sanitizer.ts:165-177
+/// there), and the readers join a message's text parts with a newline.
+const LEGACY_RESUME_WARNING: &str = "Warning: this is a legacy conversation, which means tool names may have changed. Please use the most up-to-date tools you are aware of.";
+
+/// Whether a Cline session goes on where a task ended after Cline rewrote the task's history into its own
+/// session shape: every tool result split into its own user message, a list result written as its JSON
+/// text, and a resume warning appended after the old words. The words must come in the same order with the
+/// same roles and the same tool calls and results; message boundaries, message ids and times do not count.
+/// Only the final assistant text of the task may have grown, as in `session_continues_task`, and the final
+/// user text may carry the resume warning merged into it, when the task stopped right after a tool result.
+pub fn cline_session_continues_task(task: &[Message], session: &[Message]) -> bool {
+    cline_shared_words(task, session).1
+}
+
+/// How far a task and a session have the same words, by the rules of `cline_session_continues_task`: for every
+/// text, call and result up to the first difference the places of its two messages, and whether that is all of
+/// the task.
+pub fn cline_shared_words(task: &[Message], session: &[Message]) -> (Vec<(usize, usize)>, bool) {
+    fn units(messages: &[Message]) -> impl Iterator<Item = (usize, &str, &ContentBlock)> {
+        messages.iter().enumerate().flat_map(|(at, m)| {
+            // Both readers join the text ahead of tool blocks. Cline writes the results first.
+            let tools = m.blocks.iter().filter(|b| !matches!(b, ContentBlock::Text { .. }));
+            let text = m.blocks.iter().filter(|b| matches!(b, ContentBlock::Text { .. }));
+            tools.chain(text).map(move |b| (at, m.role.as_str(), b))
+        })
+    }
+    let mut left = units(task).peekable();
+    let mut right = units(session);
+    let mut shared = Vec::new();
+    while let Some((from, role, a)) = left.next() {
+        let Some((to, other_role, b)) = right.next() else { return (shared, false) };
+        if role != other_role {
+            return (shared, false);
+        }
+        if !blocks_same_words(a, b) {
+            // Only the last text can grow. A stopped task can also have the warning
+            // joined to its last user text, with exactly one newline between them.
+            let suffix = left.peek().is_none() && match (a, b) {
+                (ContentBlock::Text { text: start }, ContentBlock::Text { text }) => match role {
+                    "assistant" => task[from].blocks.len() == 1 && text.starts_with(start),
+                    "user" => text.strip_suffix(LEGACY_RESUME_WARNING)
+                        .and_then(|rest| rest.strip_suffix('\n')) == Some(start.as_str()),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !suffix {
+                return (shared, false);
+            }
+        }
+        shared.push((from, to));
+    }
+    (shared, true)
+}
+
+/// Whether two blocks say the same thing. A tool result of a continued task can read as a list in the old
+/// task file and as that list's JSON text in the session, so a string that is exactly the other side's
+/// list compares as the list; anything else compares as it is.
+fn blocks_same_words(a: &ContentBlock, b: &ContentBlock) -> bool {
+    match (a, b) {
+        (
+            ContentBlock::ToolResult { call_id: c1, output: o1, is_error: e1 },
+            ContentBlock::ToolResult { call_id: c2, output: o2, is_error: e2 },
+        ) => c1 == c2 && e1 == e2 && result_output_same_words(o1, o2),
+        _ => a == b,
+    }
+}
+
+fn result_output_same_words(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(_), Value::String(text)) => serde_json::from_str::<Value>(text).ok().as_ref() == Some(a),
+        _ => a == b,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

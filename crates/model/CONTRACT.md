@@ -42,6 +42,9 @@ hashes, platform-native byte encodings or hidden adapter-version inputs.
   explicit missing message-ID pointer never falls back to a session's `id` field.
 - Source: `H("source", [store_id, relative_source_path])`.
 - Native usage observation: `H("usage", [session_id, native_event_id])`.
+- Turns that were taken back: some agents leave them in the file of the session after a
+  rewind. They are a session of their own, with the session's native ID followed by
+  `#taken-back` as native ID and the session as parent, never part of the conversation.
 - Source-position usage: `H("usage-path", [session_id, source_key,
   generation_decimal, record_position_decimal])`.
 - Session-summary usage: `H("usage-summary", [session_id])`.
@@ -172,8 +175,18 @@ An import may replace a session only when it preserves the earlier content.
 - Another file of the same store has every message of a session, in place, and more. The
   session moves to that file. Usage events that only the earlier file had stay counted; when
   another importer version read them, only those at a time the new file has no count for.
-- Cline can give a task new message IDs and times when it continues it in a session. Compare
-  roles and blocks at each position. The final assistant reply may gain text at its end.
+- Cline can give a task new message IDs and times when it continues it in a session of the
+  same store. Compare blocks with their roles in order, putting tool blocks before the joined
+  text of each message. A result list can become the same list encoded as JSON text, and Search
+  indexes that text as the parts' own text when every element is a content part as Cline writes
+  it, within a bounded size; any other text, and anything above the limit, it indexes as it is.
+  The final assistant reply may grow, or the last user text may gain Cline's exact
+  resume warning after a newline. Keep the session if it has the entire task, even across message
+  boundaries. Keep earlier task times and the higher cumulative token counts. A saved copy of that
+  task can go only when its source and original identity are certain, where a saved usage record
+  that names another ID refuses it and with no record the folder ID and the word proof decide, and
+  the session keeps all its words and counts. Each repair updates the document and search index
+  atomically.
 - When two transcripts of Cline, Roo Code, Kilo Code or Continue disagree, both stay. The folder
   order in SPEC.md says which one is the session. The other one is a saved copy under its source
   path ID with no native session ID. Its messages take IDs under that session and its usage stays

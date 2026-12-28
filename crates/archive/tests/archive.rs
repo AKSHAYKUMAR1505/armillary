@@ -207,6 +207,69 @@ fn sessions_query_paging() {
     assert_eq!((m.items[0].seq, m.total), (2, 3));
 }
 #[test]
+fn sessions_come_newest_first_then_by_id_then_those_without_a_time_on_any_page_size() {
+    let a = archive();
+    let mut want = Vec::new();
+    for i in 0..23 {
+        let mut b = batch(1, 1, &format!("p{i}"));
+        // Several share a start, and some have none.
+        b.sessions[0].session.started_at = (i % 5 != 0).then_some(1_700_000_000_000 + i % 4);
+        a.import_batch(&b).unwrap();
+        want.push((std::cmp::Reverse(b.sessions[0].session.started_at), b.sessions[0].session.id.clone()));
+    }
+    want.sort();
+    for size in [1, 4, 23, 200] {
+        let mut got = Vec::new();
+        for offset in (0..23).step_by(size as usize) {
+            let filter = SessionFilter { limit: Some(size), offset: Some(offset), ..Default::default() };
+            got.extend(a.sessions_query(&filter).unwrap().items.into_iter().map(|s| s.id));
+        }
+        assert_eq!(got, want.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>(), "pages of {size}");
+    }
+}
+#[test]
+fn an_older_archive_gets_the_indexes_of_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let b = batch(3, 1, "p");
+    let id = b.sessions[0].session.id.clone();
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    a.import_batch(&b).unwrap();
+    let before = (a.session_activity(&[&id]).unwrap(), a.session_messages(&id).unwrap());
+    drop(a);
+    let made = |db: &rusqlite::Connection| {
+        db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('idx_sessions_list','idx_messages_time')", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX IF EXISTS idx_messages_time; DROP INDEX IF EXISTS idx_sessions_list").unwrap();
+
+    // Another copy of the app writes just then: the archive opens all the same, and the next start makes them.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(before.0, a.session_activity(&[&id]).unwrap());
+    drop(a);
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(made(&db), 0);
+    let a = Archive::open(&path).unwrap();
+    assert_eq!(made(&db), 2);
+    assert_eq!(before, (a.session_activity(&[&id]).unwrap(), a.session_messages(&id).unwrap()));
+    let plan = |sql: &str| {
+        let mut s = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let unset = vec![rusqlite::types::Null; s.parameter_count()];
+        s.query_row(rusqlite::params_from_iter(unset), |r| r.get::<_, String>(3)).unwrap()
+    };
+    let times = plan("SELECT MIN(at),MAX(at) FROM messages WHERE session_id='x'");
+    assert!(times.contains("COVERING INDEX idx_messages_time"), "{times}");
+    for what in ["count(*)", "id"] {
+        let list = plan(&format!(
+            "SELECT {what} FROM sessions WHERE (?1 IS NULL OR agent_id=?1) AND (?2 IS NULL OR project_root=?2) AND (?3 IS NULL OR started_at>=?3) AND (?4 IS NULL OR status=?4) AND (?5 IS NULL OR model=?5) ORDER BY started_at DESC,id LIMIT 200"
+        ));
+        assert!(list.contains("COVERING INDEX idx_sessions_list"), "{list}");
+    }
+    assert_eq!(a.schema_version().unwrap(), 5, "released versions still open it");
+}
+#[test]
 fn search_ranks_messages_with_snippets_and_position() {
     let a = archive();
     let b = batch(2, 1, "p");
@@ -685,7 +748,7 @@ fn search_upgrade_marks_version_two_without_rewriting_clean_hits() {
     ).unwrap();
     a.refresh_search(|| false).unwrap();
     let marked: i64 = db.query_row(
-        "SELECT count(*) FROM search_rows WHERE text_version=3", [], |r| r.get(0)
+        "SELECT count(*) FROM search_rows WHERE text_version=4", [], |r| r.get(0)
     ).unwrap();
     assert_eq!(marked, 4);
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nestedword")), (1, 1));
@@ -740,7 +803,7 @@ fn search_codex_string_arguments() {
 }
 
 #[test]
-fn search_decodes_only_one_bounded_argument_container() {
+fn search_takes_the_words_out_of_one_bounded_argument_container() {
     let rendered = |s: &str| ContentBlock::ToolCall {
         call_id: "c".into(),
         native_id: None,
@@ -748,7 +811,15 @@ fn search_decodes_only_one_bounded_argument_container() {
         input: serde_json::json!(s),
         files: vec![],
     }.search_text();
-    assert_eq!(rendered(r#" ["a\nb", "{\"x\":1}"] "#), "run a\nb {\"x\":1} ");
+    for (input, words) in [
+        (r#" ["a\nb", "{\"x\":1}"] "#, "a\nb {\"x\":1}"),
+        (r#"{"price": 19.90, "id":123456789012345678901234567890,"rate":1.5E+3}"#, "price 19.90 id 123456789012345678901234567890 rate 1.5E+3"),
+        (r#"{"cmd": "echo \"a\\\\\" b", "cwd":"C:\\x\\"}"#, "cmd echo \"a\\\\\" b cwd C:\\x\\"),
+        (r#"["caf\u00e9", "\u6771\u4eac", "\ud83d\ude00", "naïve", "[1,2]:{}", ""]"#, "café 東京 😀 naïve [1,2]:{} "),
+        (r#"{"a":[true,null,{"b":-0.10}],"":{}}"#, "a true null b -0.10 "),
+    ] {
+        assert_eq!(rendered(input), format!("run {words} "), "{input}");
+    }
     for s in [
         r#"echo a\nb"#.to_string(),
         r#""a\nb""#.to_string(),
@@ -757,6 +828,135 @@ fn search_decodes_only_one_bounded_argument_container() {
         format!("{}1{}", "[".repeat(150), "]".repeat(150)),
     ] {
         assert_eq!(rendered(&s), format!("run {s} "));
+    }
+}
+
+#[test]
+fn search_finds_number_words_in_tool_input_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    a.refresh_search(|| false).unwrap();
+    let mut b = batch(1, 1, "p");
+    b.sessions[0].messages[0].blocks = vec![
+        ContentBlock::ToolCall {
+            call_id: "c1".into(),
+            native_id: None,
+            name: "shop".into(),
+            input: serde_json::json!(r#"{"price": 19.90, "tag": "tea"}"#),
+            files: vec![],
+        },
+        ContentBlock::ToolCall {
+            call_id: "c2".into(),
+            native_id: None,
+            name: "lookup".into(),
+            input: serde_json::json!(r#"{"id": 123456789012345678901234567890}"#),
+            files: vec![],
+        },
+        ContentBlock::ToolCall {
+            call_id: "c3".into(),
+            native_id: None,
+            name: "version".into(),
+            input: serde_json::json!(r#"{"release": 1.10}"#),
+            files: vec![],
+        },
+    ];
+    a.import_batch(&b).unwrap();
+    let check = || {
+        for word in ["19.90", "123456789012345678901234567890", "1.10", "tea"] {
+            assert_eq!(hits(&a, word), 1, "{word}");
+        }
+        assert_eq!(hits(&a, "19.9"), 0);
+    };
+    check();
+    // What the last release saved is repaired in the background.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE search_index SET text='price 19.9 tag tea'; UPDATE search_rows SET text_version=3;").unwrap();
+    assert_eq!(hits(&a, "19.90"), 0);
+    a.refresh_search(|| false).unwrap();
+    check();
+}
+
+#[test]
+fn search_decodes_only_one_bounded_result_list() {
+    let rendered = |s: &str| ContentBlock::ToolResult {
+        call_id: "c".into(),
+        output: serde_json::json!(s),
+        is_error: None,
+    }
+    .search_text();
+    // A list that is not content parts keeps its text exactly as it is.
+    assert_eq!(rendered(r#"["a\nb", "c"]"#), r#"["a\nb", "c"]"#);
+    // A list of content parts as Cline writes it is indexed as the parts' own text, taken
+    // straight from the parsed strings: the line break becomes a real one, and a picture part
+    // gives no words.
+    let parts = rendered(
+        r#"[{"type":"text","text":"a\nb"},{"type":"image","source":{"type":"base64","data":"AA=="}}]"#,
+    );
+    assert_eq!(parts, "a\nb");
+    assert_eq!(
+        rendered(r#"[{"type":"image","source":{"type":"base64","data":"AA=="}}]"#),
+        ""
+    );
+    // A large picture result above 1 MiB still decodes, so the word after the line break is found.
+    let large = format!(
+        r#"[{{"type":"text","text":"firstline\nscreenshotword"}},{{"type":"image","source":{{"type":"base64","data":"{}"}}}}]"#,
+        "A".repeat(2 * 1024 * 1024)
+    );
+    assert!(rendered(&large).contains("firstline\nscreenshotword"));
+    // Every other string keeps its text exactly as it is, so no word is found less than on main:
+    // numbers and ids in any other JSON list, a list with one element that is not a content part,
+    // a text part with another key or a non-string text, an empty list, and anything not parseable
+    // or above either limit, where even a decodable shape keeps its text.
+    let mut over_bytes = String::from(r#"[{"type":"text","text":""#);
+    over_bytes.push_str(&"x".repeat(16 * 1024 * 1024 + 1));
+    over_bytes.push_str(r#""}]"#);
+    let mut over_structure = String::from(r#"[{"type":"text","text":""#);
+    over_structure.push_str(&"{".repeat(1_000_001));
+    over_structure.push_str(r#""}]"#);
+    for s in [
+        r#"[{"item":"tea","price":19.90}]"#.to_string(),
+        r#"[{"v":1.50}]"#.to_string(),
+        r#"[{"id":123456789012345678901234567890}]"#.to_string(),
+        r#"[{"type":"text","text":"a\nb"},"not a part"]"#.to_string(),
+        r#"[{"type":"text","text":"a\nb","extra":1}]"#.to_string(),
+        r#"[{"type":"text","text":42}]"#.to_string(),
+        r#"[{"type":"image","title":"Sunset","url":"https://example.com/a.png"}]"#.to_string(),
+        r#"[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]"#.to_string(),
+        r#"[{"type":"image","source":{"type":"base64","data":"AA==","title":"Sunset"}}]"#.to_string(),
+        r#"[]"#.to_string(),
+        r#"echo a\nb"#.to_string(),
+        r#"{"a": "b\nc"}"#.to_string(),
+        r#"[1, 2"#.to_string(),
+        format!("{}1{}", "[".repeat(150), "]".repeat(150)),
+        over_bytes,
+        over_structure,
+    ] {
+        assert_eq!(rendered(&s), s);
+    }
+}
+
+/// Numbers and ids in a tool result that is JSON text but not a list of content parts stay
+/// findable in Search exactly as on main, word for word.
+#[test]
+fn search_finds_number_words_in_plain_json_results() {
+    let a = archive();
+    let mut b = batch(2, 1, "p");
+    for (call, output) in [
+        ("c1", r#"[{"item":"tea","price":19.90}]"#),
+        ("c2", r#"[{"v":1.50}]"#),
+        ("c3", r#"[{"id":123456789012345678901234567890}]"#),
+    ] {
+        b.sessions[0].messages[1].blocks.push(ContentBlock::ToolResult {
+            call_id: call.into(),
+            output: serde_json::json!(output),
+            is_error: None,
+        });
+    }
+    a.import_batch(&b).unwrap();
+    for word in ["19.90", "1.50", "123456789012345678901234567890", "tea"] {
+        assert_eq!(hits(&a, word), 1, "{word}");
     }
 }
 
@@ -840,7 +1040,7 @@ fn search_upgrade_stops_inside_one_session_and_resumes_only_unfinished_rows() {
     assert!((1..48).contains(&done), "stopped after {done} of 48 rows");
     assert_eq!(count("oldword"), 48 - done);
     assert_eq!(count("shared"), 48);
-    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
+    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=4
                       BEGIN SELECT RAISE(ABORT,'already done'); END;
                       CREATE TRIGGER keep_row BEFORE DELETE ON search_rows
                       BEGIN SELECT RAISE(ABORT,'whole session rewrite'); END;").unwrap();
@@ -880,7 +1080,7 @@ fn search_upgrade_stops_and_resumes_between_sessions() {
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nzebraflag")), (1, 2));
     drop(a);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
+    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=4
                       BEGIN SELECT RAISE(ABORT, 'repeated session'); END;").unwrap();
     let reopened = Archive::open(&path).unwrap();
     reopened.refresh_search(|| false).unwrap();
@@ -926,7 +1126,7 @@ fn search_upgrade_locked_schema_does_not_block_open_or_require_a_marker_for_impo
         BEGIN SELECT RAISE(ABORT, 'rewriting an ordinary session'); END;").unwrap();
     a.refresh_search(|| false).unwrap();
     assert_eq!(hits(&a, "zebraflag"), 1);
-    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=3",
+    assert_eq!(writer.query_row("SELECT count(*) FROM search_rows WHERE text_version=4",
                                [], |r| r.get::<_, i64>(0)).unwrap(), 5);
 }
 

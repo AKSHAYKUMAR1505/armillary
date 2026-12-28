@@ -790,8 +790,15 @@ export async function sessionsQuery(filter?: SessionFilter): Promise<Page<Sessio
   return getArchiveClient().sessions_query(filter);
 }
 
-/** Every session matching the filter, fetched page by page (MAX_PAGE each), up to `max`. */
-export async function sessionsQueryAll(filter: SessionFilter = {}, max = 5000): Promise<Page<SessionRow>> {
+/**
+ * Every session matching the filter, fetched page by page (MAX_PAGE each), up to `max`. When more pages follow,
+ * `onFirst` gets the first one at once, so a view need not wait for the rest of a long list.
+ */
+export async function sessionsQueryAll(
+  filter: SessionFilter = {},
+  max = 5000,
+  onFirst?: (page: Page<SessionRow>) => void,
+): Promise<Page<SessionRow>> {
   const start = filter.offset ?? 0;
   const client = getArchiveClient();
   // An import can shift offset boundaries between calls. Restart from the original
@@ -810,7 +817,10 @@ export async function sessionsQueryAll(filter: SessionFilter = {}, max = 5000): 
       for (const row of page.items) items.set(row.id, row);
       if (!last && items.size !== read) break;
       const done = start + read >= total || read >= max;
-      if (!done && page.items.length) continue;
+      if (!done && page.items.length) {
+        if (attempt === 1 && read === page.items.length) onFirst?.(page);
+        continue;
+      }
       if (!done && !last) break;
       const rows = [...items.values()].slice(0, max);
       return { items: rows, total, limit: rows.length, offset: start };
