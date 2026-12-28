@@ -14,7 +14,6 @@ use crate::model::{
 use crate::modules::{extract_files_from_value, table_columns, table_exists};
 use crate::readers::jsonl::ReaderError;
 use rusqlite::Connection;
-use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
 pub fn read_from_snapshot(
@@ -150,7 +149,6 @@ pub fn read_from_snapshot(
             let has_active = msg_cols.contains("active");
             let has_compacted = msg_cols.contains("compacted");
             let has_message_uid = msg_cols.contains("message_uid");
-            let has_display_identity = msg_cols.contains("display_identity");
             let has_display_order = msg_cols.contains("display_order");
             let has_tool_call_uids = msg_cols.contains("tool_call_uids");
             let has_tool_call_uid = msg_cols.contains("tool_call_uid");
@@ -160,7 +158,7 @@ pub fn read_from_snapshot(
             // which are shown and which were taken back is decided below by Hermes' own display
             // rules, so that taken back turns can be kept in a session of their own.
             let msg_sql = format!(
-                "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY id ASC",
+                "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY id ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content { "content" } else { "NULL" },
                 if has_tool_name { "tool_name" } else { "NULL" },
@@ -170,7 +168,6 @@ pub fn read_from_snapshot(
                 if has_active { "active" } else { "NULL" },
                 if has_compacted { "compacted" } else { "NULL" },
                 if has_message_uid { "message_uid" } else { "NULL" },
-                if has_display_identity { "display_identity" } else { "NULL" },
                 if has_display_order { "display_order" } else { "NULL" },
                 if has_tool_call_uids { "tool_call_uids" } else { "NULL" },
                 if has_tool_call_uid { "tool_call_uid" } else { "NULL" },
@@ -179,11 +176,6 @@ pub fn read_from_snapshot(
             let mut rows: Vec<HermRow> = Vec::new();
             if let Ok(mut msg_stmt) = conn.prepare(&msg_sql) {
                 if let Ok(m_rows) = msg_stmt.query_map([&raw_id], |m_row| {
-                    let display_identity = match m_row.get::<_, Option<SqlValue>>(10).ok().flatten() {
-                        Some(SqlValue::Blob(b)) => Some(b),
-                        Some(SqlValue::Text(t)) => Some(t.into_bytes()),
-                        _ => None,
-                    };
                     Ok(HermRow {
                         id: m_row.get(0)?,
                         role: m_row.get(1).ok(),
@@ -195,10 +187,9 @@ pub fn read_from_snapshot(
                         active: m_row.get(7).ok(),
                         compacted: m_row.get(8).ok(),
                         message_uid: m_row.get(9).ok(),
-                        display_identity,
-                        display_order: m_row.get(11).ok(),
-                        tool_call_uids: m_row.get(12).ok(),
-                        tool_call_uid: m_row.get(13).ok(),
+                        display_order: m_row.get(10).ok(),
+                        tool_call_uids: m_row.get(11).ok(),
+                        tool_call_uid: m_row.get(12).ok(),
                     })
                 }) {
                     for m_res in m_rows.flatten() {
@@ -278,11 +269,11 @@ pub fn read_from_snapshot(
         // The turns that were taken back go in a session of their own beside the conversation,
         // as the engine does for Qwen and Gemini (normalize_apart in crates/adapters/src/engine.rs).
         // Only what is really gone from Hermes' own display is taken back: a logical message
-        // whose newest copy is removed (display_partition above). Compaction originals that have
-        // a live copy are superseded generations, not taken back turns, and are not emitted.
-        // The archive moves taken back rows there from the conversation on the next import
-        // (set_taken_back_apart in crates/archive/src/archive.rs), so nothing already stored is
-        // lost. Tokens stay with the conversation: Hermes stores them cumulatively per session.
+        // whose newest copy is removed (display_partition above). A compaction original whose
+        // carrier has other words stays in the conversation at its own place; no stored words
+        // are lost. The archive moves taken back rows there from the conversation on the next
+        // import (set_taken_back_apart in crates/archive/src/archive.rs). Tokens stay with the
+        // conversation: Hermes stores them cumulatively per session.
         if !taken_back_messages.is_empty() {
             let back_native_id = taken_back_id(&raw_id);
             let back_session_id = normalized_session_id(
@@ -377,30 +368,79 @@ struct HermRow {
     active: Option<i64>,
     compacted: Option<i64>,
     message_uid: Option<String>,
-    display_identity: Option<Vec<u8>>,
     display_order: Option<i64>,
     tool_call_uids: Option<String>,
     tool_call_uid: Option<String>,
 }
 
-/// The copy identity of a row. Copies of one logical message share its message_uid, or, when a
-/// row has none, its stored display_identity (the hash of its display dedupe key,
-/// persistence/sqlite/conversation/_store/messages.py:1060-1078, _schema_ddl.py:300). A row with
-/// neither is a logical message of its own.
+/// The content of a row that must be equal for two rows sharing a message_uid to be copies of
+/// one logical message. Role, text and tool calls must match; a summary carrier with other
+/// words is a message of its own and is not folded onto the original.
 #[derive(PartialEq, Eq, Hash)]
-enum CopyKey {
-    Uid(String),
-    Identity(Vec<u8>),
-    Row(i64),
+struct ContentKey {
+    role: Option<String>,
+    content: Option<String>,
+    tool_calls: Option<String>,
 }
 
-fn copy_key(row: &HermRow) -> CopyKey {
-    if let Some(uid) = row.message_uid.as_deref().filter(|u| !u.is_empty()) {
-        CopyKey::Uid(uid.to_string())
-    } else if let Some(identity) = row.display_identity.as_ref().filter(|d| !d.is_empty()) {
-        CopyKey::Identity(identity.clone())
-    } else {
-        CopyKey::Row(row.id)
+fn content_key(row: &HermRow) -> ContentKey {
+    ContentKey {
+        role: row.role.clone(),
+        content: row.content.clone(),
+        tool_calls: row.tool_calls_raw.clone(),
+    }
+}
+
+/// The display dedupe key inputs, as upstream `_display_dedupe_key` computes them
+/// (persistence/sqlite/conversation/_store/messages.py:1052-1069). Rows with equal inputs are
+/// copies of one logical message, across segments and across uid backfills. The stored
+/// display_identity is the hash of these inputs; we compare the inputs directly. For an
+/// assistant row whose tool calls all carry an id, upstream uses the stable tool key
+/// (identity.py:97-109): the call ids instead of the arguments a prune rewrites.
+#[derive(PartialEq, Eq, Hash)]
+enum DisplayKey {
+    Full {
+        role: Option<String>,
+        content: Option<String>,
+        ts_bits: Option<u64>,
+        tool_call_id: Option<String>,
+        tool_calls: Option<String>,
+        tool_name: Option<String>,
+    },
+    StableTool {
+        ts_bits: Option<u64>,
+        tool_call_id: Option<String>,
+        call_ids: Vec<String>,
+        tool_name: Option<String>,
+    },
+}
+
+fn display_key(row: &HermRow) -> DisplayKey {
+    if row.role.as_deref() == Some("assistant") {
+        if let Some(raw_tc) = &row.tool_calls_raw {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw_tc) {
+                let ids: Vec<Option<String>> = arr
+                    .iter()
+                    .map(|tc| tc.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                    .collect();
+                if !ids.is_empty() && ids.iter().all(|id| id.is_some()) {
+                    return DisplayKey::StableTool {
+                        ts_bits: row.ts.map(|t| t.to_bits()),
+                        tool_call_id: row.tool_call_id.clone(),
+                        call_ids: ids.into_iter().map(|id| id.unwrap()).collect(),
+                        tool_name: row.tool_name.clone(),
+                    };
+                }
+            }
+        }
+    }
+    DisplayKey::Full {
+        role: row.role.clone(),
+        content: row.content.clone(),
+        ts_bits: row.ts.map(|t| t.to_bits()),
+        tool_call_id: row.tool_call_id.clone(),
+        tool_calls: row.tool_calls_raw.clone(),
+        tool_name: row.tool_name.clone(),
     }
 }
 
@@ -408,10 +448,12 @@ fn copy_key(row: &HermRow) -> CopyKey {
 /// (persistence/sqlite/conversation/_store/messages.py:1144-1216): rows come in id order; the
 /// display set is the active or compacted rows (messages_sql.py:53), and a removed row
 /// (active = 0, compacted = 0) never shows, it only hides its logical message when it is the
-/// newest copy. A logical message shows once, the live row first, then the newest, ordered by
-/// its first copy's display_order (else its id). Only a message whose newest copy is removed is
-/// really gone from the display; those turns are taken back. Returns the rows of the
-/// conversation and of the taken back turns, each in display order.
+/// newest copy. Copies of one logical message share the display key, or a message_uid with
+/// equal content; a summary carrier with other words is a message of its own and stays beside
+/// the original, so no stored words are lost. Copies with equal content show once, the live row
+/// first, then the newest, ordered by the first copy's display_order (else its id). Only a
+/// message whose newest copy is removed is really gone from the display; those turns are taken
+/// back. Returns the rows of the conversation and of the taken back turns, each in display order.
 fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, Vec<&HermRow>) {
     let removed = |r: &HermRow| {
         r.active.unwrap_or(1) == 0 && (!has_compacted || r.compacted.unwrap_or(0) == 0)
@@ -419,17 +461,63 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     let in_display = |r: &HermRow| {
         r.active.unwrap_or(1) == 1 || (has_compacted && r.compacted.unwrap_or(0) == 1)
     };
-    let mut groups: Vec<Vec<&HermRow>> = Vec::new();
-    let mut index: std::collections::HashMap<CopyKey, usize> = std::collections::HashMap::new();
-    for row in rows {
-        let next = groups.len();
-        let i = *index.entry(copy_key(row)).or_insert(next);
-        if i == next {
-            groups.push(vec![row]);
-        } else {
-            groups[i].push(row);
+
+    // Union-find over the rows: copies of one logical message share the display key (across
+    // segments and uid backfills) or a message_uid with equal content (within one generation).
+    let n = rows.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        if parent[x] != x {
+            parent[x] = find(parent, parent[x]);
+        }
+        parent[x]
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra != rb {
+            parent[ra] = rb;
         }
     }
+
+    let mut by_display: std::collections::HashMap<DisplayKey, usize> =
+        std::collections::HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let key = display_key(row);
+        match by_display.get(&key) {
+            Some(&j) => union(&mut parent, i, j),
+            None => {
+                by_display.insert(key, i);
+            }
+        }
+    }
+
+    let mut by_uid: std::collections::HashMap<(String, ContentKey), usize> =
+        std::collections::HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(uid) = row.message_uid.as_deref().filter(|u| !u.is_empty()) {
+            let key = (uid.to_string(), content_key(row));
+            match by_uid.get(&key) {
+                Some(&j) => union(&mut parent, i, j),
+                None => {
+                    by_uid.insert(key, i);
+                }
+            }
+        }
+    }
+
+    let mut groups: Vec<Vec<&HermRow>> = Vec::new();
+    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let root = find(&mut parent, i);
+        let next = groups.len();
+        let gi = *index.entry(root).or_insert(next);
+        if gi == next {
+            groups.push(vec![row]);
+        } else {
+            groups[gi].push(row);
+        }
+    }
+
     let mut conversation: Vec<(i64, &HermRow)> = Vec::new();
     let mut taken_back: Vec<(i64, &HermRow)> = Vec::new();
     for group in &groups {

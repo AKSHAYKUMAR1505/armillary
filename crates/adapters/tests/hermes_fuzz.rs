@@ -338,6 +338,7 @@ struct GenRow {
     display_order: Option<i64>,
     active: i64,
     compacted: i64,
+    ts: f64,
     calls: Vec<GenCall>,
     result: Option<GenResult>,
 }
@@ -423,7 +424,7 @@ fn push_row(sql: &mut String, rows: &mut Vec<GenRow>, mut r: GenRow, uids_json: 
         esc(&r.content),
         r.result.as_ref().map(|res| format!("'{}'", res.provider_id)).unwrap_or("NULL".into()),
         tool_calls,
-        1000.0 + r.id as f64,
+        r.ts,
         r.active,
         r.compacted,
         r.identity.map(|k| format!("X'{:04X}'", k)).unwrap_or("NULL".into()),
@@ -464,9 +465,12 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
             4 => vec![(0, 0), (0, 0)],
             _ => vec![(0, 1), (0, 0)],
         };
-        // Clones are byte-exact copies; a carrier has a content of its own.
+        // Clones are byte-exact copies and share the timestamp (the protected tail is copied
+        // into each generation: same role/content/timestamp); a carrier has a content and a
+        // timestamp of its own.
         let shared = text(rng);
         let first_id = rows.len() as i64 + 1;
+        let shared_ts = 1000.0 + first_id as f64;
         let display_order = match rng.below(10) {
             0..=5 => Some(first_id),
             6..=7 => Some(first_id + 1 + rng.below(3) as i64),
@@ -474,10 +478,16 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
         };
         let role: &'static str = if rng.chance(1, 2) { "user" } else { "assistant" };
         for (copy_index, (active, compacted)) in copies.iter().enumerate() {
-            let content = if copies.len() > 1 && shape != 1 && shape != 4 {
+            let is_clone = shape == 1 || shape == 4;
+            let content = if copies.len() > 1 && !is_clone {
                 text(rng)
             } else {
                 shared.clone()
+            };
+            let ts = if is_clone {
+                shared_ts
+            } else {
+                1000.0 + (first_id + copy_index as i64) as f64
             };
             // Tool calls on assistant rows, with provider ids from a small pool so they repeat.
             let mut calls = Vec::new();
@@ -509,6 +519,7 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
                     display_order,
                     active: *active,
                     compacted: *compacted,
+                    ts,
                     calls: calls.clone(),
                     result: None,
                 },
@@ -519,6 +530,7 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
                 if rng.chance(1, 3) {
                     let removed = rng.chance(1, 5);
                     let result_uid = format!("r{}_{}", rows.len(), call.provider_id);
+                    let result_ts = 1000.0 + (rows.len() as i64 + 1) as f64;
                     push_row(
                         &mut sql,
                         &mut rows,
@@ -531,6 +543,7 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
                             display_order: None,
                             active: if removed { 0 } else { 1 },
                             compacted: 0,
+                            ts: result_ts,
                             calls: Vec::new(),
                             result: Some(GenResult {
                                 provider_id: call.provider_id.clone(),
@@ -548,33 +561,136 @@ fn build_display_history(rng: &mut Rng) -> (String, Vec<GenRow>) {
 
 /// The independent copy of Hermes' display rules, written from
 /// persistence/sqlite/conversation/_store/messages.py (_dedupe_display_generations, 1144-1216;
-/// display set in messages_sql.py:53) and not from the reader: rows in id order; copies of one
-/// logical message share its message_uid, else its display_identity; a removed row (active = 0,
-/// compacted = 0) never shows and hides its logical message when it is the newest copy; a
-/// message shows once, the live row first, then the newest, ordered by its first copy's
-/// display_order (else id). Returns the native ids of the conversation and of the taken back
-/// turns, in display order.
+/// _display_dedupe_key, 1052-1069; display set in messages_sql.py:53) and not from the reader.
+/// Rows in id order; copies of one logical message share the display key inputs (role, content,
+/// timestamp, tool_call_id, tool_calls, tool_name) or a message_uid with equal content (role,
+/// content, tool_calls); a summary carrier with other words is a message of its own. A removed
+/// row (active = 0, compacted = 0) never shows and hides its logical message when it is the
+/// newest copy; a message shows once, the live row first, then the newest, ordered by its first
+/// copy's display_order (else id). Returns the native ids of the conversation and of the taken
+/// back turns, in display order.
 fn reference(rows: &[GenRow]) -> (Vec<String>, Vec<String>) {
     let removed = |r: &GenRow| r.active == 0 && r.compacted == 0;
     let in_display = |r: &GenRow| r.active == 1 || r.compacted == 1;
-    let key = |r: &GenRow| match (&r.uid, r.identity) {
-        (Some(u), _) if !u.is_empty() => format!("u{u}"),
-        (_, Some(i)) => format!("i{i}"),
-        _ => format!("r{}", r.id),
-    };
-    let mut order: Vec<String> = Vec::new();
-    let mut members: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        let k = key(r);
-        if !members.contains_key(&k) {
-            order.push(k.clone());
+
+    // The display key inputs, as upstream `_display_dedupe_key` computes them. The generator
+    // always writes tool_calls in the OpenAI function shape with an id per call, so an assistant
+    // row whose calls all carry an id uses the stable tool key (identity.py:97-109).
+    let display_key = |r: &GenRow| -> String {
+        let tool_call_id = r.result.as_ref().map(|res| res.provider_id.clone());
+        if r.role == "assistant" && !r.calls.is_empty() {
+            let ids: Vec<&str> = r.calls.iter().map(|c| c.provider_id.as_str()).collect();
+            return format!(
+                "stable:{:?}:{:?}:{:?}",
+                r.ts.to_bits(),
+                tool_call_id,
+                ids
+            );
         }
-        members.entry(k).or_default().push(i);
+        let tool_calls_json = if r.calls.is_empty() {
+            None
+        } else {
+            Some(
+                r.calls
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.provider_id,
+                            "type": "function",
+                            "function": {"name": c.name, "arguments": c.input}
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        format!(
+            "full:{}:{}:{:?}:{:?}:{:?}:{}",
+            r.role,
+            r.content,
+            r.ts.to_bits(),
+            tool_call_id,
+            tool_calls_json,
+            "null"
+        )
+    };
+
+    // The content key: role, content and tool calls must be equal for uid-sharing rows to be
+    // copies. A summary carrier with other words is not folded onto the original.
+    let content_key = |r: &GenRow| -> String {
+        let tool_calls_json = if r.calls.is_empty() {
+            None
+        } else {
+            Some(
+                r.calls
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.provider_id,
+                            "type": "function",
+                            "function": {"name": c.name, "arguments": c.input}
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        format!("{}:{}:{:?}", r.role, r.content, tool_calls_json)
+    };
+
+    // Union-find: rows that share the display key, or a message_uid with equal content, are
+    // copies of one logical message.
+    let n = rows.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        if parent[x] != x {
+            parent[x] = find(parent, parent[x]);
+        }
+        parent[x]
     }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    }
+
+    let mut by_display: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        let k = display_key(r);
+        match by_display.get(&k) {
+            Some(&j) => union(&mut parent, i, j),
+            None => {
+                by_display.insert(k, i);
+            }
+        }
+    }
+
+    let mut by_uid: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let Some(uid) = r.uid.as_deref().filter(|u| !u.is_empty()) {
+            let k = (uid.to_string(), content_key(r));
+            match by_uid.get(&k) {
+                Some(&j) => union(&mut parent, i, j),
+                None => {
+                    by_uid.insert(k, i);
+                }
+            }
+        }
+    }
+
+    let mut order: Vec<usize> = Vec::new();
+    let mut members: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for (i, _) in rows.iter().enumerate() {
+        let root = find(&mut parent, i);
+        if !members.contains_key(&root) {
+            order.push(root);
+        }
+        members.entry(root).or_default().push(i);
+    }
+
     let mut conv: Vec<(i64, i64, String)> = Vec::new();
     let mut back: Vec<(i64, i64, String)> = Vec::new();
-    for k in order {
-        let g = &members[&k];
+    for root in order {
+        let g = &members[&root];
         let position = g
             .iter()
             .map(|&i| rows[i].display_order.unwrap_or(rows[i].id))

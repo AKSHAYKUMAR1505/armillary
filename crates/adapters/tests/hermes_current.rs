@@ -492,10 +492,11 @@ fn a_compaction_original_with_a_live_copy_is_not_archived_twice() {
 }
 
 /// A compaction carrier keeps its message's message_uid but not its content; the original is
-/// archived as compacted and the carrier is live (_store/messages.py:1128-1142). The display
-/// shows the logical message once, the live row first.
+/// archived as compacted and the carrier is live (_store/messages.py:1128-1142). The carrier
+/// has OTHER words, so it is a message of its own: the original stays in the conversation at
+/// its own place and the carrier follows at its own place. No stored words are lost.
 #[test]
-fn a_logical_message_shows_once_the_live_row_first() {
+fn a_summary_carrier_with_other_words_keeps_the_original_beside_it() {
     let sessions = read(&format!(
         r#"{SCHEMA_UID}
         INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
@@ -507,10 +508,14 @@ fn a_logical_message_shows_once_the_live_row_first() {
     ));
     assert_eq!(sessions.len(), 1);
     let native_ids: Vec<_> = sessions[0].messages.iter().map(|m| m.native_id.as_deref()).collect();
-    assert_eq!(native_ids, [Some("2"), Some("3")]);
+    assert_eq!(native_ids, [Some("1"), Some("2"), Some("3")]);
     assert_eq!(
         blocks(&sessions[0]),
-        ["text:a summary that carries it", "text:next question"]
+        [
+            "text:the full original question",
+            "text:a summary that carries it",
+            "text:next question"
+        ]
     );
 }
 
@@ -620,11 +625,11 @@ fn a_message_whose_newest_copy_is_removed_is_taken_back_once() {
 }
 
 /// The original was archived as compacted (still in the display set), then the carrier was
-/// rewound. The newest copy is removed, so the message is gone from the display; the taken back
-/// session keeps the generation the display last showed, the one in the display set, with the
-/// full text.
+/// rewound. The carrier has other words, so it is a message of its own: the original stays in
+/// the conversation (compacted rows are in the display set), and the removed carrier goes to
+/// the taken back session. No stored words are lost.
 #[test]
-fn a_taken_back_message_keeps_the_generation_the_display_last_showed() {
+fn a_rewound_summary_carrier_goes_to_taken_back_the_original_stays() {
     let sessions = read(&format!(
         r#"{SCHEMA_UID}
         INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
@@ -636,17 +641,20 @@ fn a_taken_back_message_keeps_the_generation_the_display_last_showed() {
     ));
     assert_eq!(sessions.len(), 2);
     let conversation = sessions.iter().find(|s| s.session.native_parent_id.is_none()).unwrap();
-    assert_eq!(blocks(conversation), ["text:live question"]);
+    assert_eq!(
+        blocks(conversation),
+        ["text:the full original answer", "text:live question"]
+    );
     let back = sessions.iter().find(|s| s.session.native_parent_id.is_some()).unwrap();
-    assert_eq!(blocks(back), ["text:the full original answer"]);
+    assert_eq!(blocks(back), ["text:a summary carrier"]);
     let back_native_ids: Vec<_> = back.messages.iter().map(|m| m.native_id.as_deref()).collect();
-    assert_eq!(back_native_ids, [Some("1")]);
+    assert_eq!(back_native_ids, [Some("2")]);
 }
 
-/// A database with the active and compacted columns but no uid columns reads as before: every
-/// row is its own logical message.
+/// Rows with different content are messages of their own, with or without a uid: the display
+/// key inputs differ, so they are not copies.
 #[test]
-fn rows_without_uid_or_identity_are_their_own_message() {
+fn rows_with_different_content_are_their_own_message() {
     let sessions = read(&format!(
         r#"{SCHEMA_UID}
         INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
@@ -662,16 +670,19 @@ fn rows_without_uid_or_identity_are_their_own_message() {
     assert_eq!(blocks(back), ["text:taken back question"]);
 }
 
-/// Rows without a message_uid fold by their stored display_identity, the hash of the display
-/// dedupe key (_store/messages.py:1060-1078): a removed copy with a live copy is not taken back.
+/// Rows without a message_uid are found as copies by their display key inputs (role, content,
+/// timestamp, tool_call_id, tool_calls, tool_name), as upstream `_display_dedupe_key` computes
+/// them (_store/messages.py:1052-1069): a removed copy with a live copy is not taken back.
+/// Compaction copies share the same timestamp (the protected tail is copied into each
+/// generation: same role/content/timestamp, different active/id).
 #[test]
-fn display_identity_groups_copies_when_the_uid_is_absent() {
+fn display_key_groups_copies_when_the_uid_is_absent() {
     let sessions = read(&format!(
         r#"{SCHEMA_UID}
         INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
         INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
             ('s1', 'user', 'same words', 1001.0, 0, 0, X'01', 1, NULL),
-            ('s1', 'user', 'same words', 1002.0, 1, 0, X'01', 1, NULL),
+            ('s1', 'user', 'same words', 1001.0, 1, 0, X'01', 1, NULL),
             ('s1', 'user', 'other words', 1003.0, 1, 0, X'02', 3, NULL);
         "#
     ));
@@ -679,4 +690,86 @@ fn display_identity_groups_copies_when_the_uid_is_absent() {
     let native_ids: Vec<_> = sessions[0].messages.iter().map(|m| m.native_id.as_deref()).collect();
     assert_eq!(native_ids, [Some("2"), Some("3")]);
     assert_eq!(blocks(&sessions[0]), ["text:same words", "text:other words"]);
+}
+
+/// Legacy rows with a NULL uid and no stored identity are found as copies by their display key
+/// inputs alone: same role, content and timestamp means copies of one logical message, shown
+/// once, the live row first. This is the normal state of a database Hermes has not backfilled
+/// yet (_schema.py:1321-1350).
+#[test]
+fn null_uid_pair_with_equal_display_key_inputs_is_one_logical_message() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
+            ('s1', 'user', 'legacy question', 1001.0, 0, 0, NULL, NULL, NULL),
+            ('s1', 'user', 'legacy question', 1001.0, 1, 0, NULL, NULL, NULL),
+            ('s1', 'user', 'live question', 1002.0, 1, 0, NULL, NULL, NULL);
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    let native_ids: Vec<_> = sessions[0].messages.iter().map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(native_ids, [Some("2"), Some("3")]);
+    assert_eq!(blocks(&sessions[0]), ["text:legacy question", "text:live question"]);
+}
+
+/// The uid backfill mints a random uid per row (_schema.py:1342-1344), so exact pre-uid copies
+/// can end up with different uids. They are still found as copies by their display key inputs:
+/// same role, content and timestamp, shown once, the live row first.
+#[test]
+fn copies_with_different_backfilled_uids_are_found_by_their_display_key() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
+            ('s1', 'user', 'backfilled question', 1001.0, 0, 0, NULL, NULL, 'uid-a'),
+            ('s1', 'user', 'backfilled question', 1001.0, 1, 0, NULL, NULL, 'uid-b'),
+            ('s1', 'user', 'live question', 1002.0, 1, 0, NULL, NULL, 'uid-c');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    let native_ids: Vec<_> = sessions[0].messages.iter().map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(native_ids, [Some("2"), Some("3")]);
+    assert_eq!(blocks(&sessions[0]), ["text:backfilled question", "text:live question"]);
+}
+
+/// Identical texts the user sent twice on purpose at different times are two messages, not
+/// copies: the display key includes the timestamp, so different times mean different keys.
+#[test]
+fn identical_texts_at_different_times_stay_two_messages() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
+            ('s1', 'user', 'hello again', 1001.0, 1, 0, NULL, NULL, 'uid-a'),
+            ('s1', 'user', 'hello again', 1002.0, 1, 0, NULL, NULL, 'uid-b');
+        "#
+    ));
+    assert_eq!(sessions.len(), 1);
+    let native_ids: Vec<_> = sessions[0].messages.iter().map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(native_ids, [Some("1"), Some("2")]);
+    assert_eq!(blocks(&sessions[0]), ["text:hello again", "text:hello again"]);
+}
+
+/// Undo after a NULL-uid copy pair: both copies are rewound (active = 0, compacted = 0). The
+/// logical message is gone from the display, so it is taken back once, not once per physical
+/// copy.
+#[test]
+fn undo_after_a_null_uid_copy_pair_is_taken_back_once() {
+    let sessions = read(&format!(
+        r#"{SCHEMA_UID}
+        INSERT INTO sessions VALUES ('s1', 1000.0, 2000.0, 'model-x', '/work', 'Fix', 100, 50, 'completed');
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, display_order, message_uid) VALUES
+            ('s1', 'user', 'undo this', 1001.0, 0, 0, NULL, NULL, NULL),
+            ('s1', 'user', 'undo this', 1001.0, 0, 0, NULL, NULL, NULL),
+            ('s1', 'user', 'live question', 1002.0, 1, 0, NULL, NULL, NULL);
+        "#
+    ));
+    assert_eq!(sessions.len(), 2);
+    let conversation = sessions.iter().find(|s| s.session.native_parent_id.is_none()).unwrap();
+    assert_eq!(blocks(conversation), ["text:live question"]);
+    let back = sessions.iter().find(|s| s.session.native_parent_id.is_some()).unwrap();
+    assert_eq!(blocks(back), ["text:undo this"]);
+    let back_native_ids: Vec<_> = back.messages.iter().map(|m| m.native_id.as_deref()).collect();
+    assert_eq!(back_native_ids, [Some("2")]);
 }
