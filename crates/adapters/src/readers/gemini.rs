@@ -29,13 +29,14 @@ struct Said {
 }
 
 /// Names the parent of a subagent's chat, and tells which records were taken back.
-pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
+pub(crate) fn project(rows: &mut Vec<Value>, path: &str) -> Vec<bool> {
     name_parent(rows, path);
     let mut gone = vec![false; rows.len()];
     let mut live: Vec<Turn> = Vec::new();
     let mut places = HashMap::new();
     let mut last_patch = 0;
-    for i in 0..rows.len() {
+    let mut i = 0;
+    while i < rows.len() {
         if let Some(id) = rows[i]["$rewindTo"].as_str() {
             if let Some(&at) = places.get(id) {
                 live.drain(at..).flat_map(|t| t.records).for_each(|r| gone[r] = true);
@@ -47,6 +48,59 @@ pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
                 places = places_of(&live);
             }
             last_patch = i;
+        } else if rows[i]["$set"]["messages"].is_array() {
+            // A legacy full-history checkpoint (chatRecordingTypes.ts marks $set.messages deprecated).
+            // The writer clears the message list and rebuilds it from the checkpoint
+            // (chatRecordingService.ts, "Checkpoint: clear and rebuild"), so a turn it does not
+            // restate leaves the conversation; we keep it apart as taken back, like a rewind.
+            let messages = rows[i]["$set"].as_object_mut().and_then(|set| set.remove("messages"));
+            let Some(Value::Array(messages)) = messages else {
+                i += 1;
+                continue;
+            };
+            let msgs: Vec<Value> = messages.into_iter().filter(|m| m["id"].is_string()).collect();
+            let restated: HashSet<&str> = msgs.iter().filter_map(|m| m["id"].as_str()).collect();
+            let mut kept = HashMap::with_capacity(live.len());
+            for turn in live.drain(..) {
+                if restated.contains(turn.id.as_str()) {
+                    kept.insert(turn.id.clone(), turn);
+                } else {
+                    turn.records.iter().for_each(|r| gone[*r] = true);
+                }
+            }
+            // The writer rebuilds its message map in the checkpoint's order, and what follows (a
+            // rewind above all) goes by that order, so live takes it too. A restated turn keeps its
+            // records; a turn named for the first time starts empty and fills from its own row below.
+            let mut seen = HashSet::new();
+            let mut ordered: Vec<Turn> = Vec::with_capacity(msgs.len());
+            for (n, m) in msgs.iter().enumerate() {
+                let id = m["id"].as_str().unwrap_or_default();
+                if !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                if let Some(turn) = kept.remove(id) {
+                    ordered.push(turn);
+                } else {
+                    let by = match m["type"].as_str() {
+                        Some("user") => Some(true),
+                        Some("gemini") => Some(false),
+                        _ => None,
+                    };
+                    ordered.push(Turn {
+                        id: id.to_owned(),
+                        records: vec![],
+                        since: i + 1 + n,
+                        by,
+                        said: Said::default(),
+                    });
+                }
+            }
+            live = ordered;
+            places = places_of(&live);
+            // The checkpoint's messages are records of their own (the writer appends them as
+            // MessageRecords too); read them where the checkpoint stands, as the rows that follow.
+            gone.splice(i + 1..i + 1, vec![false; msgs.len()]);
+            rows.splice(i + 1..i + 1, msgs);
         } else if let Some(id) = rows[i]["id"].as_str() {
             let by = match rows[i]["type"].as_str() {
                 Some("user") => Some(true),
@@ -62,6 +116,7 @@ pub(crate) fn project(rows: &mut [Value], path: &str) -> Vec<bool> {
                 live.push(Turn { id: id.to_owned(), records: vec![i], since: i, by, said });
             }
         }
+        i += 1;
     }
     gone
 }
