@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use armillary_model::{ContentBlock, ImportDiagnostic, Message, Session};
-use orrery_archive::{Archive, HitKind, Page, SearchFilter, SessionFilter, HIT_END, HIT_START};
+use orrery_archive::{Archive, HitKind, Page, Project, SearchFilter, SessionFilter, HIT_END, HIT_START};
 use serde::{Deserialize, Serialize};
 
 use crate::importer::{ImportPayload, ImportSummary, ImportTarget, Importer};
@@ -1226,6 +1226,14 @@ pub fn sessions_query(
     trace_result("sessions_query", &result, |p| {
         format!("items={} total={}", p.items.len(), p.total)
     });
+    result
+}
+
+/// The projects to choose from. The page would otherwise read every session for them.
+#[tauri::command]
+pub fn projects_list(state: tauri::State<'_, CoreState>) -> Result<Vec<Project>, ApiError> {
+    let result = state.archive.projects().map_err(|e| ApiError::archive_failed(e.to_string()));
+    trace_result("projects_list", &result, |p| format!("items={}", p.len()));
     result
 }
 

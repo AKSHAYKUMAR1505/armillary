@@ -42,6 +42,7 @@ function fakeClient(count = 12) {
   const client: ArchiveClient = {
     ...base,
     sessions_query: (f) => base.sessions_query(f),
+    projects_list: () => base.projects_list(),
     session_get: (id) => base.session_get(id),
     messages_page: (id, l, o) => base.messages_page(id, l, o),
     async search(query, filter) {
@@ -199,6 +200,17 @@ describe("Search View (SPEC 2.7)", () => {
     expect(screen.getByText("Search every session you have archived.")).toBeInTheDocument();
     expect(screen.queryByTestId("search-hit-item")).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("offers every project without reading a session", async () => {
+    const { client } = fakeClient(1);
+    const sessions = vi.spyOn(client, "sessions_query");
+    client.projects_list = async () => [{ root: "/work/zeta", sessions: 2 }, { root: "/work/alpha", sessions: 1 }];
+    setArchiveClient(client);
+    render(<SearchView />);
+    const project = screen.getByRole("combobox", { name: "Project" });
+    await waitFor(() => expect(within(project).getAllByRole("option").map((o) => o.textContent)).toEqual(["All projects", "alpha", "zeta"]));
+    expect(sessions).not.toHaveBeenCalled();
   });
 
   it("looks up only the last of what is typed while a search runs", async () => {

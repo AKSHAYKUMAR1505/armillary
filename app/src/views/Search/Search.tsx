@@ -21,7 +21,7 @@ import { agents_list, type Agent } from "../../api/agents";
 import { useAccess } from "../../access";
 import { appNow } from "../../api/client";
 import { Snippet } from "./snippet";
-import { useProjectRoots } from "../../api/hooks";
+import { useProjects } from "../../api/hooks";
 import "./Search.css";
 
 export interface SearchProps {
@@ -218,7 +218,7 @@ export const Search: React.FC<SearchProps> = ({ initialQuery = "", onOpenFolio }
     setRetryCount((count) => count + 1);
   };
 
-  const projectOptions = useProjectRoots();
+  const projectOptions = useProjects();
   const groups = useMemo(() => groupHits(hits), [hits]);
 
   const familyOf = (agentId?: string): AgentFamily => {

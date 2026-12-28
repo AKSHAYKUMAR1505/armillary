@@ -10,8 +10,8 @@ pub mod model;
 pub mod schema;
 
 pub use archive::{
-    Archive, ArchiveStats, HitKind, ImportOutcome, Page, SearchFilter, SearchHits, SearchResult, SessionActivity,
-    SessionFilter, SessionHead, FIRST_TEXT_MAX_CHARS, HIT_END, HIT_START,
+    Archive, ArchiveStats, HitKind, ImportOutcome, Page, Project, SearchFilter, SearchHits, SearchResult,
+    SessionActivity, SessionFilter, SessionHead, FIRST_TEXT_MAX_CHARS, HIT_END, HIT_START,
 };
 pub use error::{ArchiveError, Result};
 pub use model::*;

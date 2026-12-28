@@ -69,6 +69,11 @@ pub struct SessionActivity {
     pub first_at: Option<i64>,
     pub last_at: Option<i64>,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Project {
+    pub root: String,
+    pub sessions: u32,
+}
 /// More than the import has, so that none is prepared twice in a run.
 const KEPT_STATEMENTS: usize = 96;
 /// Longest first-prompt text `first_user_texts` returns (in characters).
@@ -1028,6 +1033,15 @@ impl Archive {
             limit,
             offset,
         })
+    }
+    /// Every known project with the number of its sessions, without reading their records.
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        let conn = self.conn.lock().unwrap();
+        let mut s = conn.prepare(
+            "SELECT project_root,count(*) FROM sessions WHERE project_root<>'' GROUP BY project_root ORDER BY project_root",
+        )?;
+        let rows = s.query_map([], |r| Ok(Project { root: r.get(0)?, sessions: r.get(1)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn sessions_query(&self, f: &SessionFilter) -> Result<Page<Session>> {
         let limit = f.limit.unwrap_or(50).clamp(1, 200);

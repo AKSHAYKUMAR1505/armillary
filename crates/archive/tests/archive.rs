@@ -1167,6 +1167,20 @@ fn a_search_reads_only_the_rows_of_its_page() {
 }
 
 #[test]
+fn projects_are_every_known_root_with_its_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = many_hits(&dir.path().join("archive.db"));
+    let mut without = batch(1, 1, "/one/none");
+    without.sessions[0].session.project_root = None;
+    without.sessions[0].session.agent_id = "one".into();
+    without.source.adapter_id = "one".into();
+    without.sessions[0].session.provenance = without.source.clone();
+    assert!(a.import_batch(&without).unwrap().applied);
+    let found: Vec<_> = a.projects().unwrap().into_iter().map(|p| (p.root, p.sessions)).collect();
+    assert_eq!(found, [("/even".to_string(), 6), ("/odd".to_string(), 6)]);
+}
+
+#[test]
 fn session_heads_are_what_the_records_say() {
     let dir = tempfile::tempdir().unwrap();
     let a = many_hits(&dir.path().join("archive.db"));
