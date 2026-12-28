@@ -204,14 +204,18 @@ describe('FrameGovernor uses only rAF timestamps', () => {
   let originalCancel: typeof globalThis.cancelAnimationFrame;
   let rafCb: FrameRequestCallback | null = null;
 
-  beforeEach(() => {
-    originalRaf = globalThis.requestAnimationFrame;
-    originalCancel = globalThis.cancelAnimationFrame;
-    rafCb = null;
+  function stubRaf() {
     globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
       rafCb = cb;
       return 1;
     };
+  }
+
+  beforeEach(() => {
+    originalRaf = globalThis.requestAnimationFrame;
+    originalCancel = globalThis.cancelAnimationFrame;
+    rafCb = null;
+    stubRaf();
     globalThis.cancelAnimationFrame = () => {
       rafCb = null;
     };
@@ -251,6 +255,7 @@ describe('FrameGovernor uses only rAF timestamps', () => {
 
   it('the idle 1 fps path also reads the rAF timestamp', () => {
     vi.useFakeTimers();
+    stubRaf();
     const seen: Array<[number, number]> = [];
     const g = new FrameGovernor((ts, delta) => seen.push([ts, delta]));
     g.setActiveMovement(false);
