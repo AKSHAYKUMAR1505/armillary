@@ -65,3 +65,69 @@ fn current_codex_corrupt_or_oversized_stream_is_reported() {
     let batches = read(temp.path());
     assert_eq!(batches[0].diagnostics[0].code, "limit");
 }
+
+#[test]
+fn paginated_fork_reads_only_its_frozen_prefix() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    let archive = temp.path().join("archived_sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    let parent = "12345678-1234-4123-8123-123456789abc";
+    let fork = "12345678-1234-4123-8123-123456789def";
+    let time = "2026-12-01T12:00:00.000Z";
+    let header = |id: &str, ordinal: u64| json!({"timestamp":time,"ordinal":ordinal,"type":"session_meta",
+        "payload":{"id":id,"session_id":id,"timestamp":time,"cwd":"/work","originator":"codex_cli_rs",
+        "cli_version":"0.180.0","source":"cli","model_provider":"openai","history_mode":"paginated"}});
+    let said = |id: &str, ordinal: u64, text: &str| json!({"timestamp":time,"ordinal":ordinal,"type":"event_msg",
+        "payload":{"type":"item_completed","thread_id":id,"turn_id":"t","item":{"type":"UserMessage",
+        "id":format!("m{ordinal}"),"content":[{"type":"text","text":text,"text_elements":[]}]}}});
+    let prefix = format!("{}\n{}\n", header(parent, 0), said(parent, 1, "Shared"));
+    let later = format!("{prefix}{}\n", said(parent, 2, "Only parent"));
+    let compressed = archive.join(format!("{NAME}.zst"));
+    fs::write(&compressed, zstd::encode_all(later.as_bytes(), 3).unwrap()).unwrap();
+    let mut child = header(fork, 2);
+    child["payload"]["forked_from_id"] = json!(parent);
+    child["payload"]["history_base"] = json!({"thread_id":parent,"end_ordinal_exclusive":2,"end_byte_offset":prefix.len()});
+    let path = dir.join(NAME.replace(parent, fork));
+    fs::write(&path, format!("{child}\n{}\n", said(fork, 3, "Only fork"))).unwrap();
+    let batches = read(temp.path());
+    let n = batches.iter().flat_map(|b| &b.sessions).find(|s| s.session.native_id.as_deref() == Some(fork)).unwrap();
+    assert_eq!(n.session.native_parent_id.as_deref(), Some(parent));
+    assert_eq!(n.messages.len(), 2);
+    assert!(matches!(&n.messages[0].blocks[0], ContentBlock::Text { text } if text == "Shared"));
+    assert!(matches!(&n.messages[1].blocks[0], ContentBlock::Text { text } if text == "Only fork"));
+    child["payload"]["history_base"]["end_byte_offset"] = json!(later.len());
+    fs::write(path, format!("{child}\n")).unwrap();
+    assert!(read(temp.path()).iter().any(|b| b.read_status == ReadStatus::Failed));
+}
+
+#[test]
+fn paginated_commands_and_usage_do_not_double_response_items() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    let id = "12345678-1234-4123-8123-123456789abc";
+    let header = LOG.lines().next().unwrap().replace("\"payload\":{", "\"ordinal\":0,\"payload\":{\"history_mode\":\"paginated\",");
+    let command = serde_json::json!({"timestamp":"2026-12-01T12:00:04.000Z","ordinal":1,"type":"event_msg",
+        "payload":{"type":"item_completed","thread_id":id,"turn_id":"t","item":{"type":"CommandExecution",
+        "id":"call_a","command":["cat","blue"],"cwd":"/work","parsed_cmd":[],"source":"agent",
+        "status":"completed","aggregated_output":"sky","exit_code":0}}});
+    let counts = serde_json::json!({"input_tokens":18,"cached_input_tokens":0,"output_tokens":6,
+        "reasoning_output_tokens":0,"total_tokens":24});
+    let usage = serde_json::json!({"timestamp":"2026-12-01T12:00:05.000Z","ordinal":2,"type":"token_usage_record",
+        "payload":{"thread_id":id,"turn_id":"t","session_id":id,"root_turn_id":"t","response_id":"resp_a",
+        "usage":counts,"turn_token_usage":counts,"thread_token_usage":counts}});
+    for extra in [String::new(), LOG.lines().skip(2).take(2).map(|r| format!("{r}\n")).collect()] {
+        fs::write(dir.join(NAME), format!("{header}\n{command}\n{usage}\n{extra}")).unwrap();
+        let batches = read(temp.path());
+        let n = &batches[0].sessions[0];
+        assert_eq!(n.session.usage.input_tokens, Some(18));
+        assert_eq!(n.session.usage.output_tokens, Some(6));
+        let blocks: Vec<_> = n.messages.iter().flat_map(|m| &m.blocks).collect();
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(blocks[0], ContentBlock::ToolCall { call_id, .. } if call_id == "call_a"));
+        assert!(matches!(blocks[1], ContentBlock::ToolResult { output, .. } if output == "sky"));
+    }
+}

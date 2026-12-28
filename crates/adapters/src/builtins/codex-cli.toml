@@ -91,6 +91,7 @@ meta_filter_value = "session_meta"
 # session it was forked from. Codex uses the first one too (load_rollout_items in codex-rs/rollout).
 first_header_only = true
 id = "/payload/id"
+parent_id = "/payload/forked_from_id"
 project_root = "/payload/cwd"
 timestamp = "/payload/timestamp"
 model = "/payload/model"
@@ -116,13 +117,14 @@ user_message = "user"
 agent_message = "assistant"
 UserMessage = "user"
 AgentMessage = "assistant"
+Plan = "assistant"
 
 [history_sources.mapping.records.tool_calls]
 call_id_pointer = "/payload/item/id"
 match_type = "event_msg"
 item_type_pointer = "/payload/item/type"
 tool_types = ["command_execution", "mcp_call", "function_call"]
-name_pointer = "/payload/item/type"
+name_pointer = "/payload/item/name"
 input_pointer = "/payload/item/command"
 result_pointer = "/payload/item/stdout"
 

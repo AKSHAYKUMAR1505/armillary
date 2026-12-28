@@ -1940,3 +1940,28 @@ fn current_codex_cold_storage_keeps_the_previous_reading() {
     assert_eq!(lab.import(), [""; 0]);
     assert_eq!(lab.sessions(), old);
 }
+
+#[test]
+fn current_codex_home_keeps_unrelated_stores_apart() {
+    let lab = Lab::empty("codex-cli");
+    let id = "12345678-1234-4123-8123-123456789abc";
+    for (folder, text) in [(".codex", "Blue"), ("second", "Green")] {
+        let header = serde_json::json!({"timestamp":"2026-12-01T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":id,"session_id":id,"timestamp":"2026-12-01T12:00:00.000Z","cwd":"/work",
+            "originator":"codex_cli_rs","cli_version":"0.180.0","source":"cli","model_provider":"openai"}});
+        let turn = serde_json::json!({"timestamp":"2026-12-01T12:00:01.000Z","type":"event_msg",
+            "payload":{"type":"user_message","message":text,"local_images":[],"text_elements":[]}});
+        lab.write(&format!("{folder}/archived_sessions/rollout-2026-12-01T12-00-00-{id}.jsonl"),
+            &[&header.to_string(), &turn.to_string()]);
+    }
+    let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap())
+        .with_var("CODEX_HOME", lab.home.join("second").to_str().unwrap());
+    let targets = discover_targets(&env, &SystemFileSystem);
+    for _ in 0..2 {
+        Importer::new(lab.archive.clone()).run_with_env(&targets, Some("codex-cli"), &env, &|_| {}).unwrap();
+        assert_eq!(lab.sessions().len(), 2);
+        for text in ["Blue", "Green"] {
+            assert_eq!(lab.archive.search(text, &Default::default()).unwrap().len(), 1);
+        }
+    }
+}
