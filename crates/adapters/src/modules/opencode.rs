@@ -27,6 +27,9 @@ pub fn read_from_snapshot(
     provenance: &SourceProvenance,
     conn: &Connection,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
+    if adapter.id == "kilo-code" && !table_columns(conn, "session").contains("id") {
+        return Err(ReaderError::Parse("Kilo database has no session table with IDs".into()));
+    }
     let mut sessions = Vec::new();
     if table_exists(conn, "session_v2") {
         sessions = read_tables(adapter, source, provenance, conn, "session_v2")?;
@@ -236,7 +239,7 @@ fn read_tables(
         Some("message")
     } else if table_exists(conn, "messages") {
         Some("messages")
-    } else if table_exists(conn, "session_message") {
+    } else if adapter.id != "kilo-code" && table_exists(conn, "session_message") {
         Some("session_message")
     } else {
         None
@@ -250,6 +253,10 @@ fn read_tables(
         None
     };
 
+    // Kilo 7 projects both message formats into a single session table. Released
+    // clients leave rows with no durable sequence in session_message. Kilo ignores
+    // those rows too (packages/core/src/session/history.ts).
+    let kilo = adapter.id == "kilo-code" && table_columns(conn, "session_message").contains("seq");
     let mut sessions = Vec::new();
 
     for row_res in rows {
@@ -398,6 +405,14 @@ fn read_tables(
                                                         text: t.to_string(),
                                                     });
                                                 }
+                                            } else if p_type == "file" && adapter.id == "kilo-code" {
+                                                let field = |key: &str| p_val.get(key).and_then(Value::as_str).map(str::to_owned);
+                                                let url = field("url").filter(|u| !u.starts_with("data:"));
+                                                blocks.push(ContentBlock::Attachment {
+                                                    reference: field("filename").or(url).unwrap_or_else(|| "inline file".into()),
+                                                    mime_type: field("mime"),
+                                                    label: Some("file".into()),
+                                                });
                                             } else if p_type == "tool" && p_val.get("tool").is_some() {
                                                 blocks.extend(tool_blocks(&p_val, "callID", "tool"));
                                             } else if p_type == "tool" || p_type == "tool_call" {
@@ -515,6 +530,21 @@ fn read_tables(
             }
         }
 
+        if kilo {
+            // The same message can be present in both projections. Keep its
+            // original position and prefer the durable version on an ID match.
+            let positions: HashMap<_, _> = messages.iter().enumerate()
+                .map(|(i, message)| (message.id.clone(), i)).collect();
+            for mut message in read_v2_messages(conn, &raw_id, &session_id, provenance) {
+                if let Some(&i) = positions.get(&message.id) {
+                    message.seq = messages[i].seq;
+                    messages[i] = message;
+                } else {
+                    message.seq = messages.len() as u32 + 1;
+                    messages.push(message);
+                }
+            }
+        }
         let turns = count_turns(&messages);
 
         let mut observations = Vec::new();
@@ -613,8 +643,13 @@ fn read_v2_messages(
     } else {
         None
     };
-    let Ok(mut rows) = conn
-        .prepare("SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq")
+    let kilo = provenance.adapter_id == "kilo-code";
+    let sql = if kilo {
+        "SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 AND seq IS NOT NULL ORDER BY seq"
+    } else {
+        "SELECT id, type, data, time_created FROM session_message WHERE session_id = ?1 ORDER BY seq"
+    };
+    let Ok(mut rows) = conn.prepare(sql)
     else {
         return vec![];
     };
@@ -658,8 +693,26 @@ fn read_v2_messages(
                     }
                 }
             }
+            "shell" if kilo => {
+                if let Some(call_id) = data.get("callID").and_then(Value::as_str) {
+                    blocks.push(ContentBlock::ToolCall {
+                        call_id: call_id.into(),
+                        native_id: Some(call_id.into()),
+                        name: "shell".into(),
+                        input: serde_json::json!({"command": data["command"]}),
+                        files: Vec::new(),
+                    });
+                    if let Some(output) = data.get("output") {
+                        blocks.push(ContentBlock::ToolResult {
+                            call_id: call_id.into(),
+                            output: output.clone(),
+                            is_error: None,
+                        });
+                    }
+                }
+            }
             // The summary that takes the place of the earlier messages in the model's context.
-            "compaction" if data.get("status").and_then(Value::as_str) == Some("completed") => {
+            "compaction" if kilo || data.get("status").and_then(Value::as_str) == Some("completed") => {
                 let summary = data.get("summary").and_then(Value::as_str).filter(|t| !t.is_empty());
                 blocks.extend(summary.map(|text| ContentBlock::Text { text: text.into() }));
             }
@@ -674,7 +727,7 @@ fn read_v2_messages(
             session_id: session_id.to_string(),
             native_id: Some(id),
             seq,
-            role: if kind == "compaction" { "assistant".into() } else { kind },
+            role: if matches!(kind.as_str(), "compaction" | "shell") { "assistant".into() } else { kind },
             at: at.map(normalize_ms),
             blocks,
         });
