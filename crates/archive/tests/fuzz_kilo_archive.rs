@@ -6,7 +6,6 @@ use orrery_adapters::engine::AdapterEngine;
 use orrery_adapters::get_builtin_adapter;
 use orrery_archive::{Archive, Agent, SessionFilter};
 use rusqlite::Connection;
-use std::fs;
 use tempfile::tempdir;
 
 fn make_archive() -> Archive {
