@@ -573,14 +573,17 @@ fn read_tables(
             durable_rows.sort_by_key(|(seq, _)| *seq);
 
             // Stable merge: insert each V1-only row before the first durable
-            // row whose created time is strictly newer. Equal times: compare ids
-            // (the smaller id goes first). Missing time on either side: treated
-            // as i64::MAX (sorts last).
+            // row whose created time is strictly newer. Equal times: compare
+            // native ids (the smaller native id goes first). Missing time on
+            // either side: treated as i64::MAX (sorts last).
+            fn native_id(m: &Message) -> &str {
+                m.native_id.as_deref().unwrap_or(&m.id)
+            }
             let mut v1_sorted: Vec<&Message> = v1_only_rows.iter().collect();
             v1_sorted.sort_by(|a, b| {
                 let ta = a.at.unwrap_or(i64::MAX);
                 let tb = b.at.unwrap_or(i64::MAX);
-                ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
+                ta.cmp(&tb).then_with(|| native_id(a).cmp(native_id(b)))
             });
             let mut v1_iter = v1_sorted.iter().peekable();
 
@@ -590,7 +593,7 @@ fn read_tables(
                 while let Some(v1_msg) = v1_iter.peek() {
                     let v1_time = v1_msg.at.unwrap_or(i64::MAX);
                     if v1_time < durable_time
-                        || (v1_time == durable_time && v1_msg.id < durable_msg.id)
+                        || (v1_time == durable_time && native_id(v1_msg) < native_id(durable_msg))
                     {
                         merged.push((**v1_msg).clone());
                         v1_iter.next();
