@@ -965,6 +965,12 @@ impl Importer {
                             }
                             batches = wanted;
                         } else {
+                            // What an earlier version read of a file is brought up to date before other files
+                            // are compared with it.
+                            batches.sort_by_cached_key(|b| {
+                                let known = self.archive.source_checkpoint(&b.source.key()).ok().flatten();
+                                known.is_none_or(|old| old.adapter_version == b.source.adapter_version)
+                            });
                             let before = counted.len();
                             for session in batches.iter().flat_map(|b| &b.sessions) {
                                 counted.entry(session.session.id.clone()).or_default();

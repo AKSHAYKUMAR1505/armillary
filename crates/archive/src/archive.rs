@@ -1587,7 +1587,8 @@ fn keep_earlier(previous: Session, session: &mut Session) {
 /// Whether a file that took the place of an earlier one (a new generation) goes on where that one was: it
 /// still holds every message accepted from it, unchanged and at its place, and only the ids differ. Those
 /// of messages without a native id name the generation, so they change whenever a file is replaced: by an
-/// agent that saves a new file and renames it, or by a copy that a backup brought back.
+/// agent that saves a new file and renames it, or by a copy that a backup brought back. A call can have got
+/// its answer since, or a reader that knows more finds it now.
 fn renumbered_only(
     tx: &Transaction<'_>,
     key: &str,
@@ -1607,7 +1608,7 @@ fn renumbered_only(
         };
         renumbered |= old.id != now.id;
         old.id.clone_from(&now.id);
-        if !Accepted::new(&old).is(|old| old == *now) {
+        if !Accepted::new(&old).is(|old| old == *now || adds_answers(old, now)) {
             return Ok(false);
         }
     }
@@ -1921,6 +1922,13 @@ fn against_other_file(
     let branches = keeps_branches(&normalized.session.provenance);
     let mut cleaned = same_start(&accepted, &normalized.messages);
     if let Err(at) = cleaned {
+        // One of the two can have been read, or written, before the tools it called had answered.
+        if !recovering && has_answers_too(&normalized.messages, &accepted) {
+            return Ok(Some(OtherFile::HasLess));
+        }
+        if !recovering && has_answers_too(&accepted, &normalized.messages) {
+            return Ok(Some(OtherFile::HasAll { cleaned: vec![] }));
+        }
         // A backup made while the last reply was being written has nothing of its own.
         if branches && holds_words(&accepted, &normalized.messages) {
             return Ok(Some(OtherFile::HasAll { cleaned: vec![] }));
@@ -2084,6 +2092,42 @@ fn same_start(accepted: &[Message], now: &[Message]) -> std::result::Result<Vec<
         cleaned.extend(stored.cleaned().cloned());
     }
     Ok(cleaned)
+}
+/// Whether `all` has every message of `part` at its place, and what it has more up to there are only calls and
+/// answers of tools: an earlier version of a reader did not know them, or the tool had not answered yet.
+fn has_answers_too(all: &[Message], part: &[Message]) -> bool {
+    let Some(end) = part.last().map(|m| m.seq) else { return true };
+    let mut all = all.iter();
+    let whole = part.iter().all(|p| {
+        all.by_ref().find(|m| m.seq == p.seq || !m.blocks.iter().all(of_tool)).is_some_and(|m| {
+            m.seq == p.seq && Accepted::new(p).is(|p| same_message(p, m) || adds_answers(p, m))
+        })
+    });
+    whole && all.take_while(|m| m.seq <= end).next().is_none()
+}
+/// Whether `now` is the message `old` with more calls or answers of tools. An earlier version of a reader may not
+/// have known the id of a call.
+fn adds_answers(old: &Message, now: &Message) -> bool {
+    let block = |b: &ContentBlock| {
+        let mut b = b.clone();
+        match &mut b {
+            ContentBlock::ToolCall { call_id, native_id, .. } => {
+                call_id.clear();
+                *native_id = None;
+            }
+            ContentBlock::ToolResult { call_id, .. } => call_id.clear(),
+            _ => {}
+        }
+        b
+    };
+    let mut old_blocks = old.blocks.iter().map(block).peekable();
+    let only_more = now.blocks.iter().all(|b| old_blocks.next_if_eq(&block(b)).is_some() || of_tool(b));
+    only_more
+        && old_blocks.next().is_none()
+        && (&old.native_id, &old.role, old.at, old.seq) == (&now.native_id, &now.role, now.at, now.seq)
+}
+fn of_tool(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. })
 }
 /// The files agree up to the end of the shorter one. Leave the owner's provenance
 /// and message ids alone. Another copy may already have filled some gaps.
