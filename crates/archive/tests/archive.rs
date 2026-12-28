@@ -770,7 +770,11 @@ fn search_takes_the_words_out_of_one_bounded_argument_container() {
 
 #[test]
 fn search_finds_number_words_in_tool_input_strings() {
-    let a = archive();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let a = Archive::open(&path).unwrap();
+    a.register_agent(&agent("test")).unwrap();
+    a.refresh_search(|| false).unwrap();
     let mut b = batch(1, 1, "p");
     b.sessions[0].messages[0].blocks = vec![
         ContentBlock::ToolCall {
@@ -796,11 +800,19 @@ fn search_finds_number_words_in_tool_input_strings() {
         },
     ];
     a.import_batch(&b).unwrap();
-    assert_eq!(hits(&a, "19.90"), 1);
-    assert_eq!(hits(&a, "19.9"), 0);
-    assert_eq!(hits(&a, "123456789012345678901234567890"), 1);
-    assert_eq!(hits(&a, "1.10"), 1);
-    assert_eq!(hits(&a, "tea"), 1);
+    let check = || {
+        for word in ["19.90", "123456789012345678901234567890", "1.10", "tea"] {
+            assert_eq!(hits(&a, word), 1, "{word}");
+        }
+        assert_eq!(hits(&a, "19.9"), 0);
+    };
+    check();
+    // What the last release saved is repaired in the background.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE search_index SET text='price 19.9 tag tea'; UPDATE search_rows SET text_version=3;").unwrap();
+    assert_eq!(hits(&a, "19.90"), 0);
+    a.refresh_search(|| false).unwrap();
+    check();
 }
 
 fn multiline_tool() -> ImportBatch {
@@ -883,7 +895,7 @@ fn search_upgrade_stops_inside_one_session_and_resumes_only_unfinished_rows() {
     assert!((1..48).contains(&done), "stopped after {done} of 48 rows");
     assert_eq!(count("oldword"), 48 - done);
     assert_eq!(count("shared"), 48);
-    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
+    db.execute_batch("CREATE TRIGGER keep_done BEFORE UPDATE ON search_rows WHEN OLD.text_version=4
                       BEGIN SELECT RAISE(ABORT,'already done'); END;
                       CREATE TRIGGER keep_row BEFORE DELETE ON search_rows
                       BEGIN SELECT RAISE(ABORT,'whole session rewrite'); END;").unwrap();
@@ -923,7 +935,7 @@ fn search_upgrade_stops_and_resumes_between_sessions() {
     assert_eq!((hits(&a, "zebraflag"), hits(&a, "nzebraflag")), (1, 2));
     drop(a);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=3
+    db.execute_batch("CREATE TRIGGER no_repeat BEFORE UPDATE ON search_rows WHEN OLD.text_version=4
                       BEGIN SELECT RAISE(ABORT, 'repeated session'); END;").unwrap();
     let reopened = Archive::open(&path).unwrap();
     reopened.refresh_search(|| false).unwrap();
