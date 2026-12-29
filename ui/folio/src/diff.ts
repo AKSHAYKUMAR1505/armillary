@@ -32,31 +32,39 @@ export function parseUnifiedDiff(diff: string): ParsedDiff {
   let newPath = "";
   let oldNo = 0;
   let newNo = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
   let additions = 0;
   let deletions = 0;
   let current: DiffHunk | null = null;
 
   for (const raw of rawLines) {
-    if (raw.startsWith("--- ")) {
+    const inHunk = oldRemaining > 0 || newRemaining > 0;
+    if (!inHunk && raw.startsWith("--- ")) {
+      current = null;
       oldPath = raw.slice(4).trim();
       lines.push({ kind: "header", text: raw, oldLine: null, newLine: null });
       continue;
     }
-    if (raw.startsWith("+++ ")) {
+    if (!inHunk && raw.startsWith("+++ ")) {
+      current = null;
       newPath = raw.slice(4).trim();
       lines.push({ kind: "header", text: raw, oldLine: null, newLine: null });
       continue;
     }
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(raw);
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(raw);
     if (hunk) {
       oldNo = Number(hunk[1]);
-      newNo = Number(hunk[2]);
+      oldRemaining = Number(hunk[2] ?? 1);
+      newNo = Number(hunk[3]);
+      newRemaining = Number(hunk[4] ?? 1);
       current = { header: raw, lines: [] };
       hunks.push(current);
       lines.push({ kind: "hunk", text: raw, oldLine: null, newLine: null });
       continue;
     }
     if (raw.startsWith("+")) {
+      if (newRemaining > 0) newRemaining--;
       additions += 1;
       const line: DiffLine = { kind: "add", text: raw.slice(1), oldLine: null, newLine: newNo++ };
       lines.push(line);
@@ -64,17 +72,24 @@ export function parseUnifiedDiff(diff: string): ParsedDiff {
       continue;
     }
     if (raw.startsWith("-")) {
+      if (oldRemaining > 0) oldRemaining--;
       deletions += 1;
       const line: DiffLine = { kind: "del", text: raw.slice(1), oldLine: oldNo++, newLine: null };
       lines.push(line);
       current?.lines.push(line);
       continue;
     }
+    // This marker describes a line but does not occupy a line in either file.
+    const marker = raw.trimEnd() === "\\ No newline at end of file";
+    if (!marker) {
+      if (oldRemaining > 0) oldRemaining--;
+      if (newRemaining > 0) newRemaining--;
+    }
     const line: DiffLine = {
       kind: "ctx",
       text: raw.startsWith(" ") ? raw.slice(1) : raw,
-      oldLine: oldNo++,
-      newLine: newNo++,
+      oldLine: marker ? null : oldNo++,
+      newLine: marker ? null : newNo++,
     };
     lines.push(line);
     current?.lines.push(line);
