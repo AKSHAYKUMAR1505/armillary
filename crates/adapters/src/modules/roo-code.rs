@@ -14,6 +14,7 @@ use crate::boundary::ReadBoundary;
 use crate::credentials::is_credential_file;
 use crate::engine::SourceContext;
 use crate::model::{ContentBlock, ImportBatch};
+use serde_json::Value;
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -83,6 +84,9 @@ fn parse_roo_task_dir(
     let mut project_root = None;
     let mut started_at = None;
     let mut ended_at = None;
+    let mut first_at = None;
+    let mut own_times: Vec<Option<i64>> = Vec::new();
+    let time_of = |item: &Value| item.get("ts").and_then(parse_timestamp_val);
     let mut tokens_in = None;
     let mut tokens_out = None;
     let mut primary_offset = 0;
@@ -128,7 +132,14 @@ fn parse_roo_task_dir(
                 primary_file = Some(api_path);
             }
             if let Some(arr) = api_val.as_array() {
-                messages = task_api_messages(arr, started_at);
+                // Roo Code writes the time of each message next to it (addToApiConversationHistory in
+                // src/core/task/Task.ts). Older files have none, and take it from the other list below.
+                messages = arr
+                    .iter()
+                    .flat_map(|item| task_api_messages(std::slice::from_ref(item), time_of(item)))
+                    .collect();
+                own_times = messages.iter().map(|m| m.at).collect();
+                first_at = arr.iter().find_map(time_of);
             }
         }
     }
@@ -143,9 +154,15 @@ fn parse_roo_task_dir(
             }
             if let Some(arr) = ui_val.as_array() {
                 apply_task_ui_messages(arr, &mut messages, &mut started_at, &mut ended_at);
+                first_at = arr.iter().find_map(time_of).or(first_at);
             }
         }
     }
+    for (message, own) in messages.iter_mut().zip(own_times) {
+        message.at = own.or(message.at).or(started_at);
+    }
+    // The time in history_item.json is that of the last message (taskMetadata.ts), not of the start.
+    started_at = first_at.or(started_at);
 
     if messages.is_empty() {
         return None;
