@@ -181,8 +181,11 @@ A removal in the meantime is not known any more, so the older live state can com
 
 A message from an earlier file that moves into the session for what was taken back is matched
 by its native ID, and must have the same time, a matching role and all accepted words. If not,
-both sessions are rejected. A turn that is stored as taken back, and that a later reading or
-another source shows in the conversation, is stored there too and is then in both sessions.
+both sessions are rejected. A source other than the one a conversation is kept from moves turns
+out of it only when its reading has every stored message of it. A turn that is stored as taken
+back, and that a reading that comes in shows in the conversation, is stored there too and is
+then in both sessions. Another source that has nothing beyond the conversation but such turns,
+and says of none that they were taken back, adds nothing.
 
 When a shared database, other than the one of T3 Code, starts a new generation and no session
 of it is accepted, the importer calls `remember_refused`: the checkpoint moves on, and later
