@@ -17,7 +17,7 @@ name = "Goose"
 vendor = "Block (Agentic AI Foundation)"
 family = "open-source CLIs"
 kind = "cli"
-adapter_version = "0.2.0-unverified"
+adapter_version = "0.3.0-unverified"
 homepage = "https://goose-docs.ai/"
 docs_url = "https://goose-docs.ai/"
 coverage = "history"
@@ -62,7 +62,7 @@ format = "sqlite"
 module = "goose"
 source_unit = "shared_database"
 fixture_paths = ["sessions/sessions.sqlite"]
-query = "SELECT id, working_dir AS cwd, COALESCE(NULLIF(user_set_name, ''), NULLIF(name, ''), description) AS title, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at, strftime('%Y-%m-%dT%H:%M:%SZ', updated_at) AS updated_at, json_extract(model_config_json, '$.model') AS model, accumulated_output_tokens AS tokens_used FROM sessions WHERE COALESCE(session_type, 'user') = 'user' ORDER BY updated_at DESC"
+query = "SELECT id, working_dir AS cwd, COALESCE(NULLIF(user_set_name, ''), NULLIF(name, ''), description) AS title, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS created_at, strftime('%Y-%m-%dT%H:%M:%SZ', updated_at) AS updated_at, json_extract(model_config_json, '$.model') AS model, accumulated_output_tokens AS tokens_used FROM sessions WHERE COALESCE(session_type, 'user') NOT IN ('sub_agent', 'hidden') ORDER BY updated_at DESC"
 
 [history_sources.paths]
 macos = [

@@ -30,6 +30,7 @@ fn transcript(session: &NormalizedSession) -> Vec<(String, Option<i64>, Value)> 
                 ContentBlock::ToolCall { call_id, name, input, .. } => json!([call_id, name, input]),
                 ContentBlock::ToolResult { call_id, output, is_error } => json!([call_id, output, is_error]),
                 ContentBlock::Attachment { reference, .. } => json!({"file": reference}),
+                ContentBlock::Error { message, code } => json!({"error": message, "code": code}),
                 other => panic!("unexpected {other:?}"),
             });
             (m.role.clone(), m.at, blocks.collect())
@@ -68,6 +69,52 @@ fn goose_messages_have_their_times_and_tools() {
         ("user".into(), at(3), json!([["t1", [{"type": "text", "text": "src"}], false], ["t2", "-32603: not found", true]])),
         ("assistant".into(), at(4), json!(["Done."])),
     ]);
+}
+
+/// Goose v1.64.0: who started a session decides its type (session_type_from_meta in acp/server/new_session.rs,
+/// gateway/handler.rs, scheduler/full.rs, commands/term.rs), and a message can hold more than text and tools.
+#[test]
+fn goose_chats_from_every_place_are_read_with_their_files_and_errors() {
+    let mut sessions = read("goose", "sessions/sessions.sqlite", r#"
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', user_set_name BOOLEAN DEFAULT FALSE,
+            session_type TEXT NOT NULL DEFAULT 'user', working_dir TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL, metadata_json TEXT);
+        INSERT INTO sessions (id, session_type, working_dir) VALUES ('1', 'user', '/w'), ('2', 'acp', '/w'), ('3', 'scheduled', '/w'),
+            ('4', 'terminal', '/w'), ('5', 'gateway', '/w'), ('6', 'sub_agent', '/w'), ('7', 'hidden', '/w');
+        INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp) VALUES
+            ('m1', '2', 'user', '[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]', 1798124401),
+            ('m2', '2', 'user', '[{"type":"text","text":"Sum it up"},{"type":"document","data":"cGRmLWJ5dGVz","mimeType":"application/pdf","name":"q3-report.pdf"}]', 1798124402),
+            ('m3', '2', 'assistant', '[{"type":"error","kind":"contextLengthExceeded","message":"The chat is too long."}]', 1798124403);
+    "#);
+    sessions.sort_by(|a, b| a.session.native_id.cmp(&b.session.native_id));
+    assert_eq!(sessions.iter().map(|s| s.session.native_id.as_deref().unwrap()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5"]);
+    let at = |seconds: i64| Some(START + seconds * 1000);
+    assert_eq!(transcript(&sessions[1]), [
+        ("user".into(), at(1), json!([{"file": "inline image"}])),
+        ("user".into(), at(2), json!(["Sum it up", {"file": "q3-report.pdf"}])),
+        ("assistant".into(), at(3), json!([{"error": "The chat is too long.", "code": "contextLengthExceeded"}])),
+    ]);
+}
+
+/// Goose writes messages by "user" that the person neither typed nor sees: the time and folder of each turn
+/// (`turn_context_event` in agents/moim.rs, since v1.46.0) and the summary of a long chat (context_mgmt/mod.rs).
+#[test]
+fn goose_notes_to_the_model_are_not_the_persons_words() {
+    let sessions = read("goose", "sessions/sessions.sqlite", r#"
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', session_type TEXT NOT NULL DEFAULT 'user',
+            working_dir TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL, metadata_json TEXT);
+        INSERT INTO sessions (id, working_dir) VALUES ('1', '/w');
+        INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES
+            ('m1', '1', 'user', '[{"type":"text","text":"fix the login"}]', 1798124401, '{"userVisible":true,"agentVisible":true}'),
+            ('m2', '1', 'user', '[{"type":"text","text":"<turn-context>\n<current-time>2026-12-24 15:00:00 +00:00</current-time>\n</turn-context>"}]', 1798124401, '{"userVisible":false,"agentVisible":true,"turnContext":true}'),
+            ('m3', '1', 'assistant', '[{"type":"text","text":"Done."}]', 1798124402, '{"userVisible":true,"agentVisible":true}'),
+            ('m4', '1', 'user', '[{"type":"text","text":"thanks"}]', 1798124403, NULL);
+    "#);
+    assert_eq!(sessions[0].messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "system", "assistant", "user"]);
+    assert_eq!(sessions[0].session.turns, 2);
 }
 
 const OPENCODE_1: &str = r#"
