@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Folio } from "../src";
 import { mockSessions } from "../src/data/mockSessions";
-import { findInput, renderFolio, screen, user } from "./helpers";
+import { findInput, render, renderFolio, screen, user } from "./helpers";
 
 function status() {
   return screen.getByRole("status", { name: /matches/i });
@@ -216,6 +217,45 @@ describe("find in session", () => {
     const { page } = renderFolio({ ...mockSessions.refactor, toolCalls: toolOnly.toolCalls }, { marginalia: false });
     expect(page().querySelector("[data-marginalia]")).toBeNull();
     expect(page().querySelector("[data-message-index]")).not.toBeNull();
+  });
+
+  describe("explicit jumps in tool-only sessions", () => {
+    const scroll = vi.fn();
+    let original: PropertyDescriptor | undefined;
+
+    beforeEach(() => {
+      original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+      scroll.mockClear();
+    });
+
+    afterEach(() => {
+      if (original) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    });
+
+    it("scrolls on both Enter presses when there is just one match", async () => {
+      const { page } = renderFolio(toolOnly);
+      await user.type(findInput(), "tool-only-needle");
+      expect(status()).toHaveTextContent("1 of 1");
+      const match = page().querySelector("[data-find-match='active']");
+      scroll.mockClear();
+      await user.keyboard("{Enter}{Enter}");
+      expect(scroll).toHaveBeenCalledTimes(2);
+      expect(scroll.mock.contexts).toEqual([match, match]);
+    });
+
+    it("does not scroll when a later page adds nonmatching notes", async () => {
+      const { rerender } = render(<Folio {...toolOnly} />);
+      await user.type(findInput(), "tool-only-needle");
+      expect(status()).toHaveTextContent("1 of 1");
+      scroll.mockClear();
+      const later = { ...toolOnly.toolCalls[0], seq: 2, input_summary: "Later activity" };
+      rerender(<Folio {...toolOnly} toolCalls={[...toolOnly.toolCalls, later]} />);
+      expect(screen.getByText("Later activity")).toBeVisible();
+      expect(status()).toHaveTextContent("1 of 1");
+      expect(scroll).not.toHaveBeenCalled();
+    });
   });
 
   it("jumps the virtualised page to the match block", async () => {

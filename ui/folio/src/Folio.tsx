@@ -91,6 +91,7 @@ export function Folio(props: FolioProps) {
   const toolOnly = plan.blocks.length === 0;
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(-1);
+  const [noteJump, setNoteJump] = useState(0);
   const [currentBlock, setCurrentBlock] = useState(0);
   const [exportNote, setExportNote] = useState("nothing exported yet");
   const [redactExport, setRedactExport] = useState(true);
@@ -186,14 +187,17 @@ export function Folio(props: FolioProps) {
     }
     const wrapped = ((index % total) + total) % total;
     setActive(wrapped);
-    if (!toolOnly) scrollToBlock(find.matches[wrapped].blockIndex);
+    if (toolOnly) setNoteJump((count) => count + 1);
+    else scrollToBlock(find.matches[wrapped].blockIndex);
   };
 
   const onQuery = (value: string) => {
     setQuery(value);
     const next = buildFind(plan, value, 0);
     setActive(next.matches.length > 0 ? 0 : -1);
-    if (!toolOnly && next.matches.length > 0) scrollToBlock(next.matches[0].blockIndex);
+    if (next.matches.length === 0) return;
+    if (toolOnly) setNoteJump((count) => count + 1);
+    else scrollToBlock(next.matches[0].blockIndex);
   };
 
   const normalized = { session, messages, toolCalls };
@@ -224,9 +228,9 @@ export function Folio(props: FolioProps) {
   }, [relayout, plan, find, visible.length, list.first, list.last, theme, marginalia, enabled, notesByAnchor]);
 
   useLayoutEffect(() => {
-    // Unanchored hits share one synthetic row, so scroll the actual match into view.
-    if (toolOnly) pageRef.current?.querySelector("[data-find-match='active']")?.scrollIntoView?.({ block: "nearest" });
-  }, [find, toolOnly]);
+    // Scroll after an explicit jump, even when the active match did not change.
+    if (noteJump) pageRef.current?.querySelector("[data-find-match='active']")?.scrollIntoView?.({ block: "nearest" });
+  }, [noteJump]);
 
   // Mount the target window, then account for the actual heights measured by
   // its row refs. Near the end the browser stops short of the target, which mounts
