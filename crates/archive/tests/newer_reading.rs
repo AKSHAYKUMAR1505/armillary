@@ -727,3 +727,62 @@ fn a_session_that_fits_later_gets_its_live_state() {
         assert!(archive.live_list().unwrap().is_empty());
     }
 }
+
+/// Nothing of a smaller file came in. The importer notes it, so a later, longer reading is held against what is
+/// stored, and does not pass for the first file that went on.
+#[test]
+fn a_smaller_reading_that_was_refused_is_remembered() {
+    let ids = ["alpha", "beta", "epsilon"];
+    let rows = |words: &[&str]| words.iter().enumerate().map(|(i, w)| said(&format!("{i}"), i as i64, "user", text(w))).collect::<Vec<_>>();
+    for sessions in [1, 2] {
+        let archive = hermes();
+        let reading = |generation: u64, revision: u64, words: &[&str]| {
+            let mut b = two_sessions(generation, rows(words));
+            b.source.checkpoint.revision = revision;
+            b.source.checkpoint.offset = words.len() as u64;
+            b.source.file_identity = "the same file".into();
+            b.sessions[1].messages[0].blocks = vec![text(words[1])];
+            b.sessions.truncate(sessions);
+            for s in &mut b.sessions {
+                s.session.provenance = b.source.clone();
+            }
+            b
+        };
+        let first = reading(1, 1, &ids);
+        archive.import_batch(&first).unwrap();
+        let stays = |b: &ImportBatch| {
+            let outcome = archive.import_batch(b);
+            assert!(outcome.as_ref().is_ok_and(|o| !o.applied && o.refused.len() == sessions), "{outcome:?}");
+            for s in &first.sessions {
+                assert_eq!(archive.session_messages(&s.session.id).unwrap(), s.messages);
+            }
+        };
+        let smaller = reading(2, 1, &["alpha", "other beta"]);
+        // The importer hears about a message that says something else at the same number as an error.
+        let mut other_id = smaller.clone();
+        for s in &mut other_id.sessions {
+            let m = if s.messages.len() > 2 { &mut s.messages[0] } else { &mut s.messages[1] };
+            m.native_id = Some("another".into());
+            m.id = stable_message_id(&s.session.id, "another");
+        }
+        stays(&other_id);
+        archive.remember_refused(&other_id.source).unwrap();
+        assert!(archive.needs_reading(&first.source.key()).unwrap());
+        stays(&other_id);
+        stays(&other_id);
+        let accepted = archive.source_checkpoint(&first.source.key()).unwrap().unwrap();
+        assert_eq!((accepted.generation, accepted.checkpoint.revision), (2, 1));
+        let mut grown = reading(2, 2, &["alpha", "other beta", "gamma", "delta"]);
+        for s in &mut grown.sessions {
+            s.messages[0].native_id = Some("another".into());
+            s.messages[0].id = stable_message_id(&s.session.id, "another");
+        }
+        stays(&grown);
+        // An older note changes nothing, and the first file is taken again.
+        archive.remember_refused(&first.source).unwrap();
+        let back = reading(3, 1, &["alpha", "beta", "epsilon", "zeta"]);
+        assert!(archive.import_batch(&back).unwrap().applied);
+        assert_eq!(archive.session_messages(&back.sessions[0].session.id).unwrap(), back.sessions[0].messages);
+        assert!(!archive.needs_reading(&back.source.key()).unwrap());
+    }
+}

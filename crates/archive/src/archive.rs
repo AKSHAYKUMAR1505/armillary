@@ -948,6 +948,30 @@ impl Archive {
     pub fn reading_holds_accepted(&self, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
         holds_accepted(&self.conn.lock().unwrap(), key, generation, sessions)
     }
+    /// Notes that a file got smaller, or that another one took its place, although no session of that reading came
+    /// in. Without it, a later reading that is longer again would pass for the accepted file that went on, and would
+    /// replace the stored messages. The source is read again until every session of it fits. The importer calls this
+    /// for a database with many sessions. A file with one session, in which an agent edits an earlier message, is
+    /// followed when it is as long as before.
+    pub fn remember_refused(&self, source: &SourceProvenance) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = writing(&mut conn)?;
+        let key = source.key();
+        let known: Option<String> = tx
+            .one("SELECT provenance FROM sources WHERE source_key=?1 AND tombstoned=0", params![key], |r| r.get(0))
+            .optional()?;
+        let Some(known) = known else { return Ok(()) };
+        let known: SourceProvenance = serde_json::from_str(&known)?;
+        if source.generation <= known.generation {
+            return Ok(());
+        }
+        queue_copies_of_older_writes(&tx)?;
+        tx.run("UPDATE sources SET provenance=?2 WHERE source_key=?1", params![key, serde_json::to_string(source)?])?;
+        tx.run("DELETE FROM unchecked_sources WHERE source_key=?1", params![key])?;
+        request_reading(&tx, &key)?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn confirm_source_deleted(&self, deletion: &ConfirmedSourceDeletion) -> Result<()> {
         if deletion.evidence.kind != "confirmed_source_deletion"
             || deletion.evidence.detail.is_empty()
@@ -2368,17 +2392,19 @@ fn left_out_before(
     accepted: &SourceProvenance,
 ) -> Result<BTreeSet<String>> {
     let mut waiting = BTreeSet::new();
-    if !matches!(batch.mode, ImportMode::Snapshot) || batch.sessions.len() < 2 {
+    if !matches!(batch.mode, ImportMode::Snapshot) {
         return Ok(waiting);
     }
+    let one = batch.sessions.len() < 2;
     let mut from_here = tx.prepare_cached("SELECT 1 FROM source_sessions WHERE source_key=?1 AND session_id=?2")?;
     for n in &batch.sessions {
         let Some(stored) = stored_session(tx, &n.session.id)? else { continue };
         let out = if stored.provenance.key() == key {
-            stored.provenance != *accepted
+            // The only session waits when nothing came in, see `remember_refused`.
+            if one { stored.provenance.generation < accepted.generation } else { stored.provenance != *accepted }
         } else {
             // A copy that went another way is a document of its own there.
-            !keeps_branches(&batch.source) && !from_here.exists(params![key, stored.id])?
+            !one && !keeps_branches(&batch.source) && !from_here.exists(params![key, stored.id])?
         };
         if out {
             waiting.insert(stored.id);

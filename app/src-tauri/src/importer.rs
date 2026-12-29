@@ -996,6 +996,7 @@ impl Importer {
                             let prior = self.archive.source_checkpoint(&key).map_err(|e| e.to_string())?;
 
                             let mut unchanged = false;
+                            let mut other_file = false;
                             if let Some(old) = prior {
                                 // A newer importer can read the same bytes differently, so its reading replaces the
                                 // accepted one as the next revision; as a replay it would be refused.
@@ -1023,6 +1024,10 @@ impl Importer {
                                                 .reading_holds_accepted(&key, old.generation, &batch.sessions)
                                                 .map_err(|e| e.to_string())?);
 
+                                    // Only for a database with many sessions, see `remember_refused`.
+                                    other_file = rotated_or_truncated
+                                        && source.source_unit.as_deref() == Some("shared_database")
+                                        && target.adapter.id != T3_CODE;
                                     if rotated_or_truncated {
                                         batch.source.generation = old.generation + 1;
                                         batch.source.checkpoint.revision = 1;
@@ -1103,7 +1108,11 @@ impl Importer {
                                 // agent still come in; only a fault of the archive itself ends the run.
                                 Err(ArchiveError::Invalid(reason)) => {
                                     incomplete.insert(key.clone());
-                                    observe(progress_for(agent_known, agent_imported, conflict()?.or(Some(reason))));
+                                    let conflict = conflict()?;
+                                    if other_file && conflict.is_some() {
+                                        self.archive.remember_refused(&batch.source).map_err(|e| e.to_string())?;
+                                    }
+                                    observe(progress_for(agent_known, agent_imported, conflict.or(Some(reason))));
                                     continue;
                                 }
                                 Err(e) => return Err(e.to_string()),
@@ -1111,6 +1120,9 @@ impl Importer {
 
                             // One session of a database can be refused while the others are in.
                             let refused = outcome.reason.as_deref() == Some("conflicting_sequence");
+                            if other_file && refused && !outcome.applied {
+                                self.archive.remember_refused(&batch.source).map_err(|e| e.to_string())?;
+                            }
                             let partly = refused && outcome.refused.len() < batch.sessions.len() && batch.sessions.len() > 1;
                             if !reread && (outcome.applied || partly || outcome.reason.as_deref() == Some("replay")) {
                                 for session in batch.sessions.iter().filter(|s| !outcome.refused.contains(&s.session.id)) {

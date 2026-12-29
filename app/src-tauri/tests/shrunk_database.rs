@@ -391,6 +391,59 @@ fn another_history_is_not_mixed_into_a_stored_session() {
     }
 }
 
+/// The same file got smaller, and nothing in it fits. It stays another history when it has grown beyond its first size.
+#[test]
+fn a_smaller_history_is_known_again_when_it_has_grown() {
+    for agent in AGENTS {
+        for chats in [&["one"][..], &["one", "two"]] {
+            let about = format!("{agent}, {} chats", chats.len());
+            let lab = Lab::new(agent);
+            let write = |world: &mut World, word: &str, n: usize| for chat in chats {
+                world.talk(chat, &format!("{word}{chat}"));
+                (0..n).for_each(|i| world.say(chat, Kind::Say, &format!("{word}{chat}bulk{i}")));
+            };
+            let size = || fs::metadata(lab.db()).unwrap().len();
+            let mut own = World::default();
+            write(&mut own, "alpha", 300);
+            lab.write(&own, false);
+            assert_eq!(lab.import(), [""; 0], "{about}");
+            let (before, first) = (sessions(&lab.archive), size());
+
+            let mut other = World::default();
+            write(&mut other, "xray", 0);
+            lab.write(&other, false);
+            assert!(size() < first);
+            let stays = |when: &str| {
+                let notices = lab.import();
+                assert!(notices.len() == 1 && notices[0].starts_with("Not updated, conflicting messages in "), "{about}, {when}: {notices:?}");
+                let now = sessions(&lab.archive);
+                for (id, (_, messages)) in &before {
+                    assert_eq!(&now[id].1, messages, "{about}, {when}: {id}");
+                }
+                now
+            };
+            stays("smaller");
+            stays("smaller, unchanged");
+            write(&mut other, "yankee", 600);
+            lab.write(&other, false);
+            assert!(size() > first);
+            stays("grown");
+            stays("grown, unchanged");
+            other.talk("theirs", "zulu");
+            lab.write(&other, false);
+            assert_eq!(stays("one more chat")["theirs"].1.len(), 5);
+            // The own history is back.
+            own.talk("one", "whiskey");
+            lab.write(&own, false);
+            let before = sessions(&lab.archive);
+            for _ in 0..2 {
+                assert_eq!(lab.import(), [""; 0], "{about}");
+                lab.holds_all_of_the_file(&before, &about);
+            }
+        }
+    }
+}
+
 /// The agent took words out of a session. The fuller one that is stored stays, and nothing else waits for it.
 #[test]
 fn a_session_that_lost_a_message_stays_whole() {
