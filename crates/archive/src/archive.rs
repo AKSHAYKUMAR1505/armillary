@@ -506,7 +506,9 @@ impl Archive {
         let set_apart = if replay || !matches!(batch.mode, ImportMode::Snapshot) {
             BTreeSet::new()
         } else {
-            set_taken_back_apart(tx, &key, &batch.sessions)?
+            let (changed, other_words) = set_taken_back_apart(tx, &batch.source, &batch.sessions)?;
+            misfits.extend(other_words.into_iter().map(|(s, seq)| (s, Some(seq))));
+            changed
         };
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
         // or copied. The file that has more of the session is the one it is kept from.
@@ -517,6 +519,9 @@ impl Archive {
         let mut restore = HashMap::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
+                if misfits.iter().any(|(m, _)| m.id == normalized.session.id) {
+                    continue;
+                }
                 if has_only_what_was_taken_back(tx, &key, normalized, &batch.sessions)? {
                     held_elsewhere.insert(normalized.session.id.clone(), vec![]);
                     continue;
@@ -2703,9 +2708,16 @@ fn is_in(list: &[Message]) -> impl Fn(&Message) -> bool + '_ {
 }
 /// Moves the messages that a file says were taken back out of the conversation, together with their tokens.
 /// They come back below in the session for them. When another file has the conversation, only if nothing else
-/// differs. Gives the conversations that changed.
-fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedSession]) -> Result<BTreeSet<String>> {
-    let mut changed = BTreeSet::new();
+/// differs. Gives the conversations that changed, and those that stay as they are, because a message there has the ID
+/// of one that was taken back and says something else, with its number.
+fn set_taken_back_apart<'a>(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    sessions: &'a [NormalizedSession],
+) -> Result<(BTreeSet<String>, Vec<(&'a Session, u32)>)> {
+    let key = source.key();
+    let key = key.as_str();
+    let (mut changed, mut other_words) = (BTreeSet::new(), Vec::new());
     for back in sessions {
         let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
         let id = &now.session.id;
@@ -2713,6 +2725,20 @@ fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedS
         let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?.into_iter().partition(is_in(&back.messages));
         let covers = || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();
         if gone.is_empty() || (stored.provenance.key() != key && !covers()) {
+            continue;
+        }
+        let taken_back = by_native_id(&back.messages);
+        let mut other = None;
+        for m in &gone {
+            let same = m.native_id.as_deref().and_then(|id| taken_back.get(id)).is_none_or(|now| says_no_less(m, now));
+            // The file can write its own message anew while it goes on, as everywhere else.
+            if !same && !is_from(tx, &m.id, key, source.generation)? {
+                other = Some(m.seq);
+                break;
+            }
+        }
+        if let Some(seq) = other {
+            other_words.push((&now.session, seq));
             continue;
         }
         for m in &gone {
@@ -2733,7 +2759,19 @@ fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedS
         write_session(tx, &stored)?;
         changed.insert(id.clone());
     }
-    Ok(changed)
+    Ok((changed, other_words))
+}
+fn by_native_id(messages: &[Message]) -> HashMap<&str, &Message> {
+    messages.iter().filter_map(|m| Some((m.native_id.as_deref()?, m))).collect()
+}
+/// Whether two messages with one ID of the agent are the same one, and the new reading has all of it.
+fn says_no_less(old: &Message, now: &Message) -> bool {
+    (old.at.is_none() || old.at == now.at) && still_says(old, now, true)
+}
+/// Whether a stored message was read from this very file.
+fn is_from(tx: &Transaction<'_>, id: &str, key: &str, generation: u64) -> Result<bool> {
+    let mut found = tx.prepare_cached("SELECT 1 FROM messages WHERE id=?1 AND source_key=?2 AND source_generation=?3")?;
+    Ok(found.exists(params![id, key, generation as i64])?)
 }
 fn belong_together(a: &Session, b: &Session) -> bool {
     is_taken_back_in(a, b) || is_taken_back_in(b, a)

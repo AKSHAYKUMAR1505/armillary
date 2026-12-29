@@ -113,6 +113,35 @@ fn a_refused_file_moves_nothing() {
     assert_eq!(archive.recent_diagnostics(9).unwrap()[0].code, "conflict");
 }
 
+/// Another computer's database can use the same number for another message. The words that are stored stay, and the
+/// chat waits, also when the file is read again.
+#[test]
+fn a_taken_back_message_with_other_words_replaces_nothing() {
+    for (role, at, words) in [(None, 0, "foreign3"), (Some("assistant"), 0, "canary3 synthetic message"), (None, 7, "canary3 synthetic message")] {
+        let archive = archive();
+        archive.import_batch(&read("a", 6, &[], (1, 1), true)).unwrap();
+        let mut now = read("a", 6, &[3, 4], (2, 1), true);
+        let m = &mut now.sessions[1].messages[0];
+        m.blocks = vec![ContentBlock::Text { text: words.into() }];
+        m.role = role.unwrap_or(&m.role).into();
+        m.at = m.at.map(|t| t + at);
+        now.sessions[1].session.turns = now.sessions[1].messages.iter().filter(|m| m.role == "user").count() as u32;
+        for _ in 0..2 {
+            let outcome = archive.import_batch(&now).unwrap();
+            assert_eq!((outcome.applied, outcome.reason.as_deref()), (false, Some("conflicting_sequence")), "{words}");
+            assert_eq!(outcome.refused.len(), 2);
+            assert_eq!(held(&archive), [(false, vec![1, 2, 3, 4, 5, 6], Some(6))]);
+        }
+    }
+    // The file that the words came from can write them anew.
+    let archive = archive();
+    archive.import_batch(&read("a", 6, &[], (1, 1), true)).unwrap();
+    let mut now = read("a", 6, &[3, 4], (1, 2), true);
+    now.sessions[1].messages[0].blocks = vec![ContentBlock::Text { text: "canary3 again".into() }];
+    assert!(archive.import_batch(&now).unwrap().applied);
+    assert_eq!(held(&archive), [(false, vec![1, 2, 5, 6], Some(4)), (true, vec![3, 4], Some(2))]);
+}
+
 /// Each message was once copied for every one that was taken back. The first import of the chat is the measure.
 #[test]
 fn a_long_chat_does_not_take_long() {
