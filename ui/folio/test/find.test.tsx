@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mockSessions } from "../src/data/mockSessions";
 import { findInput, renderFolio, screen, user } from "./helpers";
 
@@ -170,6 +170,52 @@ describe("find in session", () => {
     await user.type(findInput(), "tool-only-needle");
     expect(total()).toBe(1);
     expect(page().querySelector("[data-find-match]")?.textContent).toBe("tool-only-needle");
+  });
+
+  it("keeps tool-only notes in sequence when marginalia is off without adding contents entries", () => {
+    const { page } = renderFolio({
+      ...toolOnly,
+      toolCalls: [
+        { ...toolOnly.toolCalls[0], seq: 9, input_summary: "Second activity" },
+        { ...toolOnly.toolCalls[0], seq: 4, input_summary: "First activity" },
+      ],
+    }, { marginalia: false });
+    const notes = [...page().querySelectorAll("[data-marginalia]")];
+    expect(notes).toHaveLength(2);
+    expect(notes[0]).toHaveTextContent("First activity");
+    expect(notes[1]).toHaveTextContent("Second activity");
+    expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
+  });
+
+  it("scrolls to each matching note instead of the tool-only row", async () => {
+    const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    const scroll = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+    try {
+      const { page } = renderFolio({
+        ...toolOnly,
+        toolCalls: [
+          { ...toolOnly.toolCalls[0], input_summary: "First needle" },
+          { ...toolOnly.toolCalls[0], seq: 2, input_summary: "Second needle" },
+        ],
+      });
+      await user.type(findInput(), "needle");
+      expect(status().textContent).toBe("1 of 2");
+      const notes = [...page().querySelectorAll("[data-marginalia]")];
+      expect(scroll.mock.contexts.at(-1)).toBe(notes[0].querySelector("[data-find-match='active']"));
+      await user.click(screen.getByRole("button", { name: /next match/i }));
+      expect(status().textContent).toBe("2 of 2");
+      expect(scroll.mock.contexts.at(-1)).toBe(notes[1].querySelector("[data-find-match='active']"));
+    } finally {
+      if (original) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+      else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    }
+  });
+
+  it("continues to hide marginalia in a session with body messages", () => {
+    const { page } = renderFolio({ ...mockSessions.refactor, toolCalls: toolOnly.toolCalls }, { marginalia: false });
+    expect(page().querySelector("[data-marginalia]")).toBeNull();
+    expect(page().querySelector("[data-message-index]")).not.toBeNull();
   });
 
   it("jumps the virtualised page to the match block", async () => {
