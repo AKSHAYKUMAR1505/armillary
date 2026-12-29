@@ -2728,6 +2728,14 @@ pub fn config_list(
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Best of `tries` wall times for `run`. A busy machine only ever adds time, so the shortest
+/// try is the fairest measure of the code rather than of the machine. Both sides of a growth
+/// ratio must use the same number of tries, or a slow machine inflates only one side.
+#[cfg(test)]
+fn best_of(tries: usize, mut run: impl FnMut() -> std::time::Duration) -> std::time::Duration {
+    (0..tries).map(|_| run()).min().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4224,16 +4232,13 @@ mod masking_round_5 {
                 assert!(!mask_arg_value(text).0.contains("canarypw"));
                 started.elapsed()
             };
-            // A busy machine only ever adds time, and a pause can be longer than a whole short run:
-            // short runs are repeated more often, and the best one counts.
-            let time = |text: &str| {
-                let first = once(text);
-                let more = if first < std::time::Duration::from_millis(20) { 30 } else { 1 };
-                (0..more).map(|_| once(text)).fold(first, std::time::Duration::min)
-            };
-            let t_small = time(&small);
-            let t_large = time(&large);
+            // Best of five tries for each size, symmetric, so a busy machine cannot inflate
+            // only one side of the ratio.
+            let t_small = best_of(5, || once(&small));
+            let t_large = best_of(5, || once(&large));
             let growth = t_large.as_secs_f64() / t_small.as_secs_f64().max(1e-9);
+            // Linear growth is about 4x for 4x the input, quadratic about 16x. The limit sits between
+            // them, with more room above the linear one for a busy machine.
             assert!(
                 growth < 10.0,
                 "{shape}: growth {growth:.1}x from {small_n} to {large_n} repeats ({t_small:?} -> {t_large:?})"
@@ -5608,22 +5613,19 @@ mod masking_round_13 {
         let large = build(100_000);
         assert_eq!(large.len(), 888_890);
 
-        // One mask_args call, best-of-five wall time, with the correctness checks on every call.
-        // is_env_reference sits inside the timed region, as the old single-limit test had it, so
-        // slow growth there is caught too.
+        // One mask_args call per try, best-of-five wall time each, with the correctness checks
+        // on every call. is_env_reference sits inside the timed region, as the old single-limit
+        // test had it, so slow growth there is caught too.
         let time = |arg: &String, want_names: usize| {
-            (0..5)
-                .map(|_| {
-                    let started = std::time::Instant::now();
-                    let (out, names, _) = mask_args(&[arg.clone()]);
-                    assert!(!is_env_reference(arg));
-                    let elapsed = started.elapsed();
-                    assert_eq!(names.len(), want_names);
-                    assert_eq!(out, vec![arg.clone()]);
-                    elapsed
-                })
-                .min()
-                .unwrap()
+            best_of(5, || {
+                let started = std::time::Instant::now();
+                let (out, names, _) = mask_args(&[arg.clone()]);
+                assert!(!is_env_reference(arg));
+                let elapsed = started.elapsed();
+                assert_eq!(names.len(), want_names);
+                assert_eq!(out, vec![arg.clone()]);
+                elapsed
+            })
         };
 
         let t_small = time(&small, 25_000);
