@@ -100,7 +100,7 @@ pub struct ImportOutcome {
     pub applied: bool,
     pub sessions: u64,
     pub reason: Option<String>,
-    /// The sessions that did not come in although others of the same source did, or were in already.
+    /// The sessions that did not come in, when the reason is `conflicting_sequence`.
     pub refused: Vec<String>,
 }
 pub struct Archive {
@@ -2357,6 +2357,7 @@ fn conflicting_sequence(
     diagnostic(tx, &source.adapter_id, &conflict_notice(source, &[]))?;
     Ok(ImportOutcome {
         reason: Some("conflicting_sequence".into()),
+        refused: vec![session.id.clone()],
         ..Default::default()
     })
 }

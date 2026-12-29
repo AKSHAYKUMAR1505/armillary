@@ -717,6 +717,7 @@ fn two_requested_copies_cannot_mix_different_messages_at_one_position() {
     assert!(archive.needs_reading(&c.source.key()).unwrap());
     let outcome = archive.import_batch(&c).unwrap();
     assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
+    assert_eq!(outcome.refused, [c.sessions[0].session.id.clone()]);
     assert_eq!(archive.diagnostics(&c.source.key()).unwrap()[0].code, "conflicting_sequence");
     assert!(!archive.needs_reading(&c.source.key()).unwrap());
     assert_eq!(words(&archive), [1, 1, 1, 1, 0, 0]);

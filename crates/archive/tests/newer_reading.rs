@@ -758,7 +758,7 @@ fn a_smaller_reading_that_was_refused_is_remembered() {
             }
         };
         let smaller = reading(2, 1, &["alpha", "other beta"]);
-        // The importer hears about a message that says something else at the same number as an error.
+        // The second message is another one, not the same one with other words.
         let mut other_id = smaller.clone();
         for s in &mut other_id.sessions {
             let m = if s.messages.len() > 2 { &mut s.messages[0] } else { &mut s.messages[1] };
