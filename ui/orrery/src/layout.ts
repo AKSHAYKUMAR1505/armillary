@@ -1,6 +1,7 @@
 import { Project, Session, OrreryLayout, OrrerySun, OrreryPlanet, OrreryMoon } from './types';
 import { createPrng } from './mock';
 import { computeLabelLayout, getPlaqueRect, rectIntersectsCircle } from './collision';
+import { estimateProjectNameWidth } from './projectLabel';
 
 export { computeLabelLayout, getPlaqueRect } from './collision';
 
@@ -8,6 +9,7 @@ export interface LayoutOptions {
   width: number;
   height: number;
   seed?: number | string;
+  measureProjectName?: (text: string) => number;
 }
 
 export function computeLayout(
@@ -126,6 +128,11 @@ export function computeLayout(
         radius,
       });
     }
+  }
+
+  const measureName = options.measureProjectName ?? estimateProjectNameWidth;
+  for (const sun of suns) {
+    sun.projectNameWidth = measureName(sun.project.name.toUpperCase());
   }
 
   // Pre-calculate minimum distance to nearest neighbouring sun for each sun

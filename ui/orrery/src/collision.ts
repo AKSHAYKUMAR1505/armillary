@@ -1,5 +1,6 @@
 import { formatWaitingDuration, waitingLabelMetrics, WAITING_LABEL_HEIGHT, type WaitingTextMeasure } from './waitingLabel';
 import { OrreryPlanet, OrrerySun, WaitingLabelLayout } from './types';
+import { getProjectNameWidth } from './projectLabel';
 
 export { formatWaitingDuration } from './waitingLabel';
 
@@ -21,8 +22,7 @@ export interface Rect {
  * Computes bounding rectangle for a sun's name plaque.
  */
 export function getPlaqueRect(sun: OrrerySun): Rect {
-  const titleText = sun.project.name.toUpperCase();
-  const textWidth = Math.max(68, Math.round(titleText.length * 8.2));
+  const textWidth = Math.max(68, Math.round(getProjectNameWidth(sun)));
   const plateW = Math.max(90, Math.round(textWidth + 22));
   const plateH = 20;
   const plateX = Math.round(sun.x - plateW / 2);

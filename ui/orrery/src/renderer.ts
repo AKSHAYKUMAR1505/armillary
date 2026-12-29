@@ -3,6 +3,7 @@ export { formatWaitingDuration as formatElapsed } from './waitingLabel';
 import { ObservatoryPalette } from './colors';
 import { drawAgentGlyph } from './glyphs';
 import { computeLabelLayout, getPlaqueRect } from './collision';
+import { getProjectNameWidth, PROJECT_NAME_FONT, PROJECT_NAME_SPACING } from './projectLabel';
 import { SWING_DURATION_MS } from './animation';
 import { ORRERY_FRAME } from './seam';
 import {
@@ -456,13 +457,13 @@ function drawSunName(sun: OrrerySun, rc: RenderContext): void {
   const name = sun.project.name.toUpperCase();
 
   ctx.save();
-  ctx.font = '600 13px "Cormorant Garamond", Cormorant, Georgia, serif';
-  setSpacing(ctx, 1.6);
+  ctx.font = PROJECT_NAME_FONT;
+  setSpacing(ctx, PROJECT_NAME_SPACING);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.globalAlpha = 1;
   engravedText(ctx, name, sun.x, cy, hovered ? palette.star : palette.giltText, palette.ink0, 5);
-  const w = Math.min(plaque.width, measure(ctx, name, 8.6) + 10);
+  const w = Math.min(plaque.width, getProjectNameWidth(sun) + 10);
   setSpacing(ctx, 0);
   ctx.strokeStyle = palette.gilt;
   ctx.lineWidth = 0.75;

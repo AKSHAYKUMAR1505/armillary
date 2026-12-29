@@ -12,6 +12,7 @@ import { computeLayout } from './layout';
 import { ORRERY_LAYOUT_SEED } from './seam';
 import { KeyboardNavigator } from './navigation';
 import { renderOrrery } from './renderer';
+import { projectNameMeasurements } from './projectLabel';
 import {
   OrreryLayout,
   OrreryMoon,
@@ -31,6 +32,8 @@ export class Orrery {
   private palette: ObservatoryPalette;
   private reducedMotion: boolean;
   private dpr: number = 1;
+  private readonly projectNames: ReturnType<typeof projectNameMeasurements>;
+  private readonly fonts?: FontFaceSet;
 
   private projects: Project[] = [];
   private sessions: Session[] = [];
@@ -59,6 +62,8 @@ export class Orrery {
       throw new Error('Failed to get 2D context from canvas');
     }
     this.ctx = ctx;
+    this.projectNames = projectNameMeasurements(ctx);
+    this.fonts = canvas.ownerDocument?.fonts;
     this.options = options;
     this.theme = options.theme || 'dark';
     this.reducedMotion = options.reducedMotion ?? false;
@@ -91,6 +96,7 @@ export class Orrery {
     }, { maxFps: options.maxFps });
 
     this.bindEvents();
+    this.fonts?.addEventListener('loadingdone', this.refreshProjectNames);
     this.resize(options.width, options.height);
     if (!options.paused) {
       this.governor.start();
@@ -291,6 +297,7 @@ export class Orrery {
       width: this.options.width,
       height: this.options.height,
       seed: this.options.seed ?? ORRERY_LAYOUT_SEED,
+      measureProjectName: this.projectNames.measure,
     });
 
     // Latch swing starts at event arrival (t of this update), never from waiting_since.
@@ -494,7 +501,16 @@ export class Orrery {
     }
   };
 
+  private refreshProjectNames = (): void => {
+    this.projectNames.clear();
+    if (!this.hasReceivedData) return;
+    this.recomputeLayout('other');
+    this.navigator.setPlanets(this.layout.planets);
+    this.requestRender();
+  };
+
   public destroy(): void {
+    this.fonts?.removeEventListener('loadingdone', this.refreshProjectNames);
     this.unbindEvents();
     this.governor.destroy();
   }
