@@ -14,6 +14,7 @@
     "./glyph-geometry": "./src/glyphGeometry.ts"
   },
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
   },
