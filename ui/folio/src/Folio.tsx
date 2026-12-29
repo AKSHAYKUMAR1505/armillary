@@ -88,8 +88,10 @@ export function Folio(props: FolioProps) {
   } = props;
 
   const plan = useMemo(() => buildBlocks(messages, toolCalls), [messages, toolCalls]);
+  const toolOnly = plan.blocks.length === 0;
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(-1);
+  const [noteJump, setNoteJump] = useState(0);
   const [currentBlock, setCurrentBlock] = useState(0);
   const [exportNote, setExportNote] = useState("nothing exported yet");
   const [redactExport, setRedactExport] = useState(true);
@@ -185,14 +187,17 @@ export function Folio(props: FolioProps) {
     }
     const wrapped = ((index % total) + total) % total;
     setActive(wrapped);
-    scrollToBlock(find.matches[wrapped].blockIndex);
+    if (toolOnly) setNoteJump((count) => count + 1);
+    else scrollToBlock(find.matches[wrapped].blockIndex);
   };
 
   const onQuery = (value: string) => {
     setQuery(value);
     const next = buildFind(plan, value, 0);
     setActive(next.matches.length > 0 ? 0 : -1);
-    if (next.matches.length > 0) scrollToBlock(next.matches[0].blockIndex);
+    if (next.matches.length === 0) return;
+    if (toolOnly) setNoteJump((count) => count + 1);
+    else scrollToBlock(next.matches[0].blockIndex);
   };
 
   const normalized = { session, messages, toolCalls };
@@ -221,6 +226,11 @@ export function Folio(props: FolioProps) {
   useLayoutEffect(() => {
     relayout();
   }, [relayout, plan, find, visible.length, list.first, list.last, theme, marginalia, enabled, notesByAnchor]);
+
+  useLayoutEffect(() => {
+    // Scroll after an explicit jump, even when the active match did not change.
+    if (noteJump) pageRef.current?.querySelector("[data-find-match='active']")?.scrollIntoView?.({ block: "nearest" });
+  }, [noteJump]);
 
   // Mount the target window, then account for the actual heights measured by
   // its row refs. Near the end the browser stops short of the target, which mounts
@@ -364,7 +374,7 @@ export function Folio(props: FolioProps) {
             data-virtualized={enabled ? "true" : "false"}
             data-rendered-blocks={visible.length}
           >
-            {marginalia && !plan.blocks.length && plan.marginalia.length > 0 && (
+            {toolOnly && plan.marginalia.length > 0 && (
               <div className="folio-row" id="row-0">
                 <div className="folio-body" />
                 <div className="folio-margin">
