@@ -1109,9 +1109,17 @@ impl Importer {
                                 Err(e) => return Err(e.to_string()),
                             };
 
-                            if !reread && (outcome.applied || outcome.reason.as_deref() == Some("replay")) {
+                            // One session of a database can be refused while the others are in.
+                            let refused = outcome.reason.as_deref() == Some("conflicting_sequence");
+                            let partly = refused && batch.sessions.len() > 1;
+                            if !reread && (outcome.applied || partly || outcome.reason.as_deref() == Some("replay")) {
                                 for session in &batch.sessions {
                                     let id = &session.session.id;
+                                    let stored = if partly {
+                                        Some(self.archive.session_message_count(id).map_err(|e| e.to_string())?)
+                                    } else {
+                                        None
+                                    };
                                     let count = counted.get_mut(id).expect("listed session");
                                     if let Some(previous) = count {
                                         // The archive may have kept either copy or combined them.
@@ -1121,7 +1129,7 @@ impl Importer {
                                     } else {
                                         total_sessions += 1;
                                         agent_imported += 1;
-                                        let messages = session.messages.len() as u32;
+                                        let messages = stored.unwrap_or(session.messages.len() as u32);
                                         total_messages += messages;
                                         *count = Some(messages);
                                     }
@@ -1131,7 +1139,7 @@ impl Importer {
                             // diagnostic; surface it so a corrupt file never looks like a clean import.
                             let read_error = if batch.read_status == ReadStatus::Failed {
                                 batch.diagnostics.first().map(|d| d.message.clone())
-                            } else if outcome.reason.as_deref() == Some("conflicting_sequence") {
+                            } else if refused {
                                 incomplete.insert(key.clone());
                                 conflict()?
                             } else {

@@ -394,3 +394,66 @@ fn a_newer_reading_can_go_by_another_file_when_it_holds_every_message() {
     assert!(archive.import_batch(&newer(&|m| m[user].role = "system".into())).unwrap().applied);
     assert_eq!(archive.stats().unwrap().messages, 4);
 }
+
+/// Gemini CLI and Codex, one session in a file. The old reader read the file again after a copy had taken its place.
+/// The messages have ids of their own, so they stayed what the first file had said, under a source that had moved
+/// on. The new reader finds one more message before them, and all of them count anew.
+#[test]
+fn a_reading_that_finds_more_replaces_what_an_earlier_file_said() {
+    let reading = |generation: u64, revision: u64, reader: &str, from: u32| {
+        let mut b = batch(4, revision, "p");
+        b.source.generation = generation;
+        b.source.file_identity = format!("synthetic:inode:{generation}");
+        b.source.adapter_version = reader.into();
+        let s = &mut b.sessions[0];
+        s.session.provenance = b.source.clone();
+        s.messages.retain(|m| m.seq >= from);
+        for (m, seq) in s.messages.iter_mut().zip(1..) {
+            m.seq = seq;
+        }
+        s.session.turns = s.messages.iter().filter(|m| m.role == "user").count() as u32;
+        b
+    };
+    let archive = archive();
+    for generation in [1, 2] {
+        assert!(archive.import_batch(&reading(generation, 1, "old", 2)).unwrap().applied);
+    }
+    let now = reading(2, 2, "new", 1);
+    for applied in [true, false] {
+        assert_eq!(archive.import_batch(&now).unwrap().applied, applied);
+        assert_eq!(archive.session_messages(&now.sessions[0].session.id).unwrap(), now.sessions[0].messages);
+    }
+    assert!(archive.recent_diagnostics(9).unwrap().is_empty());
+}
+
+/// OpenCode and Kilo Code, many sessions in a database that got smaller. The new reader sorts the messages of one
+/// time, and the parts of one message, as they were written.
+#[test]
+fn a_better_order_does_not_count_as_another_session() {
+    let reading = |generation: u64, sorted: bool, last: &str| {
+        let mut b = batch(4, 1, "p");
+        b.source.generation = generation;
+        b.source.adapter_version = if sorted { "new" } else { "old" }.into();
+        let s = &mut b.sessions[0];
+        s.session.provenance = b.source.clone();
+        s.messages[3].blocks = vec![text(last)];
+        s.messages[2].blocks = vec![text("cerulean"), text("umber")];
+        if !sorted {
+            s.messages[2].blocks.reverse();
+            s.messages.swap(1, 2);
+            (s.messages[1].seq, s.messages[2].seq) = (2, 3);
+        }
+        s.session.turns = s.messages.iter().filter(|m| m.role == "user").count() as u32;
+        b
+    };
+    let archive = archive();
+    let before = reading(1, false, "end");
+    archive.import_batch(&before).unwrap();
+    let id = &before.sessions[0].session.id;
+    // With other words it is another session, whatever the order.
+    assert!(!archive.import_batch(&reading(2, true, "another end")).unwrap().applied);
+    assert_eq!(archive.session_messages(id).unwrap(), before.sessions[0].messages);
+    let now = reading(2, true, "end");
+    assert!(archive.import_batch(&now).unwrap().applied);
+    assert_eq!(archive.session_messages(id).unwrap(), now.sessions[0].messages);
+}

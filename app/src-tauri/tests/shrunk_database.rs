@@ -1,0 +1,492 @@
+//! The database of an agent that keeps many sessions in one file got smaller, or a copy took its place, and then
+//! Armillary was updated from 0.1.8. The sessions that are stored stay, and what is new comes in, for each session on
+//! its own. All data is made up.
+#[path = "../src/archive_api.rs"]
+mod archive_api;
+#[path = "../src/importer.rs"]
+mod importer;
+
+use armillary_model::{
+    normalized_message_id, ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession, ReadStatus, Session,
+    SourceProvenance,
+};
+use importer::{builtin_adapters, discover_targets, Importer};
+use orrery_adapters::env::{MockEnvironment, SystemFileSystem, TargetOs};
+use orrery_archive::{Archive, SessionFilter};
+use rusqlite::{params, Connection};
+use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
+
+const OLD_READER: &str = "0.1.0-unverified";
+const START: i64 = 1_790_000_000;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Say,
+    /// Crush: a shell command. Hermes: a call and, in the next message, its answer.
+    Tool,
+    Answer,
+    /// Crush only.
+    Report,
+}
+#[derive(Clone, Debug)]
+struct Msg {
+    id: i64,
+    kind: Kind,
+    text: String,
+    second: i64,
+    /// Hermes: 1 shown, 0 taken back, 2 kept behind a summary, with a live copy later.
+    active: i64,
+    uid: i64,
+}
+#[derive(Clone, Debug)]
+struct Chat {
+    id: String,
+    messages: Vec<Msg>,
+}
+/// What the agent has in its file now.
+#[derive(Clone, Debug, Default)]
+struct World {
+    chats: Vec<Chat>,
+    next: i64,
+}
+impl World {
+    fn say(&mut self, chat: &str, kind: Kind, text: &str) {
+        self.next += 1;
+        let (id, second) = (self.next, START + self.next / 3);
+        if !self.chats.iter().any(|c| c.id == chat) {
+            self.chats.push(Chat { id: chat.into(), messages: vec![] });
+        }
+        let chat = self.chats.iter_mut().find(|c| c.id == chat).unwrap();
+        chat.messages.push(Msg { id, kind, text: text.into(), second, active: 1, uid: id });
+    }
+    /// A few messages of every kind.
+    fn talk(&mut self, chat: &str, word: &str) {
+        self.say(chat, Kind::Say, &format!("{word}ask"));
+        self.say(chat, Kind::Tool, &format!("{word}call"));
+        self.say(chat, Kind::Answer, &format!("{word}answer"));
+        self.say(chat, Kind::Report, &format!("{word}report"));
+        self.say(chat, Kind::Say, &format!("{word}end"));
+    }
+    fn chat(&mut self, id: &str) -> &mut Chat {
+        self.chats.iter_mut().find(|c| c.id == id).unwrap()
+    }
+}
+
+struct Lab {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    agent: &'static str,
+    archive: Arc<Archive>,
+    copies: std::cell::Cell<u32>,
+}
+const AGENTS: [&str; 2] = ["crush", "hermes-agent-cli"];
+
+impl Lab {
+    fn new(agent: &'static str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let lab = Self { _tmp: tmp, home, agent, archive: Arc::new(Archive::in_memory().unwrap()), copies: Default::default() };
+        fs::create_dir_all(lab.db().parent().unwrap()).unwrap();
+        lab
+    }
+    fn db(&self) -> PathBuf {
+        self.home.join(if self.agent == "crush" { ".local/share/crush/crush.db" } else { ".hermes/state.db" })
+    }
+    /// The agent writes its file: as the same file, which gets as small as it can be, or as a new one.
+    fn write(&self, world: &World, replace: bool) {
+        let path = self.db();
+        let to = if replace { path.with_extension("new") } else { path.clone() };
+        let conn = Connection::open(&to).unwrap();
+        conn.execute_batch(if self.agent == "crush" {
+            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, title TEXT NOT NULL,
+               prompt_tokens INTEGER, completion_tokens INTEGER, updated_at INTEGER, created_at INTEGER);
+             CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+               parts TEXT NOT NULL, model TEXT, created_at INTEGER NOT NULL);
+             DELETE FROM messages; DELETE FROM sessions;"
+        } else {
+            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, started_at REAL, ended_at REAL, model TEXT,
+               title TEXT, input_tokens INTEGER, output_tokens INTEGER);
+             CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+               content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL, active INTEGER,
+               compacted INTEGER, message_uid TEXT, display_order INTEGER);
+             DELETE FROM messages; DELETE FROM sessions;"
+        }).unwrap();
+        for c in &world.chats {
+            let count = c.messages.len() as i64;
+            if self.agent == "crush" {
+                conn.execute("INSERT INTO sessions VALUES (?1,NULL,?2,?3,?3,?4,?4)", params![c.id, format!("Chat {}", c.id), 10 * count, START]).unwrap();
+            } else {
+                conn.execute("INSERT INTO sessions VALUES (?1,?2,NULL,'m',?3,?4,?4)", params![c.id, START as f64, format!("Chat {}", c.id), 10 * count]).unwrap();
+            }
+            for m in &c.messages {
+                if self.agent == "crush" {
+                    let (role, part) = match m.kind {
+                        Kind::Tool => ("user", serde_json::json!({"type": "shell_command", "data": {"command": m.text, "output": ""}})),
+                        Kind::Report => ("assistant", serde_json::json!({"type": "sub_agent_report", "data": {"label": "", "output": m.text}})),
+                        _ => ("user", serde_json::json!({"type": "text", "data": {"text": m.text}})),
+                    };
+                    conn.execute("INSERT INTO messages VALUES (?1,?2,?3,?4,NULL,?5)",
+                        params![crush_id(m.id), c.id, role, serde_json::json!([part]).to_string(), m.second]).unwrap();
+                } else {
+                    let call = format!("call{}", m.id);
+                    let calls = serde_json::json!([{"id": call, "type": "function", "function": {"name": "read", "arguments": serde_json::json!({"path": m.text}).to_string()}}]).to_string();
+                    let (role, content, answers, calls) = match m.kind {
+                        Kind::Tool => ("assistant", None, None, Some(calls)),
+                        Kind::Answer => ("tool", Some(&m.text), Some(call), None),
+                        _ => ("user", Some(&m.text), None, None),
+                    };
+                    conn.execute("INSERT INTO messages VALUES (?1,?2,?3,?4,?5,?6,NULL,?7,?8,?9,?10,NULL)",
+                        params![m.id, c.id, role, content, answers, calls, hermes_time(m), i64::from(m.active == 1), i64::from(m.active == 2), format!("uid{}", m.uid)]).unwrap();
+                }
+            }
+        }
+        conn.execute_batch("VACUUM").unwrap();
+        drop(conn);
+        if replace {
+            // The old file goes only afterwards, so the new one is sure to be another one.
+            self.copies.set(self.copies.get() + 1);
+            fs::hard_link(&path, path.with_extension(format!("gone{}", self.copies.get()))).unwrap();
+            fs::rename(to, path).unwrap();
+        }
+    }
+    /// One run of the importer, with what it tells the user.
+    fn import_into(&self, archive: &Arc<Archive>) -> Vec<String> {
+        let env = MockEnvironment::new(TargetOs::current(), self.home.to_str().unwrap());
+        let targets = discover_targets(&env, &SystemFileSystem);
+        Importer::new(archive.clone()).run_with_env(&targets, Some(self.agent), &env, &|_| {}).unwrap();
+        archive.recent_diagnostics(50).unwrap().into_iter()
+            .filter(|d| d.code != "conflicting_sequence")
+            .map(|d| d.message)
+            .collect()
+    }
+    fn import(&self) -> Vec<String> {
+        self.import_into(&self.archive)
+    }
+    /// What 0.1.8 does at its next import of `world`, which is in the file now: its reading, its generation and its
+    /// adapter version. Only what the test writes is read.
+    fn import_with_0_1_8(&self, world: &World) -> bool {
+        let scratch = Arc::new(Archive::in_memory().unwrap());
+        assert_eq!(self.import_into(&scratch), [""; 0]);
+        let read = sessions(&scratch);
+        let mut source: SourceProvenance = read.values().next().unwrap().0.provenance.clone();
+        source.adapter_version = OLD_READER.into();
+        if let Some(old) = self.archive.source_checkpoint(&source.key()).unwrap() {
+            let replaced = old.file_identity != source.file_identity
+                || source.checkpoint.offset < old.checkpoint.offset
+                || source.checkpoint.records < old.checkpoint.records;
+            source.generation = old.generation + u64::from(replaced);
+            source.checkpoint.revision = if replaced { 1 } else { old.checkpoint.revision + 1 };
+        }
+        let agent = builtin_adapters().into_iter().find(|a| a.id == self.agent).unwrap();
+        self.archive.register_agent(&armillary_model::Agent {
+            id: agent.id, name: agent.name, vendor: agent.vendor, family: agent.family, kind: agent.kind,
+        }).unwrap();
+        let sessions = world.chats.iter().map(|chat| {
+            let mut session = read[&chat.id].0.clone();
+            session.provenance = source.clone();
+            let mut rows = chat.messages.clone();
+            if self.agent == "crush" {
+                rows.sort_by_key(|m| (m.second, crush_id(m.id)));
+            } else {
+                rows.sort_by(|a, b| hermes_time(a).total_cmp(&hermes_time(b)).then(a.id.cmp(&b.id)));
+            }
+            let messages: Vec<Message> = rows.iter().enumerate().map(|(i, m)| {
+                let hermes = self.agent != "crush";
+                let native = if hermes { m.id.to_string() } else { crush_id(m.id) };
+                let block = match m.kind {
+                    Kind::Tool if hermes => ContentBlock::ToolCall {
+                        call_id: format!("call{}", m.id), native_id: Some(format!("call{}", m.id)),
+                        name: "unknown".into(), input: serde_json::Value::Null, files: vec![],
+                    },
+                    Kind::Tool | Kind::Report if !hermes => ContentBlock::Text { text: String::new() },
+                    _ => ContentBlock::Text { text: m.text.clone() },
+                };
+                let role = match m.kind {
+                    Kind::Tool if hermes => "assistant",
+                    Kind::Answer if hermes => "tool",
+                    Kind::Report if !hermes => "assistant",
+                    _ => "user",
+                };
+                let seq = i as u32 + 1;
+                Message {
+                    id: normalized_message_id(&session.id, Some(&native), &source.key(), source.generation, seq),
+                    session_id: session.id.clone(), native_id: Some(native), seq, role: role.into(),
+                    at: Some(if hermes { (hermes_time(m) * 1000.0).round() as i64 } else { m.second * 1000 }),
+                    blocks: vec![block],
+                }
+            }).collect();
+            NormalizedSession { session, messages }
+        }).collect();
+        let batch = ImportBatch {
+            source, mode: ImportMode::Snapshot, read_status: ReadStatus::Complete, sessions,
+            diagnostics: vec![], live_updates: vec![],
+        };
+        self.archive.import_batch(&batch).is_ok_and(|o| o.applied)
+    }
+    /// The archive has what an empty one gets from the file as it is now, and `gone` as it was before.
+    fn holds_all_of_the_file(&self, before: &Sessions, about: &str) {
+        let fresh = Arc::new(Archive::in_memory().unwrap());
+        assert_eq!(self.import_into(&fresh), [""; 0], "{about}");
+        let (now, wanted) = (sessions(&self.archive), sessions(&fresh));
+        let told = |m: &Message| (m.native_id.clone(), m.seq, m.role.clone(), m.at, m.blocks.clone());
+        for (id, (session, messages)) in &wanted {
+            let (stored, held) = now.get(id).unwrap_or_else(|| panic!("{about}: {id} did not come in"));
+            assert_eq!(held.iter().map(told).collect::<Vec<_>>(), messages.iter().map(told).collect::<Vec<_>>(), "{about}: {id}");
+            assert_eq!((&stored.title, &stored.usage.input_tokens, stored.turns), (&session.title, &session.usage.input_tokens, session.turns), "{about}: {id}");
+        }
+        for (id, (_, messages)) in before.iter().filter(|(id, _)| !wanted.contains_key(*id)) {
+            assert_eq!(&now[id].1, messages, "{about}: {id} is gone from the agent and stays here");
+        }
+        assert_eq!(now.len(), wanted.len() + before.keys().filter(|id| !wanted.contains_key(*id)).count(), "{about}");
+        for (_, messages) in wanted.values() {
+            for word in messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+                ContentBlock::Text { text } if !text.is_empty() => Some(text),
+                _ => None,
+            }) {
+                assert_eq!(self.archive.search(word, &Default::default()).unwrap().len(), 1, "{about}: {word}");
+            }
+        }
+    }
+}
+/// The ids sort the other way than the messages were written.
+fn crush_id(id: i64) -> String {
+    format!("{:05}", 90_000 - id)
+}
+fn hermes_time(m: &Msg) -> f64 {
+    m.second as f64 + m.id as f64 / 1000.0
+}
+type Sessions = BTreeMap<String, (Session, Vec<Message>)>;
+fn sessions(archive: &Archive) -> Sessions {
+    let page = archive.sessions_query(&SessionFilter { limit: Some(200), ..Default::default() }).unwrap();
+    assert_eq!(page.total as usize, page.items.len());
+    page.items.into_iter().map(|s| {
+        let messages = archive.session_messages(&s.id).unwrap();
+        (s.native_id.clone().unwrap(), (s, messages))
+    }).collect()
+}
+fn two_chats() -> World {
+    let mut world = World::default();
+    world.talk("one", "alpha");
+    world.talk("two", "bravo");
+    for n in 0..200 {
+        world.say("big", Kind::Say, &format!("bulk{n}"));
+    }
+    world
+}
+
+/// What happened to the file between the last import of 0.1.8 and the first one of this version.
+fn after_the_update(change: impl Fn(&mut World), replace: bool) {
+    for agent in AGENTS {
+        let lab = Lab::new(agent);
+        let mut world = two_chats();
+        lab.write(&world, false);
+        assert!(lab.import_with_0_1_8(&world));
+        let before = sessions(&lab.archive);
+        change(&mut world);
+        lab.write(&world, replace);
+        for round in 0..2 {
+            assert_eq!(lab.import(), [""; 0], "{agent}, round {round}");
+            lab.holds_all_of_the_file(&before, agent);
+        }
+        // And it goes on from there.
+        let before = sessions(&lab.archive);
+        world.talk("two", "delta");
+        world.talk("later", "echo");
+        lab.write(&world, false);
+        assert_eq!(lab.import(), [""; 0], "{agent}, goes on");
+        lab.holds_all_of_the_file(&before, agent);
+    }
+}
+#[test]
+fn a_file_that_got_smaller() {
+    after_the_update(|w| { w.chats.retain(|c| c.id != "big"); w.talk("two", "charlie") }, false);
+}
+#[test]
+fn a_file_replaced_by_a_copy() {
+    after_the_update(|_| {}, true);
+}
+#[test]
+fn a_file_replaced_by_a_copy_that_went_on() {
+    after_the_update(|w| w.talk("two", "charlie"), true);
+}
+#[test]
+fn a_session_deleted() {
+    after_the_update(|w| w.chats.retain(|c| c.id != "one"), false);
+    after_the_update(|w| w.chats.retain(|c| c.id != "one"), true);
+}
+#[test]
+fn a_session_deleted_and_a_new_one_added() {
+    for replace in [false, true] {
+        after_the_update(|w| { w.chats.retain(|c| c.id != "big"); w.talk("new", "charlie") }, replace);
+    }
+}
+/// 0.1.8 has read the replaced file once more, so its messages are from two files.
+#[test]
+fn a_file_that_0_1_8_read_again_after_it_was_replaced() {
+    for agent in AGENTS {
+        let lab = Lab::new(agent);
+        let mut world = two_chats();
+        lab.write(&world, false);
+        assert!(lab.import_with_0_1_8(&world));
+        world.chats.retain(|c| c.id != "big");
+        world.talk("two", "charlie");
+        lab.write(&world, true);
+        assert!(lab.import_with_0_1_8(&world));
+        let before = sessions(&lab.archive);
+        assert_eq!(lab.import(), [""; 0], "{agent}");
+        lab.holds_all_of_the_file(&before, agent);
+    }
+}
+
+/// Another machine's database is under the same path. It has a session with a known id and other words, and one more.
+#[test]
+fn another_history_is_not_mixed_into_a_stored_session() {
+    for agent in AGENTS {
+        for reader_changed in [true, false] {
+            let lab = Lab::new(agent);
+            let world = two_chats();
+            lab.write(&world, false);
+            if reader_changed { assert!(lab.import_with_0_1_8(&world)); } else { assert_eq!(lab.import(), [""; 0]); }
+            let before = sessions(&lab.archive);
+
+            let mut other = World::default();
+            other.talk("one", "xray");
+            other.talk("theirs", "yankee");
+            other.talk("one", "zulu");
+            lab.write(&other, true);
+            let named = |notices: Vec<String>, when: &str| {
+                assert_eq!(notices.len(), 1, "{agent}, {when}: {notices:?}");
+                assert!(notices[0].starts_with("Not updated, conflicting messages in "), "{notices:?}");
+                assert!(notices[0].ends_with(".db: \"Chat one\""), "{notices:?}");
+            };
+            let stays = |about: &str| {
+                let now = sessions(&lab.archive);
+                for (id, (_, messages)) in &before {
+                    assert_eq!(&now[id].1, messages, "{agent}, {about}: {id}");
+                }
+                assert!(lab.archive.search("xrayask", &Default::default()).unwrap().is_empty());
+                now
+            };
+            for round in ["first", "unchanged", "unchanged again"] {
+                named(lab.import(), round);
+                let now = stays(round);
+                assert_eq!(now["theirs"].1.len(), 5);
+            }
+            // The other sessions go on.
+            other.talk("theirs", "tango");
+            other.talk("more", "sierra");
+            lab.write(&other, false);
+            named(lab.import(), "went on");
+            let now = stays("went on");
+            assert_eq!((now["theirs"].1.len(), now["more"].1.len()), (10, 5));
+            // The own database comes back.
+            let mut world = world;
+            world.talk("one", "whiskey");
+            lab.write(&world, true);
+            let before = sessions(&lab.archive);
+            assert_eq!(lab.import(), [""; 0], "{agent}");
+            lab.holds_all_of_the_file(&before, "back");
+        }
+    }
+}
+
+/// The agent took words out of a session. The fuller one that is stored stays, and nothing else waits for it.
+#[test]
+fn a_session_that_lost_a_message_stays_whole() {
+    for agent in AGENTS {
+        let lab = Lab::new(agent);
+        let mut world = two_chats();
+        lab.write(&world, false);
+        assert!(lab.import_with_0_1_8(&world));
+        let before = sessions(&lab.archive);
+        world.chat("one").messages.remove(0);
+        world.talk("two", "charlie");
+        lab.write(&world, true);
+        for _ in 0..2 {
+            assert_eq!(lab.import().len(), 1, "{agent}");
+            let now = sessions(&lab.archive);
+            assert_eq!(now["one"].1, before["one"].1, "{agent}");
+            assert_eq!(now["two"].1.len(), 10, "{agent}");
+        }
+    }
+}
+
+/// Any order of changes ends with the same messages as an empty archive gets, and what is gone from the agent stays.
+#[test]
+fn any_changes_end_like_a_fresh_archive() {
+    for agent in AGENTS {
+        // ARMILLARY_SEEDS=26-500 tries more of them.
+        let seeds = std::env::var("ARMILLARY_SEEDS").unwrap_or("1-25".into());
+        let (first, last) = seeds.split_once('-').expect("ARMILLARY_SEEDS is like 26-500");
+        for seed in first.parse::<u64>().unwrap()..=last.parse().unwrap() {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % n) as usize
+            };
+            let (lab, mut world, mut words) = (Lab::new(agent), World::default(), 0);
+            let mut log = format!("{agent}, seed {seed}");
+            for c in 0..2 + below(3) {
+                for _ in 0..1 + below(3) {
+                    words += 1;
+                    world.talk(&format!("chat{c}"), &format!("w{words}x"));
+                }
+            }
+            lab.write(&world, false);
+            assert!(lab.import_with_0_1_8(&world));
+            let mut updated = 1 + below(3);
+            for step in 0..5 {
+                for _ in 0..below(4) {
+                    let at = below(world.chats.len() as u64);
+                    match below(6) {
+                        0 if world.chats.len() > 1 => { let c = world.chats.remove(at); log += &format!("; delete {}", c.id); }
+                        1 => { words += 1; world.talk(&format!("new{words}"), &format!("w{words}x")); log += "; new"; }
+                        // Hermes: the last messages are taken back, or shortened with copies of what stays.
+                        2 if agent != "crush" => {
+                            let messages = &mut world.chats[at].messages;
+                            let from = messages.len() - 1 - below(messages.len().min(4) as u64);
+                            messages[from..].iter_mut().filter(|m| m.active == 1).for_each(|m| m.active = 0);
+                            log += &format!("; back {at}");
+                        }
+                        3 if agent != "crush" => {
+                            let shown: Vec<_> = world.chats[at].messages.iter().filter(|m| m.active == 1).cloned().collect();
+                            let first = shown.len().saturating_sub(2);
+                            for m in &shown[first..] {
+                                world.next += 1;
+                                let id = world.next;
+                                let messages = &mut world.chats[at].messages;
+                                messages.iter_mut().find(|o| o.id == m.id).unwrap().active = 2;
+                                if m.kind == Kind::Say || m.kind == Kind::Report {
+                                    messages.push(Msg { id, second: START + id / 3, ..m.clone() });
+                                } else {
+                                    messages.iter_mut().find(|o| o.id == m.id).unwrap().active = 1;
+                                }
+                            }
+                            log += &format!("; copies {at}");
+                        }
+                        _ => { words += 1; let id = world.chats[at].id.clone(); world.talk(&id, &format!("w{words}x")); log += &format!("; more {at}"); }
+                    }
+                }
+                let replace = below(2) == 1;
+                log += if replace { "; replaced" } else { "; written" };
+                lab.write(&world, replace);
+                if step < updated && below(2) == 1 {
+                    log += &format!(", 0.1.8 {}", lab.import_with_0_1_8(&world));
+                    continue;
+                }
+                // From here on it is this version.
+                updated = 0;
+                let before = sessions(&lab.archive);
+                log += ", import";
+                assert_eq!(lab.import(), [""; 0], "{log}");
+                lab.holds_all_of_the_file(&before, &log);
+                if below(3) == 0 {
+                    assert_eq!(lab.import(), [""; 0], "{log}, again");
+                    lab.holds_all_of_the_file(&before, &log);
+                }
+            }
+        }
+    }
+}

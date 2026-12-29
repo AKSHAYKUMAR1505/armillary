@@ -165,6 +165,9 @@ rebased or conflicting event sequences are rejected rather than silently rewritt
 A replaced file that still holds every accepted message, unchanged and at its place, is
 not one of those: it goes on, and messages without a native ID take their new IDs. It can
 still lack counts that are records of their own; those stay counted.
+A reading that has every accepted message of a session by its native ID, in any order,
+replaces them. In a source with several sessions only the session that conflicts is
+rejected: the outcome is `applied` with the reason `conflicting_sequence`.
 Append and rotation preserve earlier known optional metadata and completion evidence.
 
 An import may replace a session only when it preserves the earlier content.
