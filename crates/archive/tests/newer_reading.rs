@@ -677,3 +677,53 @@ fn a_reading_that_no_session_fits_is_asked_for_again() {
     assert_eq!(archive.import_batch(&reading(4, "mine", "mine")).unwrap().reason, None);
     assert!(!archive.needs_reading(&key).unwrap());
 }
+
+/// One session of a file did not fit. Another file that has it changes, and then it fits, although its own file is the
+/// same as before. Its live state comes with it, once, and never takes the place of a newer one.
+#[test]
+fn a_session_that_fits_later_gets_its_live_state() {
+    let state = |b: &ImportBatch, n: usize, state: LiveState, observed_at: i64| {
+        let id = b.sessions[n].session.id.clone();
+        let value = Live { observed_at, ..live(&id, state) };
+        LiveMutation { action: LiveAction::Update { value }, session_id: id }
+    };
+    const EARLIER: i64 = 1_700_000_000_100;
+    for newer in [false, true] {
+        let archive = hermes();
+        let words = |words: &str| vec![said("1", 0, "user", text(words))];
+        let other_file = |revision: u64, now: &str| {
+            let mut b = two_sessions(1, words(now));
+            b.sessions.truncate(1);
+            b.source.source_path = "another".into();
+            b.source.checkpoint.revision = revision;
+            b.sessions[0].session.provenance = b.source.clone();
+            b
+        };
+        archive.import_batch(&other_file(1, "old words")).unwrap();
+        let mut file = two_sessions(1, words("new words"));
+        file.live_updates = vec![state(&file, 0, LiveState::Working, EARLIER), state(&file, 1, LiveState::Working, EARLIER)];
+        assert_eq!(archive.import_batch(&file).unwrap().refused, [file.sessions[0].session.id.clone()]);
+        assert_eq!(archive.live_list().unwrap().len(), 1);
+
+        let mut agrees = other_file(2, "new words");
+        if newer {
+            agrees.live_updates = vec![state(&agrees, 0, LiveState::Idle, EARLIER + 5)];
+        }
+        assert!(archive.import_batch(&agrees).unwrap().applied);
+        assert!(archive.import_batch(&file).unwrap().applied);
+        let now = || {
+            let mut list: Vec<_> = archive.live_list().unwrap().into_iter().map(|l| (l.session_id, l.state)).collect();
+            list.sort_by_key(|(id, _)| *id != file.sessions[0].session.id);
+            list.into_iter().map(|(_, state)| state).collect::<Vec<_>>()
+        };
+        assert_eq!(now(), [if newer { LiveState::Idle } else { LiveState::Working }, LiveState::Working]);
+
+        // What ends later does not come back with the same reading.
+        let ended = Evidence { at: Some(EARLIER + 9), ..evidence("ended") };
+        for s in &file.sessions {
+            archive.live_update(&LiveMutation { session_id: s.session.id.clone(), action: LiveAction::Remove { evidence: ended.clone() } }).unwrap();
+        }
+        assert!(!archive.import_batch(&file).unwrap().applied);
+        assert!(archive.live_list().unwrap().is_empty());
+    }
+}

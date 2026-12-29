@@ -430,7 +430,13 @@ impl Archive {
                     let rest = only(batch, |n| !waiting.contains(&n.session.id));
                     let rest = Self::apply_batch(tx, &rest, pass, notice)?;
                     let mut tried = only(batch, |n| waiting.contains(&n.session.id));
-                    tried.live_updates.clear();
+                    let mut live = Vec::new();
+                    for m in std::mem::take(&mut tried.live_updates) {
+                        if !is_older_than_live(tx, &m)? {
+                            live.push(m);
+                        }
+                    }
+                    tried.live_updates = live;
                     let tried = Self::apply_batch(tx, &tried, Pass { waiting: true, listed: pass.listed.or(Some(&batch.sessions)), ..pass }, notice)?;
                     let refused = |o: &ImportOutcome| o.reason.as_deref() == Some("conflicting_sequence");
                     return Ok(ImportOutcome {
@@ -3163,6 +3169,18 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     }
     // Identical update/remove actions are harmless; replay does not apply them.
     Ok(())
+}
+/// Whether something newer is known about a live session. A reading that is tried again can have been made before it.
+fn is_older_than_live(tx: &Transaction<'_>, m: &LiveMutation) -> Result<bool> {
+    let at = match &m.action {
+        LiveAction::Preserve => return Ok(false),
+        LiveAction::Remove { evidence } => evidence.at,
+        LiveAction::Update { value } => Some(value.observed_at),
+    };
+    let known: Option<i64> = tx
+        .one("SELECT observed_at FROM live WHERE session_id=?1", params![m.session_id], |r| r.get(0))
+        .optional()?;
+    Ok(known.is_some_and(|known| at.is_none_or(|at| at < known)))
 }
 fn apply_live(tx: &Transaction<'_>, m: &LiveMutation) -> Result<()> {
     match &m.action {
