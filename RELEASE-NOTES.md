@@ -1,10 +1,69 @@
-# Armillary 0.1.8: release notes
+# Armillary 0.1.9: release notes
 
-Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.8, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.8.dmg` and `Armillary-0.1.8.app.zip` from the [v0.1.8 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.8).
+Version from `app/src-tauri/tauri.conf.json` (`version` 0.1.9, bundle identifier `com.armillary.app`, product name "Armillary"). This is an early release: builds are unsigned, and macOS downloads are available as `Armillary-0.1.9.dmg` and `Armillary-0.1.9.app.zip` from the [v0.1.9 release](https://github.com/draarivpatel-ui/armillary/releases/tag/v0.1.9).
 
-macOS only. The build produces an unsigned `Armillary.app` (about 18 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
+macOS only. The build produces an unsigned `Armillary.app` (about 19 MB). It is not signed with an Apple Developer ID and not notarized, so macOS needs the one-time "Open Anyway" step described in README.md.
 
-## What changed since 0.1.7
+## What changed since 0.1.8
+
+### More of your history comes in
+
+- **Kimi Code: sessions of the current versions come in,** with the replies, tool calls, results, times and tokens. 0.1.8 refused them. Sessions of Kimi Code up to 0.23 were left out without a word and come in too. A fork and the session it came from are two sessions now (#96).
+- **Goose: chats from editors, schedules, the terminal and messengers come in,** with attached files and errors. Commands saved by `goose term` can include secrets typed on the command line. Notes that Goose writes only for the model are system notes, not your turns (#123).
+- **Kilo Code 7: its database is read.** Kilo Code keeps its chats there since version 7. The task folders of older versions are read as before (#109).
+- **Codex CLI: archived and compressed chats are read,** and so are forks in the newer file format, which holds only the fork's own messages. The part they share with the first chat is shown before them. When the first chat is gone, the fork still comes in. Web searches, image prompts and older shell calls are shown (#109, #123).
+- **Open Interpreter: archived, compressed and forked threads are read,** and threads in the newer format. You now see what a command or a tool answered, and web searches, image prompts and older shell calls. A thread that another one started is a session of its own (#105, #109, #123).
+- **Gemini CLI: the chats of subagents are read,** each linked to the session that started it. Messages that versions 0.44 to 0.63 wrote only in an entry with the whole chat come in as well. In a long chat, the copies that Gemini CLI makes after a summary are left out (#105, #111).
+- **Gemini CLI and Qwen Code: turns that were taken back are kept apart.** When you went back to an earlier message, the old turns still stood in the conversation. Now they are in a session next to it, named "Taken back: " and your first line. You can read and search them. Their tokens count there and no longer in the conversation. Archived chats of Qwen Code are read (#105, #123).
+- **Continue: the answers of tools are shown** in sessions of its terminal version, and a tool that failed is marked (#105).
+- **Crush: shell commands you ran yourself are shown, with what they printed,** and so are the reports of subagents. Messages of the same second stand in the right order. A failed answer says why, an attached file is shown, and a prompt that Crush wrote itself is a system note (#113, #123).
+- **Hermes: a tool call has its name, its input and its answer.** Before, it was "unknown" and the answer was loose text. Copies that Hermes makes in a long chat are shown once (#110).
+- **OpenCode: commands you ran with `!` are shown, with what they printed,** and a failed answer says why. A fork names the session it came from (#106, #123).
+- **Roo Code: every message has the time Roo Code wrote for it,** and a task starts at its real start (#123).
+- **Cline: a continued task is one entry again.** 0.1.8 could keep the old task as a saved copy next to the session that continues it, and Search showed the same words twice. Such copies are joined when Armillary starts, also when Cline's files are gone (#99, #104).
+- **Search finds numbers in Codex tool calls as they were written.** `19.90` was stored as `19.9`, and a long id became another number (#101).
+
+### Faster with a big archive
+
+Measured in the app on a MacBook Air with 8 GB, with an invented archive of 5,000 sessions and 1,012,766 messages (2.9 GB). Medians of five runs each, the two versions in turn.
+
+| | 0.1.8 | 0.1.9 |
+|---|---|---|
+| Almanac, until the first sessions show | 32.5 to 71.2 s | 0.9 s |
+| Almanac, until all sessions are there | 32.5 to 71.2 s | 4.1 to 5.2 s |
+| Search while typing, "error" | 7.9 s | 0.4 s |
+| Search while typing, "config parser" | 13.6 s | 0.2 s |
+| Search while typing, "error in the build" | 31.9 s | 0.4 s |
+| Search while typing, "the" | 8.3 s | under 0.1 s |
+| A session of 20,000 messages, first page | 0.4 s | 0.3 s |
+| A session of 20,000 messages, all of it | 24.2 s | 3.5 s |
+
+The search times run from the last letter to the results on the page. The windows were hidden, so the drawing on the screen is not in the times. The page also needs less memory: for the long session about 543 MB, before about 1,389 MB (#102, #107, #108).
+
+In a test with 3,000 invented Claude Code and Codex sessions and 222,225 messages, the first import took 24.3 s instead of 27.6 s. A later start with nothing changed took 6.0 to 6.2 s instead of 8.8 s. In the measurements of #93, the first import of 3,000 Cline tasks took 4.8 s instead of 8.1 s.
+
+### Also new
+
+- When the database of Crush, Hermes, Goose, OpenCode or Kilo Code gets smaller or is replaced, each chat is decided on its own. The chats that fit come in, also when the whole database was refused before. A chat that no longer fits stays as it is stored (#120).
+- The Almanac shows the newest 200 sessions first and says "200 sessions loaded" until the older ones are there (#102).
+- When a search has more than 200,000 matches, they are not ranked any more. The newest sessions come first, and the page says so (#107).
+- In a session without any text, the notes can be found in the Folio (#96).
+- T3 Code is in the demo too (#114), and there is a page for people who want to help, [CONTRIBUTING.md](CONTRIBUTING.md) (#115).
+- Two groups of tests no longer depend on the computer they run on (#112).
+- Thanks to @blanketstudios, who repaired the type checks of two test suites (#95), a test of the Orrery that failed on Windows (#98), and the web runner's missing type checks (#119).
+
+### Updating
+
+An archive from 0.1.3 or later opens as it is and stays at version 5. Quit Armillary, replace the app in Applications and open it.
+
+- **The first start takes longer, once.** Before the window opens, Armillary builds two indexes in the archive. With 3,000 sessions and 222,225 messages the window was there after 0.8 seconds in a test, and the import behind it was done after 9.0 seconds, almost the same as the 8.8 seconds of 0.1.8. With 5,000 sessions and a million messages the window was there after 10.4 seconds, and until then only the icon in the Dock shows that Armillary is starting. So wait a moment and do not quit it. The archive grows by about 3 percent. The words for Search are then built again in the background, about one and a half minutes for a million messages, and you can use the app meanwhile. The indexes need more than 1 GB of free disk space. With less, the archive opens without them and the next start tries again.
+- **Keep the agents' files until the first import is done.** Sessions of the agents above are read again from their files, and that is how the missing messages come in. A session whose file is gone stays as 0.1.8 stored it. In a test with all files gone, every word that 0.1.8 had was still found.
+- **If you use Gemini CLI, Qwen Code or Hermes:** a conversation can get shorter, because turns that were taken back move to an entry of their own.
+- **If you use Cline:** entries called "Saved copy of" can disappear, when the session has everything they had.
+- **If you use Crush, Hermes, Goose, OpenCode or Kilo Code and have deleted sessions there, restored a backup or moved to another Mac:** the chats that still fit come in. Read the first of the known limits for the one case that can stay out.
+- **Better not go back to 0.1.8.** See Known limits.
+
+## What changed in 0.1.8
 
 - **When two files of a Cline, Roo Code, Kilo Code or Continue session disagree, both versions are kept.** 0.1.7 kept the one it had imported first and refused the other. Now one is the session, and a copy that has words of its own is next to it as "Saved copy of", followed by the title. Search finds both, whichever file was read first. A copy that has nothing of its own is not shown twice (#91).
 - **A longer Cline session takes the place of the old task it continues.** 0.1.7 refused it when it had already imported the task (#91).
@@ -89,6 +148,10 @@ macOS only. The build produces an unsigned `Armillary.app` (about 18 MB). It is 
 - **A Claude Code session with a PDF is imported.** The archive keeps a mark where the document was, not the document itself. Thanks to @atirupati7 (#44).
 - **An honest duration in the Folio.** A session that has no end says "still open" only when the agent says that it still works or waits, otherwise "duration unknown". A short one says "less than 1 min", and a round hour has no "0 min" behind it. Thanks to @KaranDev316 (#30), @TariQMah (#39) and @Adihtya (#46).
 - **Headings keep long words.** A web address or another very long word at the start of a prompt vanished from the heading. It is cut now, and the full text is below. Thanks to @Poda204 (#41).
+- **Sessions that stay refused after 0.1.8.** Two rare cases of Kimi Code are refused with a notice, and nothing stored is lost: a history taken over from the earlier Kimi CLI that 0.1.8 had imported, and the first session of a fork that 0.1.8 stored in its place, when the fork's file is gone or has lost words since. A Qwen Code chat is refused when you move its file to another project folder and then go back further in it than before.
+- **Messages that can show twice.** In rare cases, such as loading a saved checkpoint, Gemini CLI writes turns again without a summary, and they show twice. When 0.1.8 stored an Open Interpreter thread and the one it started as one session, and the file has lost some of those messages since, the messages that are in both show in both sessions.
+- **Codex forks without their first chat.** While the first chat is cut or gone, a fork that takes back or changes its own messages is not updated, and its token count grows only with a new message.
+- **Hermes.** Messages sent to steer a running agent and rows that are only for the model are not handled. A long chat that Hermes splits into linked sessions shows as several sessions.
 - **"Needs you" labels do not overlap in the Orrery.** Their room was measured without the waiting time. Thanks to @atirupati7 (#35).
 - **The archive has a new version.** An archive from 0.1.2 or earlier opens with its content unchanged. An older version of the app cannot open an archive that 0.1.3 or later has opened. It says so and offers to move the archive aside.
 
@@ -102,7 +165,7 @@ macOS only. The build produces an unsigned `Armillary.app` (about 18 MB). It is 
 - **A failed search says so.** It clears the old results and shows a message. Thanks to @KaranDev316 (#28).
 - **The archive has one new table.** An archive from 0.1.1 or earlier opens with its content unchanged. An older version of the app cannot open an archive that 0.1.2 has opened. It says so and offers to move the archive aside.
 
-## What is in 0.1.8
+## What is in 0.1.9
 
 - **The first run, "the observatory opens".** A WebGL2 title sequence: night falls, an armillary sphere assembles ring by ring, a consent plaque lists what Armillary reads and never does, each agent it finds ignites as a star while its history imports, constellations form around your projects, and the view hands over to the Orrery. Driven by the real detection and import. Skip with Escape. Replay any time from the rail. Nothing is scanned until you consent.
 - **Seven views:** Orrery (live sessions as planets around project suns, with a "needs you" state), Almanac (history by day), Folio (a session read as a parchment document), Field Guide (81 built-in agents, with where each keeps its data and how much Armillary can do), Switchboard (MCP servers and rules files side by side, read-only), Launchpad (start a command-line agent or a shell in an embedded terminal in a project), Search (one full-text search over every imported session).
@@ -115,24 +178,27 @@ macOS only. The build produces an unsigned `Armillary.app` (about 18 MB). It is 
 
 ## Known limits
 
+- **A chat that went on differently after its shared database shrank or was replaced.** Crush, Hermes, Goose, OpenCode and Kilo Code keep many chats in one database file. Current versions of Crush make their database file smaller when you delete a session. Hermes can do that when it clears old sessions. After a restored backup or a move to another Mac, the file is a new one. 0.1.9 now decides each chat on its own. Chats whose stored messages still fit come in, and so do new chats, also when an older version had refused the whole database. A chat that went on differently after its database shrank or was replaced stays as it is stored. Its new messages do not come in, and the Field Guide names it at every import. A larger database copied into the same file is not recognized as another one, and a turn that was taken back and is shown again can be stored twice. "Delete archive and reset" reads everything again, but sessions whose files are gone are then lost. A Gemini CLI chat of the versions 0.44 to 0.63 and a Codex fork in the newer format can be refused in the same way, when their files were replaced and 0.1.8 had read the new ones.
 - **Not externally audited.** Internal safety reviews found consent, link, export and deletion problems that this version fixes; no independent third-party audit has been done.
-- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.8 because saving the file was not finished.
-- **64 MiB and 250,000 records per file.** Each history file, and each SQLite database or write-ahead log, is read whole and skipped above 64 MiB or 250,000 records, for every imported agent except T3 Code, where the limits count for each thread; the Field Guide shows "Skipped, too large" with the limit and the file's name. Very long sessions in one file are not imported. For Roo Code, Kilo Code and Cline, whose conversation spans several files, a task whose conversation file is too large can appear with fewer messages.
+- **No export yet.** Export of a session to Markdown or HTML (with a Redact pass) is planned; it is switched off in 0.1.9 because saving the file was not finished.
+- **64 MiB and 250,000 records per file.** Each history file, and each SQLite database or write-ahead log, is read whole and skipped above 64 MiB or 250,000 records, for every imported agent except T3 Code, where the limits count for each thread. A compressed chat of Codex or Open Interpreter counts with its unpacked size, and a fork in the newer format together with the part it shares. The Field Guide shows "Skipped, too large" with the limit and the file's name. Very long sessions in one file are not imported. For Roo Code, Kilo Code tasks and Cline, whose conversation spans several files, a task whose conversation file is too large can appear with fewer messages.
 - **20,000 messages in the Folio.** Of a longer session, the Folio shows the first 20,000 messages and says so. Search covers all of them.
+- **Very common words are not ranked.** When a search has more than 200,000 matches, the newest sessions come first. All results of the first page can then come from one long session. The matches are counted before the filters, so the order stays like this when a filter leaves only a few.
+- **Memory and disk space.** After a search in a big archive, Armillary can keep up to 64 MB more memory until the next import has ended. While an import runs, the log file next to the archive can get big. In tests it reached 153 MB during a first import and 109 MB during the first import after the update, and was a few MB afterwards.
 - **Not now, a later decline and Delete archive and reset.** Choosing "Not now", declining on a Replay, or choosing Delete archive and reset stops the watcher, the live detector and any import: a running live-detector pass and an import that is about to start stop immediately; a file already being read finishes and nothing new is read. After "Not now" or a later decline, sessions imported earlier stay in the archive (and in the Almanac, Folio and Search) until Delete archive and reset.
 - **The archive keeps deleted transcripts.** When an agent deletes its own transcript file, the archive keeps its copy until you use Delete archive and reset. There is no per-session delete.
 - **Claude Code token totals.** Totals for sessions whose transcript is no longer on disk stay as an earlier version counted them, which can be too high. Output totals can be a little low, because Claude Code describes that number in its transcripts as a placeholder.
 - **Rewritten transcripts.** If an agent replaces a history file by a new one, and a line of it holds a different message than before, Armillary keeps what it had for that session and does not import the new file. The Field Guide names it.
 - **Copies that went different ways.** For Cline, Roo Code, Kilo Code and Continue, the file in the agent's usual folder is normally the session, and a differing backup is the saved copy. In rare cases a backup keeps the place of the session, for example when it differed first, later agreed with the usual file and grew longer, and the usual file then went another way. The usual file is then the one called "Saved copy of". No messages are lost. For the other agents, Armillary keeps the file it imported first, which can be a backup, and the Field Guide names the other one.
-- **Saved copies stay.** A saved copy stays when its file later agrees with the session again. Two equal backups that differ from the session give two saved copies. Messages that both files have are found in both.
+- **Saved copies stay.** A saved copy stays when its file later agrees with the session again. The one exception is the old task of a Cline session that continues it: it is joined when the session has everything the task had. Tasks in a separate VS Code folder, backups, and tasks from whose middle Cline cut words stay separate. Two equal backups that differ from the session give two saved copies. Messages that both files have are found in both.
 - **A conversation taken back to an earlier message.** This is about Cline, Roo Code, Kilo Code and Continue. The file gets shorter, and if Armillary reads it then, it keeps the longer version it has and leaves out new messages for now. The Field Guide names the file, for some files only when new messages follow. Most files come in again when they are as long as before, and then the new messages replace the old ones. A Cline session whose messages have ids comes in only when it agrees again. Old messages that another file still has are kept in a saved copy.
 - **Messages an agent edits or leaves out in its own file.** If an agent rewrites a history file and edits a message or leaves one out, the old words can go from the archive too, without a notice. For Cline, Roo Code, Kilo Code and Continue they are kept in a saved copy when another file of the session still has them. For the other agents they come back only when the rewritten file is just the beginning of the old conversation, with nothing new after it, and another file still has the rest. A recovered message goes again when the first file writes a new one in its place.
 - **Token totals of a file that got shorter.** If the file of a session of Claude Code, Factory Droid, iFlow or Qoder was replaced by a shorter one or cut short before 0.1.5 or later first reads it, the tokens that were only in the earlier file no longer count in the total of the session. Its messages stay.
-- **Going back to 0.1.7.** 0.1.7 can still open the archive afterwards and keeps what is in it, also the saved copies. But it takes in only one of two differing files, and the other one comes in when 0.1.8 runs again. If an agent rewrites a file without some of its messages while 0.1.7 runs, 0.1.8 can miss that later, even when another file still has them. The same is true for messages that went this way before the update.
-- **Going back to 0.1.6, 0.1.5 or 0.1.4.** All three can open the archive. In tests with 0.1.6, archives of 0.1.7 and 0.1.8 kept all sessions, messages and saved copies. 0.1.5 and 0.1.4 were not tested with an archive of 0.1.8. 0.1.6 still reads only one copy of a Continue, Cline, Roo Code or Kilo Code session, so new messages in the other copy come in when a newer version runs again. 0.1.6 also refuses files with a byte order mark; what 0.1.7 imported from them stays. 0.1.5 refuses new messages in a session whose messages came back from another file, when one of them has the place of a message that came back. They come in when a newer version reads the file again. If 0.1.5 drops messages because a file was rewritten, 0.1.7 brings them back when that file holds just the first messages, nothing new after them, and another file still has the rest; this was not tested with 0.1.4. In a session with a picture in a tool result whose file was replaced, moved or cut short, 0.1.4 may leave out newer messages until a newer version runs again.
+- **Going back to 0.1.8.** 0.1.8 can open the archive, but reads the files in the old way again. In a test it took the answers of tools in Continue and Open Interpreter, the shell commands and subagent reports of Crush and some messages of threads in the newer format out of the archive, put turns that were taken back into the conversation again, and refused a Codex fork, an old Gemini CLI chat, a Kimi Code fork and an Open Interpreter fork. After new messages in those files, 0.1.8 also lost a message of the old Gemini CLI chat. When 0.1.9 ran again, everything was back and in its place, because the agents' files were still there. What 0.1.8 takes out of a session whose file is then deleted is lost.
+- **Going back to 0.1.7, 0.1.6, 0.1.5 or 0.1.4.** They were not tested with an archive of 0.1.9. They read the agents' files in the old way, as 0.1.8 does, so expect at least the same.
 - **Tasks taken back during the update.** This is about a Roo Code, Kilo Code or Cline task that you took back to an earlier point after 0.1.2 or older last read it, and before a newer version first does. The messages after that point can be missing from the archive, or the archive keeps the old messages and leaves out the newer ones. To avoid it, let the old version run once more right before you update.
 - **Verified on sample data.** The built app was run end to end on a synthetic home folder (an invented developer and five invented projects). It has had little exercise against real agent folders.
-- **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time. Full list: `demo/dataset/README.md`.
+- **Importer fidelity.** The importers were tested against synthetic files shaped like each agent's real layout, not against every real release. Known gaps: Codex failures and plan updates are not mapped; Cursor CLI and Amp import tool calls but not their results; Aider and Amp sessions have no project; Cursor CLI times are the chat's creation time; Kimi Code's thinking and the logs of its subagents are not imported, only the answer of a subagent; chats that very old versions of Gemini CLI saved as one JSON file are not read. Full list: `demo/dataset/README.md`.
 - **"Needs you"** appears only from an agent's own waiting signal; otherwise a session shows as working, idle or unknown. With one project inside another, a waiting session can still be hidden when another session of the outer project was written since the last look, or when Armillary starts before a resumed session has written anything.
 - **Windows and Linux are not supported in 0.1.** Windows history reads fail closed by design.
 - **Switchboard is read-only.** Copying a server or rule between agents (with a diff preview and backup) is planned for 0.2. Chorus and Relay are not built.

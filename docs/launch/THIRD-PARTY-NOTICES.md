@@ -6,7 +6,7 @@ Armillary itself is released under the MIT licence (see the LICENSE file in the 
 
 Generated on 2026-11-02 from the files on the build machine, with no network access and nothing installed.
 
-Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version.
+Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crates had moved to a newer version (cookie, form_urlencoded, libsqlite3-sys, rusqlite, rustix, thiserror, thiserror-impl, tokio, url). Their licence files are the same, byte for byte, as in the versions listed before, so only the version numbers changed. Checked again on 2026-12-25 for version 0.1.3: both lists of packages that ship in the app are unchanged. Checked again on 2026-12-25 for version 0.1.4: no package was added, removed or moved to another version. Checked again on 2026-12-25 for version 0.1.5: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.6: no package was added, removed or moved to another version. Checked again on 2026-12-26 for version 0.1.7: no package was added, removed or moved to another version. Checked again on 2026-12-27 for version 0.1.8: no package was added, removed or moved to another version. Checked again on 2026-12-28 for version 0.1.9: three crates were added, zstd, zstd-safe and zstd-sys, which read history files that Codex CLI and Open Interpreter have compressed. No other package was added, removed or moved to another version.
 
 - Rust crates come from `cargo tree --offline --locked -e normal --target aarch64-apple-darwin --features tauri/custom-protocol` on `app/src-tauri` (the same manifest, target and feature `tools/build-release.sh` builds the app with), resolved against `app/src-tauri/Cargo.lock`. Each crate's licence files were read from the local cargo cache. Build-only and test-only crates are left out because they are not part of the app. Crates that only run while compiling (procedural macros) are listed anyway, to be safe.
 - JavaScript packages come from the committed `package-lock.json`, followed from the runtime `dependencies` of the app and of the `design` and `ui` workspace packages. Development tools (Vite, TypeScript, test runners) are not shipped and not listed. The app's `vite.config.ts` merges every copy of React into the single root copy, so only that copy is listed. Licence files were read from the installed `node_modules`.
@@ -14,7 +14,7 @@ Checked again on 2026-12-23 for version 0.1.2 against both lock files. Nine crat
 
 Where a package offers a choice of licences (for example "MIT OR Apache-2.0"), Armillary takes it under the first one it offers in this order of preference, MIT, Apache-2.0, Zlib, BSD-3-Clause, BSD-2-Clause, 0BSD, Unlicense, CC0-1.0, MIT-0. Where a package requires several licences together ("AND"), all of them are listed and honoured.
 
-In total there are 237 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 213, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 4, BSD-3-Clause 3, CC0-1.0 1, Zlib 1.
+In total there are 240 Rust crates and 6 npm packages. By number of packages, the licences honoured are MIT 215, Unicode-3.0 19, MPL-2.0 5, Apache-2.0 4, BSD-3-Clause 4, BSD-2-Clause 1, CC0-1.0 1, Zlib 1.
 
 The Rust standard library is also compiled into the app. It is part of the Rust project and is offered under MIT OR Apache-2.0, and Armillary uses it under MIT (see the MIT text at the end). Copyright is held by the Rust project developers.
 
@@ -1976,6 +1976,34 @@ Commit Mono's licence file in the repository is named `OFL-CommitMono.txt` and `
 - Used under: MIT
 - Source: https://github.com/dtolnay/zmij
 - No copyright line in its licence files. The package lists its authors as David Tolnay.
+
+### zstd 0.13.3 (Rust crate)
+
+- Declared licence: `MIT`
+- Used under: MIT
+- Source: https://github.com/gyscos/zstd-rs
+- Copyright notices from its licence files:
+  - Copyright (c) 2016 Alexandre Bury
+
+### zstd-safe 7.2.4 (Rust crate)
+
+- Declared licence: `MIT OR Apache-2.0`
+- Used under: MIT
+- Source: https://github.com/gyscos/zstd-rs
+- Copyright notices from its licence files:
+  - Copyright (c) 2016 Alexandre Bury
+
+### zstd-sys 2.2.0+zstd.1.6.0 (Rust crate)
+
+- Declared licence: `BSD-3-Clause AND BSD-2-Clause`
+- Used under: BSD-3-Clause and BSD-2-Clause
+- Source: https://github.com/gyscos/zstd-rs
+- This crate contains the Zstandard library 1.6.0 in C (https://github.com/facebook/zstd), which is offered under BSD-3-Clause or GPL-2.0. Armillary uses it under BSD-3-Clause.
+- Copyright notices from its licence files:
+  - Copyright (c) 2026, Alexandre Bury
+  - Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+  - Copyright (C) 2013-2016, Yann Collet.
+- Full licence text: [text ce4868c8e4eb](#text-ce4868c8e4eb), [text bf7017a73a95](#text-bf7017a73a95), [text 982cd76c8a6b](#text-982cd76c8a6b), [text 705526649763](#text-705526649763)
 
 ### @tauri-apps/api 2.2.0 (npm package)
 
@@ -4395,6 +4423,153 @@ PackageDownloadLocation: git://github.com/tauri-apps/wry
 PackageDownloadLocation: git+https://github.com/tauri-apps/wry.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/wry.git
 Creator: Person: Daniel Thompson-Yvetot
+```
+
+### Text ce4868c8e4eb
+
+<a id="text-ce4868c8e4eb"></a>Used by: zstd-sys 2.2.0+zstd.1.6.0 (LICENSE)
+
+```text
+BSD 3-Clause License
+
+Copyright (c) 2026, Alexandre Bury
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Text bf7017a73a95
+
+<a id="text-bf7017a73a95"></a>Used by: zstd-sys 2.2.0+zstd.1.6.0 (LICENSE.BSD-3-Clause)
+
+```text
+The auto-generated bindings are under the 3-clause BSD license:
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Text 982cd76c8a6b
+
+<a id="text-982cd76c8a6b"></a>Used by: zstd-sys 2.2.0+zstd.1.6.0 (LICENSE.BSD-2-Clause)
+
+```text
+The decoders for legacy formats, in zstd/lib/legacy/, include code under the
+2-clause BSD license:
+
+BSD 2-Clause License
+
+Copyright (C) 2013-2016, Yann Collet.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Text 705526649763
+
+<a id="text-705526649763"></a>Used by: zstd-sys 2.2.0+zstd.1.6.0 (zstd/LICENSE)
+
+```text
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ### OFL-CommitMono.txt

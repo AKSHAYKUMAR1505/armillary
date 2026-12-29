@@ -21,7 +21,7 @@ See [README.md](README.md) for what the build script does and for the developmen
 tools/test-all.sh
 ```
 
-This runs every suite: the Rust workspace, the Tauri app crate, and vitest in `app`, `design` and each package in `ui/`. The web suites alone (`tools/test-all.sh test-logs web`) run on Linux too and take about 1 minute there (after `npm ci`, about 3 seconds). The full run including the Rust and app suites needs macOS.
+This runs every suite: the Rust workspace, the Tauri app crate, and the type checks and vitest suites in `app`, `design` and each package in `ui/`. The web suites alone (`tools/test-all.sh test-logs web`) run on Linux too. On GitHub's Linux runner the whole web job, including checkout, setup and `npm ci`, took 1 minute 35 seconds in the run of 29 December 2026. The full run including the Rust and app suites needs macOS; its longest job took 10 minutes 14 seconds in that run.
 
 ## Picking an issue
 
