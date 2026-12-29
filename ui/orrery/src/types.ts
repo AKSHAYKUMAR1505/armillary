@@ -35,6 +35,8 @@ export interface OrrerySun {
   x: number;
   y: number;
   radius: number;
+  /** Width in canvas pixels for the displayed project name. */
+  projectNameWidth?: number;
 }
 
 export interface OrreryMoon {
