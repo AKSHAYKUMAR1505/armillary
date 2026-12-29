@@ -5,6 +5,8 @@
 mod archive_api;
 #[path = "../src/importer.rs"]
 mod importer;
+#[path = "shrunk_database/readers.rs"]
+mod readers;
 
 use armillary_model::{
     normalized_message_id, ContentBlock, ImportBatch, ImportMode, Message, NormalizedSession, ReadStatus, Session,
@@ -90,7 +92,13 @@ impl Lab {
         lab
     }
     fn db(&self) -> PathBuf {
-        self.home.join(if self.agent == "crush" { ".local/share/crush/crush.db" } else { ".hermes/state.db" })
+        self.home.join(match self.agent {
+            "crush" => ".local/share/crush/crush.db",
+            "goose" => ".local/share/goose/sessions/sessions.db",
+            "opencode" => ".local/share/opencode/opencode.db",
+            "hermes-agent-cli" => ".hermes/state.db",
+            _ => unreachable!(),
+        })
     }
     /// The agent writes its file: as the same file, which gets as small as it can be, or as a new one.
     fn write(&self, world: &World, replace: bool) {
@@ -178,10 +186,6 @@ impl Lab {
             source.generation = old.generation + u64::from(replaced);
             source.checkpoint.revision = if replaced { 1 } else { old.checkpoint.revision + 1 };
         }
-        let agent = builtin_adapters().into_iter().find(|a| a.id == self.agent).unwrap();
-        self.archive.register_agent(&armillary_model::Agent {
-            id: agent.id, name: agent.name, vendor: agent.vendor, family: agent.family, kind: agent.kind,
-        }).unwrap();
         let sessions = world.chats.iter().map(|chat| {
             let mut session = read[&chat.id].0.clone();
             session.provenance = source.clone();
@@ -218,6 +222,13 @@ impl Lab {
             }).collect();
             NormalizedSession { session, messages }
         }).collect();
+        self.store_old(source, sessions)
+    }
+    fn store_old(&self, source: SourceProvenance, sessions: Vec<NormalizedSession>) -> bool {
+        let agent = builtin_adapters().into_iter().find(|a| a.id == self.agent).unwrap();
+        self.archive.register_agent(&armillary_model::Agent {
+            id: agent.id, name: agent.name, vendor: agent.vendor, family: agent.family, kind: agent.kind,
+        }).unwrap();
         let batch = ImportBatch {
             source, mode: ImportMode::Snapshot, read_status: ReadStatus::Complete, sessions,
             diagnostics: vec![], live_updates: vec![],
