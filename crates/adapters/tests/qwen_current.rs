@@ -105,3 +105,23 @@ fn records_that_do_not_lead_to_the_start_take_nothing_back() {
     let round = [user("u1", Some("a1"), "One"), reply("a1", "u1", "First"), user("u0", None, "Zero"), system("e", Some("a1"), "rewind")];
     assert_eq!(words(&round), told(&["One", "First", "Zero"], &[]));
 }
+
+/// archiveSessions in packages/core/src/services/sessionService.ts of v0.34.0 moves the file of a chat.
+#[test]
+fn an_archived_chat_is_read() {
+    let home = tempfile::tempdir().unwrap();
+    for (dir, id) in [("projects/work/chats", "s"), ("projects/work/chats/archive", "t")] {
+        let dir = home.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut line = user("u1", None, "Blue");
+        line["sessionId"] = json!(id);
+        std::fs::write(dir.join(format!("4d0e6b1c-1111-4222-8333-44445555666{id}.jsonl")), format!("{line}\n")).unwrap();
+    }
+    // The list of what was archived when, beside the chats (session-archive-metadata.ts), is not a chat.
+    let list = json!({"v": 1, "op": "archive", "sessionId": "t", "archivedAt": "2026-12-02T12:00:00.000Z"});
+    std::fs::write(home.path().join("projects/work/chats/archive/archive-meta.jsonl"), format!("{list}\n")).unwrap();
+    let sessions = AdapterEngine::process_fixture_dir(&get_builtin_adapter("qwen-code").unwrap(), home.path()).unwrap();
+    let mut ids: Vec<_> = sessions.iter().map(|s| s.session.native_id.as_deref().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, ["s", "t"]);
+}

@@ -9,7 +9,7 @@ name = "Qwen Code"
 vendor = "Alibaba"
 family = "Chinese labs"
 kind = "cli"
-adapter_version = "0.3.0-unverified"
+adapter_version = "0.4.0-unverified"
 homepage = "https://qwenlm.github.io/qwen-code-docs/"
 docs_url = "https://qwenlm.github.io/qwen-code-docs/"
 
@@ -49,20 +49,25 @@ config_files = [
 id = "qwen-chats"
 format = "jsonl"
 source_unit = "file_per_session"
-fixture_paths = ["tmp/*/chats/*.jsonl"]
+# Archiving a chat moves its file (archiveSessions in packages/core/src/services/sessionService.ts).
+# The list beside the chats, archive-meta.jsonl, is not a chat. Only a chat is named by a UUID.
+fixture_paths = ["tmp/*/chats/*.jsonl", "projects/*/chats/*.jsonl", "projects/*/chats/archive/*-*-*-*-*.jsonl"]
 
 [history_sources.paths]
 macos = [
     "~/.qwen/tmp/*/chats/*.jsonl",
-    "~/.qwen/projects/*/chats/*.jsonl"
+    "~/.qwen/projects/*/chats/*.jsonl",
+    "~/.qwen/projects/*/chats/archive/*-*-*-*-*.jsonl"
 ]
 linux = [
     "~/.qwen/tmp/*/chats/*.jsonl",
-    "~/.qwen/projects/*/chats/*.jsonl"
+    "~/.qwen/projects/*/chats/*.jsonl",
+    "~/.qwen/projects/*/chats/archive/*-*-*-*-*.jsonl"
 ]
 windows = [
     "%USERPROFILE%\\.qwen\\tmp\\*\\chats\\*.jsonl",
-    "%USERPROFILE%\\.qwen\\projects\\*\\chats\\*.jsonl"
+    "%USERPROFILE%\\.qwen\\projects\\*\\chats\\*.jsonl",
+    "%USERPROFILE%\\.qwen\\projects\\*\\chats\\archive\\*-*-*-*-*.jsonl"
 ]
 
 [history_sources.mapping.session]

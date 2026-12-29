@@ -76,3 +76,24 @@ fn an_older_copy_in_another_project_folder_does_not_bring_them_back() {
         assert_eq!(lab.import(), after_the_rewind(), "{old}");
     }
 }
+
+#[test]
+fn an_archived_chat_is_imported_and_stays_one_chat() {
+    // Qwen Code names a chat's file by its UUID.
+    let here = &CHAT.replace("/s.", "/4d0e6b1c-1111-4222-8333-444455556666.");
+    let away = here.replace("chats/", "chats/archive/");
+    // Archived before the first import.
+    let lab = Lab::new("qwen-code");
+    lab.write(&away, &chat());
+    assert_eq!(lab.import(), after_the_rewind());
+    // Archived after an import, and taken back out with a new message.
+    let lab = Lab::new("qwen-code");
+    lab.write(here, &chat()[..6]);
+    let before = lab.import();
+    std::fs::create_dir_all(lab.home.join(&away).parent().unwrap()).unwrap();
+    std::fs::rename(lab.home.join(here), lab.home.join(&away)).unwrap();
+    assert_eq!(lab.import(), before);
+    std::fs::remove_file(lab.home.join(&away)).unwrap();
+    lab.write(here, &chat());
+    assert_eq!(lab.import(), after_the_rewind());
+}
