@@ -3,7 +3,7 @@
 # Usage: tools/test-all.sh [log-dir] [suite...]   (default log dir: ./test-logs under the repo root)
 # Set ARMILLARY_OFFLINE=1 to run cargo without network access (crates must already be cached).
 # Suites: crates (the Rust workspace, crates/*), app (the Tauri app crate, app/src-tauri, its own
-# workspace), web (vitest in app, design and every package in ui/) and release (the release script).
+# workspace), web (typecheck and vitest in app, design and every package in ui/) and release (the release script).
 # Without a suite all four run, one after the other. CI runs them on machines of their own, and the app
 # suite in two parts (ARMILLARY_APP_PART=1/2 and 2/2).
 set -u
@@ -19,7 +19,7 @@ wants() { case "$SUITES" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 OFFLINE_FLAG=""; [ "${ARMILLARY_OFFLINE:-0}" = 1 ] && OFFLINE_FLAG="--offline"
 mkdir -p "$LOG"
 LOG="$(cd "$LOG" && pwd)"
-rm -f "$LOG"/cargo-workspace.txt "$LOG"/cargo-app.txt "$LOG"/vitest-*.txt "$LOG/build-release.txt"
+rm -f "$LOG"/cargo-workspace.txt "$LOG"/cargo-app.txt "$LOG"/vitest-*.txt "$LOG"/typecheck-*.txt "$LOG/build-release.txt"
 status=0
 
 if wants crates; then
@@ -54,12 +54,16 @@ if wants app; then
 fi
 
 if wants web; then
-  # Every package that names vitest, so a new one under ui/ is tested without a change here.
+  # Typecheck and test every package that names vitest.
   for d in "$ROOT/app" "$ROOT/design" "$ROOT"/ui/*; do
     grep -qs '"vitest"' "$d/package.json" || continue
     p="${d#"$ROOT"/}"
-    name="vitest-$(echo "$p" | tr / -)"
-    (cd "$ROOT/$p" && npx vitest run 2>&1) > "$LOG/$name.txt" || status=1
+    name="$(echo "$p" | tr / -)"
+    if ! (cd "$d" && npm run typecheck) > "$LOG/typecheck-$name.txt" 2>&1; then
+      printf 'Typecheck failed: %s (see %s)\n' "$p" "$LOG/typecheck-$name.txt" >&2
+      status=1
+    fi
+    (cd "$d" && npx vitest run) > "$LOG/vitest-$name.txt" 2>&1 || status=1
   done
 fi
 
