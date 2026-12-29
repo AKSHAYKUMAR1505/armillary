@@ -311,3 +311,40 @@ fn codex_fork_boundary_that_does_not_fit_is_reported() {
         batch.diagnostics
     );
 }
+
+/// What OpenAI runs itself, and the shell of older models, are response items of their own (`ResponseItem` in
+/// protocol/src/models.rs). The searches of 0.120 had no id. The newer history also has a turn item for a search.
+#[test]
+fn searches_made_pictures_and_old_shell_calls_are_read() {
+    let header = LOG.lines().next().unwrap();
+    let rows = r#"{"timestamp":"2026-12-01T12:00:02.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"t","turn_id":"u","item":{"type":"WebSearch","id":"ws_1","query":"blue sky","action":{"type":"search","query":"blue sky"}}}}
+{"timestamp":"2026-12-01T12:00:03.000Z","type":"response_item","payload":{"type":"web_search_call","status":"completed","action":{"type":"search","query":"blue sky"}}}
+{"timestamp":"2026-12-01T12:00:04.000Z","type":"response_item","payload":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"open_page","url":"https://example.com/"}}}
+{"timestamp":"2026-12-01T12:00:05.000Z","type":"response_item","payload":{"type":"image_generation_call","id":"ig_1","status":"completed","revised_prompt":"A blue sky","result":"aGVsbG8="}}
+{"timestamp":"2026-12-01T12:00:06.000Z","type":"response_item","payload":{"type":"local_shell_call","call_id":"call_s","status":"completed","action":{"type":"exec","command":["pwd"],"timeout_ms":null,"working_directory":null,"env":null,"user":null}}}
+{"timestamp":"2026-12-01T12:00:07.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_s","output":"/blue"}}
+"#;
+    let call = |id: Option<&str>, name: &str, input: serde_json::Value| (id.map(str::to_owned), name.to_owned(), input);
+    use serde_json::json;
+    let expected = [
+        call(None, "web_search_call", json!({"type": "search", "query": "blue sky"})),
+        call(Some("ws_1"), "web_search_call", json!({"type": "open_page", "url": "https://example.com/"})),
+        call(Some("ig_1"), "image_generation_call", json!("A blue sky")),
+        call(Some("call_s"), "local_shell_call", json!({"type": "exec", "command": ["pwd"], "timeout_ms": null, "working_directory": null, "env": null, "user": null})),
+    ];
+    for (agent, home) in [("codex-cli", "."), ("open-interpreter", ".openinterpreter")] {
+        for folder in ["sessions/2026/12/01", "archived_sessions"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join(home).join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(NAME), format!("{header}\n{rows}")).unwrap();
+            let sessions = AdapterEngine::process_fixture_dir(&get_builtin_adapter(agent).unwrap(), temp.path()).unwrap();
+            let calls: Vec<_> = sessions[0].messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+                ContentBlock::ToolCall { native_id, name, input, .. } => Some((native_id.clone(), name.clone(), input.clone())),
+                _ => None,
+            }).collect();
+            assert_eq!(calls, expected, "{agent} {folder}");
+            assert_eq!(sessions[0].messages.len(), 5, "the calls and the answer of the shell");
+        }
+    }
+}
