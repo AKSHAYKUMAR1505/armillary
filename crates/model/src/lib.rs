@@ -36,6 +36,12 @@ pub fn normalized_session_id(store_id: &str, native_id: Option<&str>, source_pat
 pub fn taken_back_id(native_id: &str) -> String {
     format!("{native_id}#taken-back")
 }
+/// The code of the diagnostic with which a reader tells the archive what the agent copied, see `CopiesShown`.
+pub const COPIES_SHOWN: &str = "copies_shown";
+/// For each session, by its native id: the messages that the file has as copies of another one, with the id of the
+/// one that is shown for them. An agent can copy messages when it shortens a conversation. Only the file can tell
+/// such a copy from the same words said twice.
+pub type CopiesShown = BTreeMap<String, BTreeMap<String, String>>;
 pub fn stable_message_id(session_id: &str, native_id: &str) -> String {
     stable_id("message", &[session_id, native_id])
 }

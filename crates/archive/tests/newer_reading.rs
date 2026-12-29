@@ -457,3 +457,223 @@ fn a_better_order_does_not_count_as_another_session() {
     assert!(archive.import_batch(&now).unwrap().applied);
     assert_eq!(archive.session_messages(id).unwrap(), now.sessions[0].messages);
 }
+
+/// Two sessions of one database of Hermes, before and after a smaller file took its place: generation 1 or 2. The
+/// messages of the first session are the test's.
+fn two_sessions(generation: u64, messages: Vec<Message>) -> ImportBatch {
+    let mut b = batch(3, 1, "p");
+    b.source.generation = generation;
+    b.source.file_identity = format!("synthetic:inode:{generation}");
+    b.source.adapter_version = if generation == 1 { "old" } else { "new" }.into();
+    let mut other = b.sessions[0].clone();
+    b.sessions[0].messages = messages;
+    other.session.native_id = Some("2".into());
+    other.session.id = stable_session_id(&b.source.store.id, "2");
+    b.sessions.push(other);
+    for s in &mut b.sessions {
+        s.session.provenance = b.source.clone();
+        s.session.agent_id = "hermes-agent-cli".into();
+        s.session.turns = s.messages.iter().filter(|m| m.role == "user").count() as u32;
+        for (m, seq) in s.messages.iter_mut().zip(1..) {
+            m.seq = seq;
+            m.session_id = s.session.id.clone();
+            m.id = stable_message_id(&m.session_id, m.native_id.as_deref().unwrap());
+        }
+    }
+    b
+}
+fn said(id: &str, second: i64, role: &str, block: ContentBlock) -> Message {
+    Message {
+        id: String::new(), session_id: String::new(), native_id: Some(id.into()), seq: 0, role: role.into(),
+        at: Some(1_700_000_000_000 + second * 1000), blocks: vec![block],
+    }
+}
+fn hermes() -> Archive {
+    let archive = archive();
+    archive.register_agent(&agent("hermes-agent-cli")).unwrap();
+    archive
+}
+/// Whether a new reading takes the place of what is stored. If not, that session stays and the other one comes in.
+fn takes_the_place(old: Vec<Message>, new: Vec<Message>, copies: &[(&str, &str)]) -> bool {
+    let archive = hermes();
+    let old = two_sessions(1, old);
+    archive.import_batch(&old).unwrap();
+    let mut new = two_sessions(2, new);
+    let last = said("event-4", 9, "user", text("goes on"));
+    let two = &mut new.sessions[1];
+    two.messages.push(Message { id: stable_message_id(&two.session.id, "event-4"), session_id: two.session.id.clone(), seq: 4, ..last });
+    two.session.turns += 1;
+    if !copies.is_empty() {
+        let copies: std::collections::BTreeMap<_, _> = copies.iter().copied().collect();
+        new.diagnostics.push(ImportDiagnostic {
+            source_key: new.source.key(), code: "copies_shown".into(),
+            message: serde_json::json!({ "1": copies }).to_string(), retryable: false,
+        });
+    }
+    let first = archive.import_batch(&new).unwrap();
+    let stored = |n: usize| archive.session_messages(&new.sessions[n].session.id).unwrap();
+    assert_eq!(stored(1), new.sessions[1].messages, "the other session waits for nothing");
+    assert!(archive.recent_diagnostics(9).unwrap().iter().all(|d| d.code != "copies_shown"));
+    if first.reason.is_none() {
+        assert_eq!(stored(0), new.sessions[0].messages);
+        return true;
+    }
+    assert_eq!(first.reason.as_deref(), Some("conflicting_sequence"));
+    assert_eq!(stored(0), old.sessions[0].messages);
+    false
+}
+
+/// The same words said twice are two messages. Only the file can say that one of them is a copy.
+#[test]
+fn one_message_does_not_stand_for_two_with_equal_words() {
+    let go_on = |id: &str, second: i64| said(id, second, "user", text("continue"));
+    let ask = || said("1", 0, "user", text("ask"));
+    // At two times, and two at one time.
+    for (a, b) in [(1, 2), (1, 1)] {
+        let old = || vec![ask(), go_on("2", a), go_on("3", b)];
+        assert!(!takes_the_place(old(), vec![ask(), go_on("9", a)], &[]), "{a} {b}");
+        assert!(!takes_the_place(old(), vec![ask(), go_on("3", b)], &[]), "{a} {b}");
+        assert!(takes_the_place(old(), vec![ask(), go_on("8", a), go_on("9", b)], &[]), "{a} {b}");
+        // One is a copy that the file names, the other is not there.
+        assert!(!takes_the_place(old(), vec![ask(), go_on("9", 5)], &[("2", "9")]), "{a} {b}");
+        assert!(takes_the_place(old(), vec![ask(), go_on("9", 5)], &[("2", "9"), ("3", "9")]), "{a} {b}");
+    }
+    // The file is wrong about a copy that says something else.
+    let old = vec![ask(), said("2", 1, "user", text("stop"))];
+    assert!(!takes_the_place(old, vec![ask(), go_on("9", 1)], &[("2", "9")]));
+}
+
+#[test]
+fn a_tool_answer_stands_only_for_an_answer_to_the_same_call() {
+    let answer = |id: &str, call: &str, words: &str| {
+        let output = serde_json::Value::String(words.into());
+        said(id, 1, "tool", ContentBlock::ToolResult { call_id: call.into(), output, is_error: Some(false) })
+    };
+    let ask = || said("1", 0, "user", text("ask"));
+    for (call, takes) in [("a", true), ("b", false)] {
+        for (words, copies) in [("done", &[][..]), ("done", &[("2", "9")]), ("cleared", &[("2", "9")])] {
+            let new = vec![ask(), answer("9", call, if words == "done" { "done" } else { "the whole answer" })];
+            assert_eq!(takes_the_place(vec![ask(), answer("2", "a", words)], new, copies), takes, "{call} {words} {copies:?}");
+        }
+    }
+    // An older version kept the data of a picture in an answer.
+    let picture = |id: &str, data: bool| {
+        let mut source = serde_json::json!({"type": "base64", "media_type": "image/png"});
+        if data {
+            source["data"] = "AAAA".into();
+        }
+        let output = serde_json::json!([{"type": "image", "source": source}]);
+        said(id, 1, "tool", ContentBlock::ToolResult { call_id: "a".into(), output, is_error: Some(false) })
+    };
+    assert!(takes_the_place(vec![ask(), picture("2", true)], vec![ask(), picture("9", false)], &[]));
+    // Hermes left only a note in one answer. This is no reason to take it for any other answer of that time.
+    let new = || vec![ask(), answer("9", "a", "the whole answer")];
+    assert!(!takes_the_place(vec![ask(), answer("2", "a", "cleared")], new(), &[]));
+    // 0.1.8 stored the answer as text.
+    let old = || vec![ask(), said("2", 1, "tool", text("cleared"))];
+    assert!(takes_the_place(old(), new(), &[("2", "9")]));
+    assert!(!takes_the_place(old(), new(), &[]));
+}
+
+#[test]
+fn a_call_that_an_older_reader_did_not_understand_needs_the_same_id() {
+    let calls = |id: &str, call: &str, name: &str, files: &[&str]| {
+        said(id, 1, "assistant", ContentBlock::ToolCall {
+            call_id: call.into(), native_id: Some(call.into()), name: name.into(),
+            input: if name == "unknown" { serde_json::Value::Null } else { serde_json::json!({"path": "a.txt"}) },
+            files: files.iter().map(|f| f.to_string()).collect(),
+        })
+    };
+    let ask = || said("1", 0, "user", text("ask"));
+    for (call, files, takes) in [("a", &[][..], true), ("a", &["a.txt"], true), ("b", &[], false), ("a", &["b.txt"], false)] {
+        for id in ["2", "9"] {
+            let old = vec![ask(), calls("2", "a", "unknown", files)];
+            // An answer that comes first makes sure that the places differ.
+            let new = vec![ask(), said("0", 0, "user", text("more")), calls(id, call, "read", &["a.txt"])];
+            assert_eq!(takes_the_place(old, new, &[]), takes, "{call} {files:?} {id}");
+        }
+    }
+}
+
+/// What was taken back in a conversation is a session of its own since 0.1.9. It is kept out together with the
+/// conversation, and then nothing is stored of it. The same file is tried again until it fits, and says so each time.
+#[test]
+fn a_part_that_never_came_in_does_not_stop_the_next_reading() {
+    let archive = hermes();
+    let ask = |words: &str| vec![said("1", 0, "user", text(words))];
+    let old = two_sessions(1, ask("mine"));
+    archive.import_batch(&old).unwrap();
+    let with_back = |generation: u64, words: &str| {
+        let mut b = two_sessions(generation, ask(words));
+        let mut back = b.sessions[0].clone();
+        let id = armillary_model::taken_back_id("1");
+        back.session.id = stable_session_id(&b.source.store.id, &id);
+        back.session.native_id = Some(id);
+        back.session.parent_id = Some(b.sessions[0].session.id.clone());
+        back.session.native_parent_id = Some("1".into());
+        back.messages = vec![said("7", 3, "user", text("taken back"))];
+        back.messages[0].seq = 1;
+        back.messages[0].session_id = back.session.id.clone();
+        back.messages[0].id = stable_message_id(&back.session.id, "7");
+        b.sessions.push(back);
+        b
+    };
+    let new = with_back(2, "theirs");
+    for round in 0..4 {
+        let outcome = archive.import_batch(&new).unwrap_or_else(|e| panic!("round {round}: {e}"));
+        assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"), "round {round}");
+        assert_eq!(outcome.refused.len(), 2, "round {round}");
+        assert_eq!(archive.session_messages(&old.sessions[0].session.id).unwrap(), old.sessions[0].messages);
+        assert_eq!(archive.stats().unwrap().sessions, 2, "round {round}");
+        assert!(archive.needs_reading(&new.source.key()).unwrap(), "round {round}");
+    }
+    // A session that nobody left out is still no replay.
+    let mut smuggled = new.clone();
+    smuggled.sessions[2].session.native_parent_id = Some("2".into());
+    assert!(archive.import_batch(&smuggled).is_err());
+    // The own file is back.
+    assert_eq!(archive.import_batch(&with_back(3, "mine")).unwrap().reason, None);
+    assert_eq!(archive.stats().unwrap().sessions, 3);
+}
+
+/// A live state belongs to one session, so it comes in or stays out with it.
+#[test]
+fn a_live_state_goes_with_its_session() {
+    let archive = hermes();
+    let ask = |words: &str| vec![said("1", 0, "user", text(words))];
+    archive.import_batch(&two_sessions(1, ask("mine"))).unwrap();
+    let mut new = two_sessions(2, ask("theirs"));
+    for s in &new.sessions {
+        let id = s.session.id.clone();
+        new.live_updates.push(LiveMutation { action: LiveAction::Update { value: live(&id, LiveState::Working) }, session_id: id });
+    }
+    assert_eq!(archive.import_batch(&new).unwrap().refused, [new.sessions[0].session.id.clone()]);
+    assert_eq!(archive.live_list().unwrap().iter().map(|l| &l.session_id).collect::<Vec<_>>(), [&new.sessions[1].session.id]);
+}
+
+/// The archive asks for one more reading of a file when a session did not fit. When then none fits, the request stays.
+#[test]
+fn a_reading_that_no_session_fits_is_asked_for_again() {
+    let archive = hermes();
+    let reading = |generation: u64, one: &str, two: &str| {
+        let mut b = two_sessions(generation, vec![said("1", 0, "user", text(one))]);
+        b.sessions[1].messages[0].blocks = vec![text(two)];
+        b
+    };
+    archive.import_batch(&reading(1, "mine", "mine")).unwrap();
+    let key = reading(1, "", "").source.key();
+    assert!(!archive.needs_reading(&key).unwrap());
+    assert!(archive.import_batch(&reading(2, "theirs", "mine")).unwrap().applied);
+    assert!(archive.needs_reading(&key).unwrap());
+    for round in 0..3 {
+        let outcome = archive.import_batch(&reading(3, "theirs", "theirs")).unwrap();
+        assert_eq!((outcome.applied, outcome.reason.as_deref()), (false, Some("conflicting_sequence")), "round {round}");
+        assert_eq!(outcome.refused.len(), 2, "round {round}");
+        assert!(archive.needs_reading(&key).unwrap(), "round {round}");
+        let notices = archive.recent_diagnostics(9).unwrap();
+        assert!(notices.iter().any(|d| d.code == "conflict" && d.message.ends_with(": \"Test\", \"Test\"")), "{notices:?}");
+    }
+    assert_eq!(archive.search("mine", &Default::default()).unwrap().len(), 2);
+    assert_eq!(archive.import_batch(&reading(4, "mine", "mine")).unwrap().reason, None);
+    assert!(!archive.needs_reading(&key).unwrap());
+}

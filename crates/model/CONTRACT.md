@@ -166,8 +166,17 @@ A replaced file that still holds every accepted message, unchanged and at its pl
 not one of those: it goes on, and messages without a native ID take their new IDs. It can
 still lack counts that are records of their own; those stay counted.
 A reading that has every accepted message of a session by its native ID, in any order,
-replaces them. In a source with several sessions only the session that conflicts is
-rejected: the outcome is `applied` with the reason `conflicting_sequence`.
+replaces them. Under another native ID, or without one, each accepted message needs a
+message of its own with the same time and words, and a tool answer the same `call_id`.
+One message can stand for several only when the reader says that the file has them as
+copies: a diagnostic with the code `copies_shown`, whose message is the JSON of
+`CopiesShown`. It holds only native IDs, is no problem of the source and is not stored.
+In a source with several sessions only the session that conflicts is rejected, together
+with what was taken back in it: the outcome is `applied` with the reason
+`conflicting_sequence`, and `refused` lists the IDs of these sessions.
+This check is for a new generation. A larger file with the same identity goes on, so a
+session with the same ID follows it, also when the database of another computer was
+copied over the file.
 Append and rotation preserve earlier known optional metadata and completion evidence.
 
 An import may replace a session only when it preserves the earlier content.

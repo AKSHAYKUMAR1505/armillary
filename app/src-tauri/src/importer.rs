@@ -1111,9 +1111,9 @@ impl Importer {
 
                             // One session of a database can be refused while the others are in.
                             let refused = outcome.reason.as_deref() == Some("conflicting_sequence");
-                            let partly = refused && batch.sessions.len() > 1;
+                            let partly = refused && outcome.refused.len() < batch.sessions.len() && batch.sessions.len() > 1;
                             if !reread && (outcome.applied || partly || outcome.reason.as_deref() == Some("replay")) {
-                                for session in &batch.sessions {
+                                for session in batch.sessions.iter().filter(|s| !outcome.refused.contains(&s.session.id)) {
                                     let id = &session.session.id;
                                     let stored = if partly {
                                         Some(self.archive.session_message_count(id).map_err(|e| e.to_string())?)

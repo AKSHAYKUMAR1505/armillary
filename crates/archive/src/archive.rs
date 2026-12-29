@@ -5,6 +5,7 @@ use crate::{
     schema,
 };
 pub use armillary_model::stable_session_id;
+use armillary_model::{CopiesShown, COPIES_SHOWN};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -94,11 +95,13 @@ pub struct ArchiveStats {
     pub tool_calls: u64,
     pub search_rows: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportOutcome {
     pub applied: bool,
     pub sessions: u64,
     pub reason: Option<String>,
+    /// The sessions that did not come in although others of the same source did, or were in already.
+    pub refused: Vec<String>,
 }
 pub struct Archive {
     conn: Mutex<Connection>,
@@ -353,7 +356,9 @@ impl Archive {
             if d.source_key != key {
                 return invalid("diagnostic source does not match batch");
             }
-            diagnostic(tx, &batch.source.adapter_id, d)?;
+            if d.code != COPIES_SHOWN {
+                diagnostic(tx, &batch.source.adapter_id, d)?;
+            }
         }
         if batch.read_status != ReadStatus::Complete {
             diagnostic(
@@ -368,9 +373,8 @@ impl Archive {
                 },
             )?;
             return Ok(ImportOutcome {
-                applied: false,
-                sessions: 0,
                 reason: Some("incomplete".into()),
+                ..Default::default()
             });
         }
         validate_batch(batch)?;
@@ -400,9 +404,8 @@ impl Archive {
             if stale || (*tombstoned && p.generation <= old.generation) {
                 diagnostic(tx,&batch.source.adapter_id,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
                 return Ok(ImportOutcome {
-                    applied: false,
-                    sessions: 0,
                     reason: Some("stale".into()),
+                    ..Default::default()
                 });
             }
             if let Some(merge) = merge_growing_fork(tx, &key, batch, Some(old.generation))? {
@@ -434,6 +437,7 @@ impl Archive {
                         applied: rest.applied || tried.applied,
                         sessions: rest.sessions + tried.sessions,
                         reason: if refused(&rest) { rest.reason } else { tried.reason },
+                        refused: [rest.refused, tried.refused].concat(),
                     });
                 }
                 if !pass.waiting {
@@ -450,12 +454,12 @@ impl Archive {
                         for n in &batch.sessions {
                             if restored.exists(params![n.session.id, key])? {
                                 if let Some(OtherFile::Conflict(seq)) = against_other_file(tx, &key, n, true)? {
-                                    return conflicting_sequence(tx, &batch.source, &n.session, Some(seq), false);
+                                    return conflicting_sequence(tx, &batch.source, &n.session, seq);
                                 }
                             }
                         }
                     }
-                    return Ok(ImportOutcome { applied: false, sessions: 0, reason: Some("replay".into()) });
+                    return Ok(ImportOutcome { reason: Some("replay".into()), ..Default::default() });
                 }
                 replay = !pass.waiting;
             }
@@ -563,6 +567,7 @@ impl Archive {
         // message at an already-accepted (session, seq) with a different id
         // cannot be stored; rows a same-generation snapshot replaces are exempt.
         // Append batches keep their own typed "must advance" rejection below.
+        let copies = copies_shown(batch);
         if !replay && !matches!(batch.mode, ImportMode::Append { .. }) {
             let replaced = (matches!(batch.mode, ImportMode::Snapshot) && !new_generation).then_some(batch.source.generation);
             for normalized in &batch.sessions {
@@ -576,7 +581,7 @@ impl Archive {
                 // that has every one takes their place, also when a part is from a file before this one.
                 if (left.own_moved || !matches!(fits, Fits::Yes))
                     && !carried_on.contains(id)
-                    && accounts_for(tx, &key, normalized, &batch.sessions)?
+                    && accounts_for(tx, &key, normalized, batch, &copies)?
                 {
                     carried_on.insert(id.clone());
                     fits = left.fits(tx, normalized, true)?;
@@ -591,7 +596,7 @@ impl Archive {
         if !misfits.is_empty() {
             // A conversation and what was taken back in it stay together.
             let out: BTreeSet<_> = batch.sessions.iter().map(|n| &n.session)
-                .filter(|s| misfits.iter().any(|(m, _)| m.id == s.id || is_taken_back_in(m, s) || is_taken_back_in(s, m)))
+                .filter(|s| misfits.iter().any(|(m, _)| m.id == s.id || belong_together(m, s)))
                 .map(|s| s.id.clone())
                 .collect();
             if batch.sessions.iter().any(|n| !out.contains(&n.session.id)) {
@@ -605,14 +610,26 @@ impl Archive {
                 }
                 diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, &misfits))?;
                 request_reading(tx, &key)?;
-                return Ok(ImportOutcome { reason: Some("conflicting_sequence".into()), ..outcome });
+                let refused = [outcome.refused, out.into_iter().collect()].concat();
+                return Ok(ImportOutcome { reason: Some("conflicting_sequence".into()), refused, ..outcome });
             }
-            if let Some((session, seq)) = misfits.iter().find(|(_, seq)| seq.is_some() || pass.listed.is_some()) {
+            let part = pass.listed.is_some() || batch.sessions.len() > 1;
+            if part || misfits.iter().any(|(_, seq)| seq.is_some()) {
                 tx.execute_batch("ROLLBACK TO apart")?;
-                if pass.waiting {
+                // Tried again, also when the file does not change. A file with one session waits until it does.
+                if pass.waiting || (again && batch.sessions.len() > 1) {
                     request_reading(tx, &key)?;
                 }
-                return conflicting_sequence(tx, &batch.source, session, *seq, pass.listed.is_some());
+                for (session, seq) in &misfits {
+                    conflicting_message(tx, &batch.source, &session.id, *seq)?;
+                }
+                // The notice names the sessions of a file that has more than one.
+                diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, if part { &misfits } else { &[] }))?;
+                return Ok(ImportOutcome {
+                    reason: Some("conflicting_sequence".into()),
+                    refused: out.into_iter().collect(),
+                    ..Default::default()
+                });
             }
             // The first message that says something else is refused below.
         }
@@ -841,6 +858,7 @@ impl Archive {
                 applied: sessions > 0,
                 sessions,
                 reason: (sessions == 0).then(|| "replay".into()),
+                ..Default::default()
             });
         }
         for mutation in &batch.live_updates {
@@ -849,7 +867,7 @@ impl Archive {
         Ok(ImportOutcome {
             applied: true,
             sessions: batch.sessions.len() as u64,
-            reason: None,
+            ..Default::default()
         })
     }
     pub fn source_checkpoint(&self, key: &str) -> Result<Option<SourceProvenance>> {
@@ -1906,7 +1924,7 @@ enum ForkSession {
     Refused(&'static str),
 }
 fn shorter_fork(reason: &str) -> ImportOutcome {
-    ImportOutcome { applied: false, sessions: 0, reason: Some(reason.into()) }
+    ImportOutcome { reason: Some(reason.into()), ..Default::default() }
 }
 /// A fork child whose parent copy is cut or gone reads without the inherited messages, and says so
 /// with a "fork_boundary" diagnostic. While the child only grows, that reading must not freeze it
@@ -2273,22 +2291,18 @@ fn conflicting_message(tx: &Transaction<'_>, source: &SourceProvenance, id: &str
         },
     )
 }
-/// `part`: other sessions of the file came in, so the notice names this one.
 fn conflicting_sequence(
     tx: &Transaction<'_>,
     source: &SourceProvenance,
     session: &Session,
-    seq: Option<u32>,
-    part: bool,
+    seq: u32,
 ) -> Result<ImportOutcome> {
-    conflicting_message(tx, source, &session.id, seq)?;
+    conflicting_message(tx, source, &session.id, Some(seq))?;
     // The Field Guide needs the rejected file's relative name, even when it has no accepted checkpoint.
-    let named = [(session, seq)];
-    diagnostic(tx, &source.adapter_id, &conflict_notice(source, if part { &named } else { &[] }))?;
+    diagnostic(tx, &source.adapter_id, &conflict_notice(source, &[]))?;
     Ok(ImportOutcome {
-        applied: false,
-        sessions: 0,
         reason: Some("conflicting_sequence".into()),
+        ..Default::default()
     })
 }
 /// How a batch, or a part of it, is applied.
@@ -2302,14 +2316,16 @@ struct Pass<'a> {
     listed: Option<&'a [NormalizedSession]>,
 }
 fn only(batch: &ImportBatch, keep: impl Fn(&NormalizedSession) -> bool) -> ImportBatch {
+    let sessions: Vec<_> = batch.sessions.iter().filter(|n| keep(n)).cloned().collect();
+    let kept = |id: &String| sessions.iter().any(|n| n.session.id == *id);
     ImportBatch {
         source: batch.source.clone(),
         mode: batch.mode.clone(),
         read_status: batch.read_status,
-        sessions: batch.sessions.iter().filter(|n| keep(n)).cloned().collect(),
-        // They are stored already.
-        diagnostics: vec![],
-        live_updates: batch.live_updates.clone(),
+        // The others are stored already.
+        diagnostics: batch.diagnostics.iter().filter(|d| d.code == COPIES_SHOWN).cloned().collect(),
+        live_updates: batch.live_updates.iter().filter(|m| kept(&m.session_id)).cloned().collect(),
+        sessions,
     }
 }
 /// The sessions of an unchanged source that did not come in when it was accepted: they still have what an earlier
@@ -2337,6 +2353,12 @@ fn left_out_before(
             waiting.insert(stored.id);
         }
     }
+    // What was taken back is kept out together with its conversation, also when nothing is stored of it yet.
+    let with_them: Vec<_> = batch.sessions.iter().map(|n| &n.session)
+        .filter(|s| batch.sessions.iter().any(|n| waiting.contains(&n.session.id) && belong_together(s, &n.session)))
+        .map(|s| s.id.clone())
+        .collect();
+    waiting.extend(with_them);
     Ok(waiting)
 }
 /// What is stored of a session and stays when a new reading of its file is written.
@@ -2392,41 +2414,53 @@ impl Beside {
         Ok(Fits::Yes)
     }
 }
+/// What the reader found out about copies, see `CopiesShown` in the model.
+fn copies_shown(batch: &ImportBatch) -> CopiesShown {
+    let told = batch.diagnostics.iter().find(|d| d.code == COPIES_SHOWN);
+    told.and_then(|d| serde_json::from_str(&d.message).ok()).unwrap_or_default()
+}
 /// Whether a reading has every message that is stored of this session from the same file, in any order. The id that
-/// the agent gave tells which one it is. A newer reader can show more of it, never less.
+/// the agent gave tells which one it is. Each stored message needs one of its own, unless the file says that it is a
+/// copy. A newer reader can show more of it, never less.
 fn accounts_for(
     tx: &Transaction<'_>,
     key: &str,
     new: &NormalizedSession,
-    sessions: &[NormalizedSession],
+    batch: &ImportBatch,
+    copies: &CopiesShown,
 ) -> Result<bool> {
     let mut stmt = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq")?;
     let stored: Vec<Message> = decode_rows(&mut stmt, params![new.session.id, key])?;
-    // Hermes copies messages when it shortens a conversation, and one of the copies is shown, in the conversation or in
-    // what was taken back. Up to 0.1.8 all of them were.
-    let hermes = new.session.agent_id == "hermes-agent-cli";
-    let had_copies = hermes
-        && stored_session(tx, &new.session.id)?
-            .is_some_and(|s| s.provenance.adapter_version != new.session.provenance.adapter_version);
-    let back = sessions.iter().find(|n| hermes && is_taken_back_in(&n.session, &new.session));
-    let shown = || new.messages.iter().chain(back.iter().flat_map(|b| &b.messages));
-    let now: HashMap<_, _> = new.messages.iter().filter_map(|m| Some((m.native_id.as_deref()?, m))).collect();
+    let by_id = |messages: &'_ [Message]| -> HashMap<String, usize> {
+        messages.iter().enumerate().filter_map(|(i, m)| Some((m.native_id.clone()?, i))).collect()
+    };
+    let now = by_id(&new.messages);
+    // A copy can be shown in the conversation or in what was taken back in it.
+    let other = batch.sessions.iter().find(|n| belong_together(&n.session, &new.session));
+    let other = other.map_or(&[][..], |n| &n.messages);
+    let there = by_id(other);
+    let copies = [&new.session.native_id, &new.session.native_parent_id].into_iter().flatten().find_map(|id| copies.get(id));
     let known: BTreeSet<_> = stored.iter().filter_map(|m| m.native_id.as_deref()).collect();
-    // The agent can have written a message again under another id. Then its time tells which one it is. A copy that
-    // Hermes made has a time of its own.
+    // The agent can have written a message again under another id. Then its time and its words tell which one it is.
     let mut others: Vec<_> =
-        shown().filter(|m| m.native_id.as_deref().is_none_or(|id| !known.contains(id))).collect();
-    Ok(stored.iter().all(|old| {
+        new.messages.iter().filter(|m| m.native_id.as_deref().is_none_or(|id| !known.contains(id))).collect();
+    let mut holds = |old: &Message| {
         let same_time = |now: &Message| old.at.is_some() && old.at == now.at;
-        if let Some(now) = old.native_id.as_deref().and_then(|id| now.get(id)) {
-            return (old.at.is_none() || same_time(now)) && still_says(old, now, true);
+        if let Some(id) = &old.native_id {
+            if let Some(&i) = now.get(id) {
+                let now = &new.messages[i];
+                return (old.at.is_none() || same_time(now)) && still_says(old, now, true);
+            }
+            if let Some(shown) = copies.and_then(|c| c.get(id)) {
+                let shown = now.get(shown).map(|&i| &new.messages[i]).or_else(|| there.get(shown).map(|&i| &other[i]));
+                return shown.is_some_and(|now| still_says(old, now, false) || (same_time(now) && is_shortened(old, now)));
+            }
         }
-        if let Some(i) = others.iter().position(|now| (hermes || same_time(now)) && still_says(old, now, false)) {
-            others.remove(i);
-            return true;
-        }
-        had_copies && shown().any(|now| still_says(old, now, false) || (same_time(now) && is_shortened(old, now)))
-    }))
+        let found = others.iter().position(|now| same_time(now) && still_says(old, now, false));
+        found.map(|i| others.remove(i)).is_some()
+    };
+    // The data of a picture is not kept, see `Accepted`.
+    Ok(stored.iter().all(|old| holds(old) || without_inline_data(old).is_some_and(|old| holds(&old))))
 }
 /// Whether a message of a new reading says all that the stored one said.
 /// `longer`: it is known to be the same message, so it can have been written on since.
@@ -2434,15 +2468,31 @@ fn still_says(old: &Message, now: &Message, longer: bool) -> bool {
     let words = |old: &str, now: &str| now.trim() == old.trim() || (longer && now.trim_start().starts_with(old.trim()));
     let holds = |now: &ContentBlock, old: &ContentBlock| match (old, now) {
         _ if old == now => true,
-        // An older reader did not find the name and the input of some calls.
-        (ContentBlock::ToolCall { name, input, .. }, ContentBlock::ToolCall { .. }) if name == "unknown" => input.is_null(),
+        (
+            ContentBlock::ToolCall { call_id, native_id, name, input, files },
+            ContentBlock::ToolCall { call_id: now_id, native_id: now_native, name: now_name, input: now_input, files: now_files },
+        ) => {
+            let same_id = match (native_id, now_native) {
+                (Some(old), Some(now)) => old == now,
+                _ => call_id == now_id,
+            };
+            // Without an id of the agent, a copy got another one from the reader.
+            let no_id = native_id.is_none() && now_native.is_none();
+            // An older reader did not find the name and the input of some calls. Then only the id says which one it is.
+            let same_words = if name == "unknown" && input.is_null() {
+                same_id
+            } else {
+                (same_id || no_id) && name == now_name && input == now_input
+            };
+            same_words && files.iter().all(|f| now_files.contains(f))
+        }
         (ContentBlock::Text { text: old }, ContentBlock::Text { text: now }) => words(old, now),
         // It read the answer of a tool as text.
         (ContentBlock::Text { text: old }, ContentBlock::ToolResult { output: serde_json::Value::String(now), .. }) => words(old, now),
         (
-            ContentBlock::ToolResult { output: serde_json::Value::String(old), is_error: before, .. },
-            ContentBlock::ToolResult { output: serde_json::Value::String(now), is_error, .. },
-        ) => before == is_error && words(old, now),
+            ContentBlock::ToolResult { call_id, output: serde_json::Value::String(old), is_error: before },
+            ContentBlock::ToolResult { call_id: now_id, output: serde_json::Value::String(now), is_error },
+        ) => (call_id == now_id || call_id.is_empty() || now_id.is_empty()) && before == is_error && words(old, now),
         _ => false,
     };
     let role = now.role == old.role || (old.role == "user" && now.role == "system");
@@ -2456,10 +2506,18 @@ fn still_says(old: &Message, now: &Message, longer: bool) -> bool {
         })
     })
 }
-/// Whether this is a copy of a tool answer in which Hermes left only a note that it was cleared.
+/// Whether a copy of a tool answer, as the file says it is, has only the note that Hermes left when it shortened it.
 fn is_shortened(old: &Message, now: &Message) -> bool {
     let size = |m: &Message| m.blocks.iter().map(|b| b.search_text().len()).sum::<usize>();
-    old.role == "tool" && now.role == "tool" && size(old) < size(now)
+    fn calls(m: &Message) -> impl Iterator<Item = &String> {
+        m.blocks.iter().filter_map(|b| match b {
+            ContentBlock::ToolResult { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+    }
+    // Up to 0.1.8 the answer was stored as text, without the id of its call.
+    let same_call = calls(old).next().is_none() || calls(old).eq(calls(now));
+    old.role == "tool" && now.role == "tool" && same_call && size(old) < size(now)
 }
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
@@ -2670,6 +2728,9 @@ fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedS
         changed.insert(id.clone());
     }
     Ok(changed)
+}
+fn belong_together(a: &Session, b: &Session) -> bool {
+    is_taken_back_in(a, b) || is_taken_back_in(b, a)
 }
 fn is_taken_back_in(back: &Session, conversation: &Session) -> bool {
     conversation.native_id.is_some()

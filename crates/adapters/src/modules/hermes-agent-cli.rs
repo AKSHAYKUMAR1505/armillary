@@ -13,6 +13,7 @@ use crate::model::{
 };
 use crate::modules::{extract_files_from_value, table_columns, table_exists};
 use crate::readers::jsonl::ReaderError;
+use armillary_model::CopiesShown;
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -21,6 +22,7 @@ pub fn read_from_snapshot(
     _source: &HistorySourceDef,
     provenance: &SourceProvenance,
     conn: &Connection,
+    copies: &mut CopiesShown,
 ) -> Result<Vec<NormalizedSession>, ReaderError> {
     if !table_exists(conn, "sessions") {
         return Ok(Vec::new());
@@ -200,11 +202,15 @@ pub fn read_from_snapshot(
 
             // Without the active column there is no way to tell what was taken back or which rows
             // are copies of one logical message: every row reads in the conversation, as before.
-            let (shown_rows, back_rows) = if has_active {
+            let (shown_rows, back_rows, hidden) = if has_active {
                 display_partition(&rows, has_compacted)
             } else {
-                (rows.iter().collect(), Vec::new())
+                (rows.iter().collect(), Vec::new(), Vec::new())
             };
+            if !hidden.is_empty() {
+                let hidden = hidden.into_iter().map(|(copy, shown)| (copy.to_string(), shown.to_string()));
+                copies.insert(raw_id.clone(), hidden.collect());
+            }
 
             for row in shown_rows {
                 let seq = (conversation_messages.len() + 1) as u32;
@@ -472,8 +478,9 @@ fn display_key(row: &HermRow) -> DisplayKey {
 /// shortened one of them, the full one shows. A removed row gives its place away only when the
 /// copy names it in display_order. Several live rows of one message all show, as in Hermes. Only a
 /// message whose newest copy is removed is really gone from the display; those turns are taken
-/// back. Returns the rows of the conversation and of the taken back turns, each in display order.
-fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, Vec<&HermRow>) {
+/// back. Returns the rows of the conversation and of the taken back turns, each in display order, and
+/// for every copy that does not show the id of the row that shows for it.
+fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, Vec<&HermRow>, Vec<(i64, i64)>) {
     let removed = |r: &HermRow| {
         r.active.unwrap_or(1) == 0 && (!has_compacted || r.compacted.unwrap_or(0) == 0)
     };
@@ -613,7 +620,9 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
     // With the display position and the id of the first copy, which decides between equal positions.
     let mut conversation: Vec<((i64, i64), &HermRow)> = Vec::new();
     let mut taken_back: Vec<((i64, i64), &HermRow)> = Vec::new();
+    let mut hidden: Vec<(i64, i64)> = Vec::new();
     for group in &groups {
+        let before = (conversation.len(), taken_back.len());
         // The rows of a group come in id order, so the last is the newest copy.
         // Copies with other words under one id stand together, at the first place of the id.
         let position = group
@@ -648,19 +657,23 @@ fn display_partition(rows: &[HermRow], has_compacted: bool) -> (Vec<&HermRow>, V
                     .is_some_and(|uid| live_rows.get(uid).is_some_and(|&count| count > 1));
             if !several {
                 conversation.push((position, fullest(group, shown)));
-                continue;
-            }
-            for (i, row) in lives.into_iter().enumerate() {
-                let row_position = (own_place[&row.id], row.id);
-                conversation.push((row_position, if i == 0 { fullest(group, row) } else { row }));
+            } else {
+                for (i, row) in lives.into_iter().enumerate() {
+                    let row_position = (own_place[&row.id], row.id);
+                    conversation.push((row_position, if i == 0 { fullest(group, row) } else { row }));
+                }
             }
         }
+        let shown: Vec<i64> =
+            conversation[before.0..].iter().chain(&taken_back[before.1..]).map(|(_, row)| row.id).collect();
+        hidden.extend(group.iter().filter(|r| !shown.contains(&r.id)).map(|r| (r.id, shown[0])));
     }
     conversation.sort_by_key(|(position, _)| *position);
     taken_back.sort_by_key(|(position, _)| *position);
     (
         conversation.into_iter().map(|(_, r)| r).collect(),
         taken_back.into_iter().map(|(_, r)| r).collect(),
+        hidden,
     )
 }
 

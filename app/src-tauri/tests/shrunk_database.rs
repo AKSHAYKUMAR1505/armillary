@@ -243,7 +243,8 @@ impl Lab {
                 ContentBlock::Text { text } if !text.is_empty() => Some(text),
                 _ => None,
             }) {
-                assert_eq!(self.archive.search(word, &Default::default()).unwrap().len(), 1, "{about}: {word}");
+                let said = wanted.values().flat_map(|(_, m)| m).filter(|m| m.blocks.iter().any(|b| b.search_text() == *word)).count();
+                assert_eq!(self.archive.search(word, &Default::default()).unwrap().len(), said, "{about}: {word}");
             }
         }
     }
@@ -407,6 +408,109 @@ fn a_session_that_lost_a_message_stays_whole() {
             let now = sessions(&lab.archive);
             assert_eq!(now["one"].1, before["one"].1, "{agent}");
             assert_eq!(now["two"].1.len(), 10, "{agent}");
+        }
+    }
+}
+
+/// Hermes: 0.1.8 did not keep what was taken back apart, so that part of a chat is new. The chat does not fit, and
+/// the same file is read again and again.
+#[test]
+fn a_chat_with_a_part_taken_back_that_does_not_fit_stays_named() {
+    let lab = Lab::new("hermes-agent-cli");
+    let mut world = two_chats();
+    lab.write(&world, false);
+    assert!(lab.import_with_0_1_8(&world));
+    let before = sessions(&lab.archive);
+    let own = world.chat("one").clone();
+    let one = &mut world.chat("one").messages;
+    one.remove(0);
+    one[2..].iter_mut().for_each(|m| m.active = 0);
+    world.talk("two", "charlie");
+    lab.write(&world, true);
+    for round in 0..4 {
+        let notices = lab.import();
+        assert!(notices.len() == 1 && notices[0].ends_with("state.db: \"Chat one\""), "round {round}: {notices:?}");
+        let now = sessions(&lab.archive);
+        assert_eq!(now["one"].1, before["one"].1, "round {round}");
+        assert_eq!((now["two"].1.len(), now.len()), (10, 3), "round {round}");
+    }
+    *world.chat("one") = own;
+    world.chat("one").messages[3..].iter_mut().for_each(|m| m.active = 0);
+    lab.write(&world, true);
+    let before = sessions(&lab.archive);
+    for _ in 0..2 {
+        assert_eq!(lab.import(), [""; 0]);
+        lab.holds_all_of_the_file(&before, "the own chat is back");
+    }
+}
+
+/// Hermes: the user said the same twice. Copies that Hermes made when it shortened the chat are no reason to keep it
+/// out, and a chat in which one of the two is missing is.
+#[test]
+fn equal_words_are_copies_only_when_the_file_says_so() {
+    let mut world = two_chats();
+    for word in ["continue", "between", "continue", "after"] {
+        world.say("one", Kind::Say, word);
+    }
+    let shorten = |world: &mut World, times: usize| for _ in 0..times {
+        let shown: Vec<_> = world.chat("one").messages.iter().filter(|m| m.active == 1 && m.kind == Kind::Say).cloned().collect();
+        for m in &shown[shown.len() - 4..] {
+            world.next += 1;
+            let id = world.next;
+            let messages = &mut world.chat("one").messages;
+            messages.iter_mut().find(|o| o.id == m.id).unwrap().active = 2;
+            messages.push(Msg { id, second: START + id / 3, ..m.clone() });
+        }
+    };
+    // Copies from before the update, from after it, and both.
+    for (before_it, after_it) in [(1, 0), (0, 1), (2, 1), (1, 2)] {
+        let about = format!("{before_it} before, {after_it} after");
+        let (lab, mut world) = (Lab::new("hermes-agent-cli"), world.clone());
+        shorten(&mut world, before_it);
+        lab.write(&world, false);
+        assert!(lab.import_with_0_1_8(&world));
+        let before = sessions(&lab.archive);
+        shorten(&mut world, after_it);
+        lab.write(&world, true);
+        for _ in 0..2 {
+            assert_eq!(lab.import(), [""; 0], "{about}");
+            lab.holds_all_of_the_file(&before, &about);
+        }
+    }
+    // Written anew with one of the two.
+    let lab = Lab::new("hermes-agent-cli");
+    lab.write(&world, false);
+    assert!(lab.import_with_0_1_8(&world));
+    let before = sessions(&lab.archive);
+    world.next += 1;
+    let id = world.next;
+    let messages = &mut world.chat("one").messages;
+    let first = messages.iter().position(|m| m.text == "continue").unwrap();
+    let last = messages.iter().rposition(|m| m.text == "continue").unwrap();
+    messages.remove(last);
+    (messages[first].id, messages[first].uid) = (id, id);
+    lab.write(&world, true);
+    for _ in 0..2 {
+        assert_eq!(lab.import().len(), 1);
+        assert_eq!(sessions(&lab.archive)["one"].1, before["one"].1);
+    }
+}
+
+/// The importer counts what came in.
+#[test]
+fn a_chat_that_is_kept_out_is_not_counted() {
+    for agent in AGENTS {
+        let lab = Lab::new(agent);
+        let mut world = two_chats();
+        lab.write(&world, false);
+        assert!(lab.import_with_0_1_8(&world));
+        world.chat("one").messages.remove(0);
+        lab.write(&world, true);
+        let env = MockEnvironment::new(TargetOs::current(), lab.home.to_str().unwrap());
+        for _ in 0..2 {
+            let targets = discover_targets(&env, &SystemFileSystem);
+            let sum = Importer::new(lab.archive.clone()).run_with_env(&targets, Some(agent), &env, &|_| {}).unwrap();
+            assert_eq!((sum.sessions, sum.messages), (2, 205), "{agent}");
         }
     }
 }
