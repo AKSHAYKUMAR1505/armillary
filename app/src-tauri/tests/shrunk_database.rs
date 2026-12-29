@@ -98,7 +98,8 @@ impl Lab {
         let to = if replace { path.with_extension("new") } else { path.clone() };
         let conn = Connection::open(&to).unwrap();
         conn.execute_batch(if self.agent == "crush" {
-            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, title TEXT NOT NULL,
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, title TEXT NOT NULL,
                prompt_tokens INTEGER, completion_tokens INTEGER, updated_at INTEGER, created_at INTEGER);
              CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
                parts TEXT NOT NULL, model TEXT, created_at INTEGER NOT NULL);
@@ -441,6 +442,57 @@ fn a_smaller_history_is_known_again_when_it_has_grown() {
                 lab.holds_all_of_the_file(&before, &about);
             }
         }
+    }
+}
+
+/// Crush sets `auto_vacuum` to incremental and gives the free pages back when a chat is deleted, so its file gets
+/// smaller then. Messages taken out do not do that. But without an import in between, the chat they were in still has
+/// them here, and stays as it is when it goes on.
+#[test]
+fn a_chat_deleted_in_crush_makes_the_file_smaller() {
+    for import_between in [true, false] {
+        let lab = Lab::new("crush");
+        let mut world = two_chats();
+        lab.write(&world, false);
+        assert_eq!(lab.import(), [""; 0]);
+        let first = sessions(&lab.archive);
+        let size = || fs::metadata(lab.db()).unwrap().len();
+        let (whole, conn) = (size(), Connection::open(lab.db()).unwrap());
+
+        for m in world.chat("two").messages.drain(3..) {
+            assert_eq!(conn.execute("DELETE FROM messages WHERE id=?1", [crush_id(m.id)]).unwrap(), 1);
+        }
+        assert_eq!(size(), whole);
+        if import_between {
+            assert_eq!(lab.import(), [""; 0]);
+            lab.holds_all_of_the_file(&first, "an undo alone");
+        }
+        let before = sessions(&lab.archive);
+        world.chats.retain(|c| c.id != "big");
+        conn.execute_batch("DELETE FROM messages WHERE session_id='big'; DELETE FROM sessions WHERE id='big'; PRAGMA incremental_vacuum;").unwrap();
+        assert!(size() < whole);
+        let goes_on = |when: &str, fits: bool| {
+            let notices = lab.import();
+            if fits {
+                assert_eq!(notices, [""; 0], "{import_between}, {when}");
+            } else {
+                assert!(notices.len() == 1 && notices[0].ends_with(".db: \"Chat two\""), "{when}: {notices:?}");
+            }
+            if import_between {
+                lab.holds_all_of_the_file(&before, when);
+            } else {
+                assert_eq!(sessions(&lab.archive)["two"].1, first["two"].1, "{when}");
+            }
+        };
+        goes_on("smaller", true);
+        goes_on("unchanged", true);
+        world.talk("two", "charlie");
+        world.talk("later", "delta");
+        lab.write(&world, false);
+        goes_on("went on", import_between);
+        goes_on("went on, unchanged", import_between);
+        assert_eq!(sessions(&lab.archive)["later"].1.len(), 5);
+        assert_eq!(sessions(&lab.archive)["big"].1, first["big"].1);
     }
 }
 
