@@ -383,6 +383,10 @@ impl Archive {
         let merged_batch: ImportBatch;
         let mut fork_merged: BTreeSet<String> = BTreeSet::new();
         let mut batch = dated.as_ref().unwrap_or(batch);
+        let (left_out, other_words) = without_taken_back(tx, batch)?;
+        if let Some(without) = &left_out {
+            batch = without;
+        }
         let prior: Option<(String, bool)> = tx
             .one(
                 "SELECT provenance,tombstoned FROM sources WHERE source_key=?1",
@@ -506,8 +510,14 @@ impl Archive {
         let set_apart = if replay || !matches!(batch.mode, ImportMode::Snapshot) {
             BTreeSet::new()
         } else {
-            let (changed, other_words) = set_taken_back_apart(tx, &batch.source, &batch.sessions)?;
-            misfits.extend(other_words.into_iter().map(|(s, seq)| (s, Some(seq))));
+            bring_back(tx, batch)?;
+            let (changed, other) = set_taken_back_apart(tx, &batch.source, &batch.sessions)?;
+            misfits.extend(other.into_iter().map(|(s, seq)| (s, Some(seq))));
+            for n in &batch.sessions {
+                if let Some(seq) = other_words.get(&n.session.id) {
+                    misfits.push((&n.session, Some(*seq)));
+                }
+            }
             changed
         };
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
@@ -855,6 +865,13 @@ impl Archive {
                     }
                 }
                 tx.run("INSERT INTO messages(id,session_id,source_key,source_generation,seq,at,payload) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![message.id,session.id,key,batch.source.generation as i64,message.seq,message.at,serde_json::to_string(message)?])?;
+            }
+            if batch.sessions.iter().any(|n| is_taken_back_in(&session, &n.session)) {
+                // This file says so too, also of what an earlier one had taken back, see `bring_back`.
+                let mut said = tx.prepare_cached("UPDATE messages SET source_generation=?3 WHERE id=?1 AND source_key=?2")?;
+                for m in &normalized.messages {
+                    said.execute(params![m.id, key, batch.source.generation as i64])?;
+                }
             }
             finish_session(tx, &mut session)?;
         }
@@ -1367,7 +1384,12 @@ fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized
 }
 fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
     let messages = load_messages(tx, &session.id)?;
-    session.turns = messages
+    session.turns = count_turns(&messages);
+    write_session(tx, session)?;
+    index_session(tx, session, &messages)
+}
+fn count_turns(messages: &[Message]) -> u32 {
+    messages
         .iter()
         .filter(|m| {
             m.role == "user"
@@ -1375,9 +1397,7 @@ fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
                     matches!(b, ContentBlock::Text { .. } | ContentBlock::Code { .. })
                 })
         })
-        .count() as u32;
-    write_session(tx, session)?;
-    index_session(tx, session, &messages)
+        .count() as u32
 }
 fn write_session(tx: &Transaction<'_>, s: &Session) -> Result<()> {
     tx.run("INSERT INTO sessions(id,agent_id,native_id,store_id,project_root,title,started_at,ended_at,status,model,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id,project_root=excluded.project_root,title=excluded.title,started_at=excluded.started_at,ended_at=excluded.ended_at,status=excluded.status,model=excluded.model,payload=excluded.payload",params![s.id,s.agent_id,s.native_id,s.provenance.store.id,s.project_root,s.title,s.started_at,s.ended_at,s.status,s.model,serde_json::to_string(s)?])?;
@@ -2744,13 +2764,7 @@ fn set_taken_back_apart<'a>(
         for m in &gone {
             tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
         }
-        let without = |all: &[UsageObservation]| {
-            let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
-            let mut taken: Vec<_> = back.session.usage.observations.iter().map(count).collect();
-            let mut all = all.to_vec();
-            all.retain(|o| taken.iter().position(|c| *c == count(o)).map(|i| taken.swap_remove(i)).is_none());
-            all
-        };
+        let without = |all: &[UsageObservation]| without_counts(all, &back.session.usage.observations);
         if let Some(mut earlier) = EarlierUsage::load(tx, key, id)? {
             earlier.observations = without(&earlier.observations);
             earlier.save(tx, key, id)?;
@@ -2760,6 +2774,124 @@ fn set_taken_back_apart<'a>(
         changed.insert(id.clone());
     }
     Ok((changed, other_words))
+}
+/// What is stored of a conversation as taken back: the messages of which this very file said so (`own`), or the others.
+fn stored_as_taken_back(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    conversation: &Session,
+    own: bool,
+) -> Result<Option<(Session, Vec<Message>)>> {
+    let Some(native_id) = &conversation.native_id else { return Ok(None) };
+    let id = stable_session_id(&conversation.provenance.store.id, &taken_back_id(native_id));
+    let Some(back) = stored_session(tx, &id)?.filter(|back| is_taken_back_in(back, conversation)) else { return Ok(None) };
+    let mut stored = tx.prepare_cached(
+        "SELECT payload FROM messages WHERE session_id=?1 AND (source_key=?2 AND source_generation=?3)=?4 ORDER BY seq",
+    )?;
+    let messages: Vec<Message> = decode_rows(&mut stored, params![id, source.key(), source.generation as i64, own])?;
+    Ok((!messages.is_empty()).then_some((back, messages)))
+}
+/// An older copy of a file still has turns in the conversation that were taken back since. They stay where they are
+/// stored, so this gives the reading without them, or none when it has no such turns. A message with the ID of one of
+/// them that says something else is from another history: its number, for each conversation that has one.
+fn without_taken_back(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<(Option<ImportBatch>, HashMap<String, u32>)> {
+    let (mut without, mut other_words) = (None::<ImportBatch>, HashMap::new());
+    if !matches!(batch.mode, ImportMode::Snapshot) {
+        return Ok((without, other_words));
+    }
+    let key = batch.source.key();
+    for (i, n) in batch.sessions.iter().enumerate() {
+        let Some((back, stored)) = stored_as_taken_back(tx, &batch.source, &n.session, false)? else { continue };
+        if has_only_what_was_taken_back(tx, &key, n, &batch.sessions)? {
+            continue;
+        }
+        let (taken_back, by_id) = (is_in(&stored), by_native_id(&stored));
+        let is_same = |m: &Message| {
+            let old = m.native_id.as_deref().and_then(|id| by_id.get(id));
+            old.is_none_or(|old| says_no_less(old, m) || says_no_less(m, old))
+        };
+        if !n.messages.iter().any(&taken_back) {
+            continue;
+        }
+        if let Some(m) = n.messages.iter().find(|m| taken_back(m) && !is_same(m)) {
+            other_words.insert(n.session.id.clone(), m.seq);
+            continue;
+        }
+        // Some agents number what is left anew, and the others keep every message at its place in the file.
+        let mut place = tx.prepare_cached("SELECT seq FROM messages WHERE id=?1")?;
+        let mut anew = false;
+        for m in n.messages.iter().filter(|m| m.native_id.is_some() && !taken_back(m)) {
+            let stored: Option<u32> = place.query_row(params![m.id], |r| r.get(0)).optional()?;
+            if stored.is_some() {
+                anew = stored != Some(m.seq);
+                if anew {
+                    break;
+                }
+            }
+        }
+        let now = &mut without.get_or_insert_with(|| batch.clone()).sessions[i];
+        let (mut gone, mut gone_at) = (0, BTreeSet::new());
+        now.messages.retain_mut(|m| {
+            if taken_back(m) {
+                gone += 1;
+                gone_at.insert(m.at);
+                return false;
+            }
+            if anew {
+                m.seq -= gone;
+                m.id = normalized_message_id(&m.session_id, m.native_id.as_deref(), &key, batch.source.generation, m.seq);
+            }
+            true
+        });
+        now.session.turns = count_turns(&now.messages);
+        // The tokens of what the same file shows again are not among them, see `bring_back`.
+        let shown_at: BTreeSet<_> = now.messages.iter().map(|m| m.at).filter(|at| !gone_at.contains(at)).collect();
+        let taken: Vec<_> = back.usage.observations.iter().filter(|o| !shown_at.contains(&o.at)).cloned().collect();
+        let left = without_counts(&now.session.usage.observations, &taken);
+        now.session.usage = Usage::from_observations(left).map_err(ArchiveError::Invalid)?;
+    }
+    Ok((without, other_words))
+}
+/// The file that took turns back has them in the conversation again. They leave the session for them, with their
+/// tokens, and the conversation gets them from this reading.
+fn bring_back(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<()> {
+    for n in &batch.sessions {
+        let Some((mut back, stored)) = stored_as_taken_back(tx, &batch.source, &n.session, true)? else { continue };
+        let (shown, now) = (is_in(&n.messages), by_native_id(&n.messages));
+        let is_same = |m: &Message| {
+            let now = m.native_id.as_deref().and_then(|id| now.get(id));
+            now.is_none_or(|now| says_no_less(m, now))
+        };
+        let again: Vec<_> = stored.iter().filter(|m| shown(m) && is_same(m)).collect();
+        if again.is_empty() {
+            continue;
+        }
+        for m in &again {
+            tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
+        }
+        if load_messages(tx, &back.id)?.is_empty() && !batch.sessions.iter().any(|other| other.session.id == back.id) {
+            drop_session(tx, &back.id)?;
+            continue;
+        }
+        let counts = &n.session.usage.observations;
+        if let Some(mut earlier) = EarlierUsage::load(tx, &batch.source.key(), &back.id)? {
+            earlier.observations = without_counts(&earlier.observations, counts);
+            earlier.save(tx, &batch.source.key(), &back.id)?;
+        }
+        let left = without_counts(&back.usage.observations, counts);
+        back.usage = Usage::from_observations(left).map_err(ArchiveError::Invalid)?;
+        finish_session(tx, &mut back)?;
+    }
+    Ok(())
+}
+/// The counts of `all` without those that `taken` has too. An ID names the session as well, so the count and the
+/// time tell which ones are the same.
+fn without_counts(all: &[UsageObservation], taken: &[UsageObservation]) -> Vec<UsageObservation> {
+    let count = |o: &UsageObservation| (o.at, o.input_tokens, o.output_tokens);
+    let mut taken: Vec<_> = taken.iter().map(count).collect();
+    let mut all = all.to_vec();
+    all.retain(|o| taken.iter().position(|c| *c == count(o)).map(|i| taken.swap_remove(i)).is_none());
+    all
 }
 fn by_native_id(messages: &[Message]) -> HashMap<&str, &Message> {
     messages.iter().filter_map(|m| Some((m.native_id.as_deref()?, m))).collect()
