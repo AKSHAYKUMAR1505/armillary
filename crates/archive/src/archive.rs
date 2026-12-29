@@ -2820,7 +2820,8 @@ fn stored_as_taken_back(
 }
 /// An older copy of a file still has turns in the conversation that were taken back since. They stay where they are
 /// stored, so this gives the reading without them, or none when it has no such turns. A message with the ID of one of
-/// them that says something else is from another history: its number, for each conversation that has one.
+/// them that says something else is from another history: its number, for each conversation that has one. Turns that
+/// the stored conversation still has are left alone.
 fn without_taken_back(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<(Option<ImportBatch>, HashMap<String, u32>)> {
     let (mut without, mut other_words) = (None::<ImportBatch>, HashMap::new());
     if !matches!(batch.mode, ImportMode::Snapshot) {
@@ -2828,7 +2829,14 @@ fn without_taken_back(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<(Opti
     }
     let key = batch.source.key();
     for (i, n) in batch.sessions.iter().enumerate() {
-        let Some((back, stored)) = stored_as_taken_back(tx, &batch.source, &n.session, false)? else { continue };
+        let Some((back, mut stored)) = stored_as_taken_back(tx, &batch.source, &n.session, false)? else { continue };
+        // A copy was made while they were taken back, and the conversation went on with them. There they stay.
+        let conversation = load_messages(tx, &n.session.id)?;
+        let still_there = is_in(&conversation);
+        stored.retain(|m| !still_there(m));
+        if stored.is_empty() {
+            continue;
+        }
         if has_only_what_was_taken_back(tx, &key, n, &batch.sessions)? {
             continue;
         }
