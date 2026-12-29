@@ -179,6 +179,34 @@ fn opencode_2_sessions_are_read_from_the_new_tables() {
     assert_eq!(transcript(new), expected);
 }
 
+/// A command run with "!" and a step that failed, as packages/core/src/session/message-updater.ts of v2.7.0 writes them
+/// (session.shell.started, session.shell.ended, session.step.failed, and settleAssistant when the person stops it).
+#[test]
+fn opencode_2_commands_and_failed_answers_are_read() {
+    let sessions = read("opencode", "opencode.db", r#"
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+        CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, PRIMARY KEY (message_id, ordinal));
+        INSERT INTO session_v2 VALUES ('ses_1', '/work/app', 'New', 1798124400000, 1798124400000);
+        INSERT INTO session_message VALUES
+            ('msg_1', 'ses_1', 'shell', 0, 1798124401000, 0, '{"metadata":{"background":true},"time":{"created":1798124401000,"completed":1798124401500},"shellID":"sh_1","command":"pwd","status":"exited","exit":0,"output":{"output":"/work/app\n","cursor":10,"size":10,"truncated":false}}'),
+            ('msg_2', 'ses_1', 'shell', 1, 1798124402000, 0, '{"metadata":{"background":true},"time":{"created":1798124402000},"shellID":"sh_2","command":"sleep 9","status":"running"}'),
+            ('msg_3', 'ses_1', 'user', 2, 1798124403000, 0, '{"time":{"created":1798124403000},"text":"go on"}'),
+            ('msg_4', 'ses_1', 'assistant', 3, 1798124404000, 0, '{"time":{"created":1798124404000,"completed":1798124404000},"agent":"build","model":{"id":"gpt-5","providerID":"openai"},"content":[],"finish":"error","error":{"type":"provider.auth","message":"The key is not valid."}}'),
+            ('msg_5', 'ses_1', 'assistant', 4, 1798124405000, 0, '{"time":{"created":1798124405000,"completed":1798124405000},"agent":"build","model":{"id":"gpt-5","providerID":"openai"},"content":[],"finish":"error","error":{"type":"aborted","message":"Step interrupted"}}');
+        INSERT INTO session_part VALUES ('msg_5', 'ses_1', 0, 'text', NULL, 0, 0, '{"type":"text","text":"Half an ans"}');
+    "#);
+    let at = |seconds: i64| Some(START + seconds * 1000);
+    assert_eq!(transcript(&sessions[0]), [
+        ("assistant".into(), at(1), json!([["sh_1", "shell", {"command": "pwd"}], ["sh_1", "/work/app\n", null]])),
+        ("assistant".into(), at(2), json!([["sh_2", "shell", {"command": "sleep 9"}]])),
+        ("user".into(), at(3), json!(["go on"])),
+        ("assistant".into(), at(4), json!([{"error": "The key is not valid.", "code": "provider.auth"}])),
+        ("assistant".into(), at(5), json!(["Half an ans"])),
+    ]);
+    assert_eq!(sessions[0].session.model.as_deref(), Some("gpt-5"), "the person chose none");
+}
+
 /// OpenCode 2 copies an old session into its own tables (packages/core/src/database/v1-migration.bun.ts, v2.6.7).
 /// A compaction and its summary become one record there, and a tool result that was cleared for the model
 /// loses its text. The old tables still have both.
