@@ -21,6 +21,7 @@ use crate::model::{
 };
 use crate::readers::jsonl::ReaderError;
 use crate::readers::sqlite::open_sqlite_snapshot;
+use armillary_model::CopiesShown;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -34,7 +35,7 @@ pub fn read_source_module(
     context: &SourceContext,
     boundary: &ReadBoundary,
     file: &Path,
-) -> Result<Vec<NormalizedSession>, ReaderError> {
+) -> Result<(Vec<NormalizedSession>, CopiesShown), ReaderError> {
     let snapshot = open_sqlite_snapshot(boundary, file)?;
     provenance.file_identity = if context.store.canonical_root.starts_with("fixture://") {
         format!("synthetic:{}", provenance.source_path)
@@ -43,11 +44,12 @@ pub fn read_source_module(
     };
     provenance.checkpoint.digest = snapshot.checksum.clone();
 
+    let mut copies = CopiesShown::new();
     let mut sessions = match module_name {
         "opencode" => opencode::read_from_snapshot(adapter, source, provenance, &snapshot.conn)?,
         "crush" => crush::read_from_snapshot(adapter, source, provenance, &snapshot.conn)?,
         "hermes-agent-cli" | "hermes_agent_cli" => {
-            hermes_agent_cli::read_from_snapshot(adapter, source, provenance, &snapshot.conn)?
+            hermes_agent_cli::read_from_snapshot(adapter, source, provenance, &snapshot.conn, &mut copies)?
         }
         "goose" => goose::read_from_snapshot(adapter, source, provenance, &snapshot.conn)?,
         other => return Err(ReaderError::Parse(format!("Unknown history module: {}", other))),
@@ -85,7 +87,7 @@ pub fn read_source_module(
     }
 
     sessions.sort_by(|a, b| a.session.id.cmp(&b.session.id));
-    Ok(sessions)
+    Ok((sessions, copies))
 }
 
 /// Completion needs native evidence (CONTRACT.md): a native status that says the session is over.
@@ -210,7 +212,7 @@ pub fn is_root_module(name: &str) -> bool {
     )
 }
 
-use crate::model::{ImportBatch, ReadStatus};
+use crate::model::{ImportBatch, ImportDiagnostic, ReadStatus};
 
 pub mod shared;
 
@@ -335,13 +337,20 @@ pub fn dispatch_sqlite_module_batches(
             boundary,
             &file,
         ) {
-            Ok(sessions) => {
+            Ok((sessions, copies)) => {
+                // Not a problem, but what the archive cannot see in the messages. It is not stored.
+                let copies = (!copies.is_empty()).then(|| ImportDiagnostic {
+                    source_key: provenance.key(),
+                    code: armillary_model::COPIES_SHOWN.into(),
+                    message: serde_json::to_string(&copies).unwrap_or_default(),
+                    retryable: false,
+                });
                 batches.push(ImportBatch {
                     source: provenance,
                     mode: crate::model::ImportMode::Snapshot,
                     sessions,
                     read_status: ReadStatus::Complete,
-                    diagnostics: vec![],
+                    diagnostics: copies.into_iter().collect(),
                     live_updates: vec![],
                 });
             }

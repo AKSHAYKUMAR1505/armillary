@@ -5,6 +5,7 @@ use crate::{
     schema,
 };
 pub use armillary_model::stable_session_id;
+use armillary_model::{CopiesShown, COPIES_SHOWN};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -94,11 +95,13 @@ pub struct ArchiveStats {
     pub tool_calls: u64,
     pub search_rows: u64,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportOutcome {
     pub applied: bool,
     pub sessions: u64,
     pub reason: Option<String>,
+    /// The sessions that did not come in, when the reason is `conflicting_sequence`.
+    pub refused: Vec<String>,
 }
 pub struct Archive {
     conn: Mutex<Connection>,
@@ -309,7 +312,7 @@ impl Archive {
         }
         // A conflict discovered during insertion must survive rollback.
         let mut notice = None;
-        let result = Self::apply_batch(&tx, batch, again, &mut notice);
+        let result = Self::apply_batch(&tx, batch, Pass { again, ..Pass::default() }, &mut notice);
         let refused = match &result {
             Ok(outcome) => outcome.reason.as_deref() == Some("conflicting_sequence"),
             Err(_) => notice.is_some(),
@@ -344,15 +347,18 @@ impl Archive {
     fn apply_batch(
         tx: &Transaction<'_>,
         batch: &ImportBatch,
-        again: bool,
+        pass: Pass<'_>,
         notice: &mut Option<ImportDiagnostic>,
     ) -> Result<ImportOutcome> {
         let key = batch.source.key();
+        let again = pass.again;
         for d in &batch.diagnostics {
             if d.source_key != key {
                 return invalid("diagnostic source does not match batch");
             }
-            diagnostic(tx, &batch.source.adapter_id, d)?;
+            if d.code != COPIES_SHOWN {
+                diagnostic(tx, &batch.source.adapter_id, d)?;
+            }
         }
         if batch.read_status != ReadStatus::Complete {
             diagnostic(
@@ -367,9 +373,8 @@ impl Archive {
                 },
             )?;
             return Ok(ImportOutcome {
-                applied: false,
-                sessions: 0,
                 reason: Some("incomplete".into()),
+                ..Default::default()
             });
         }
         validate_batch(batch)?;
@@ -399,9 +404,8 @@ impl Archive {
             if stale || (*tombstoned && p.generation <= old.generation) {
                 diagnostic(tx,&batch.source.adapter_id,&ImportDiagnostic{source_key:key,code:"stale".into(),message:"older generation/revision or deleted source replay; accepted data preserved".into(),retryable:false})?;
                 return Ok(ImportOutcome {
-                    applied: false,
-                    sessions: 0,
                     reason: Some("stale".into()),
+                    ..Default::default()
                 });
             }
             if let Some(merge) = merge_growing_fork(tx, &key, batch, Some(old.generation))? {
@@ -420,8 +424,32 @@ impl Archive {
                 }
                 // Idempotent replay cannot smuggle content or a live mutation
                 // under a checkpoint accepted from a different payload.
-                verify_replay(tx, batch)?;
-                if !again {
+                let waiting = if pass.waiting { BTreeSet::new() } else { left_out_before(tx, &key, batch, &old)? };
+                if !waiting.is_empty() {
+                    // The rest is a replay. Only what did not fit is tried again.
+                    let rest = only(batch, |n| !waiting.contains(&n.session.id));
+                    let rest = Self::apply_batch(tx, &rest, pass, notice)?;
+                    let mut tried = only(batch, |n| waiting.contains(&n.session.id));
+                    let mut live = Vec::new();
+                    for m in std::mem::take(&mut tried.live_updates) {
+                        if !is_older_than_live(tx, &m)? {
+                            live.push(m);
+                        }
+                    }
+                    tried.live_updates = live;
+                    let tried = Self::apply_batch(tx, &tried, Pass { waiting: true, listed: pass.listed.or(Some(&batch.sessions)), ..pass }, notice)?;
+                    let refused = |o: &ImportOutcome| o.reason.as_deref() == Some("conflicting_sequence");
+                    return Ok(ImportOutcome {
+                        applied: rest.applied || tried.applied,
+                        sessions: rest.sessions + tried.sessions,
+                        reason: if refused(&rest) { rest.reason } else { tried.reason },
+                        refused: [rest.refused, tried.refused].concat(),
+                    });
+                }
+                if !pass.waiting {
+                    verify_replay(tx, batch)?;
+                }
+                if !again && !pass.waiting {
                     // A requested read can be refused at an already accepted checkpoint.
                     // Recheck conflicts with restored rows until the copies agree. A replay
                     // must never restore rows itself or request another read.
@@ -432,14 +460,14 @@ impl Archive {
                         for n in &batch.sessions {
                             if restored.exists(params![n.session.id, key])? {
                                 if let Some(OtherFile::Conflict(seq)) = against_other_file(tx, &key, n, true)? {
-                                    return conflicting_sequence(tx, &batch.source, &n.session.id, seq);
+                                    return conflicting_sequence(tx, &batch.source, &n.session, seq);
                                 }
                             }
                         }
                     }
-                    return Ok(ImportOutcome { applied: false, sessions: 0, reason: Some("replay".into()) });
+                    return Ok(ImportOutcome { reason: Some("replay".into()), ..Default::default() });
                 }
-                replay = true;
+                replay = !pass.waiting;
             }
             new_generation = p.generation > old.generation;
             newer_reading = !replay && !new_generation && p.adapter_version != old.adapter_version;
@@ -473,14 +501,14 @@ impl Archive {
         // Turns that this file says were taken back do not stay in the conversation. The rules below then
         // compare what is left. A refused file has moved nothing.
         tx.execute_batch("SAVEPOINT apart")?;
-        let refuse = |id: &str, seq: u32| {
-            tx.execute_batch("ROLLBACK TO apart")?;
-            conflicting_sequence(tx, &batch.source, id, seq)
-        };
+        // The sessions that do not agree with what is stored, and at which number.
+        let mut misfits: Vec<(&Session, Option<u32>)> = Vec::new();
         let set_apart = if replay || !matches!(batch.mode, ImportMode::Snapshot) {
             BTreeSet::new()
         } else {
-            set_taken_back_apart(tx, &key, &batch.sessions)?
+            let (changed, other_words) = set_taken_back_apart(tx, &batch.source, &batch.sessions)?;
+            misfits.extend(other_words.into_iter().map(|(s, seq)| (s, Some(seq))));
+            changed
         };
         // Sessions another file of this store already holds, because the agent's folder or the file was moved
         // or copied. The file that has more of the session is the one it is kept from.
@@ -491,13 +519,16 @@ impl Archive {
         let mut restore = HashMap::new();
         if matches!(batch.mode, ImportMode::Snapshot) {
             for normalized in &batch.sessions {
+                if misfits.iter().any(|(m, _)| m.id == normalized.session.id) {
+                    continue;
+                }
                 if has_only_what_was_taken_back(tx, &key, normalized, &batch.sessions)? {
                     held_elsewhere.insert(normalized.session.id.clone(), vec![]);
                     continue;
                 }
                 match against_other_file(tx, &key, normalized, replay)? {
                     Some(OtherFile::Conflict(seq)) => {
-                        return refuse(&normalized.session.id, seq);
+                        misfits.push((&normalized.session, Some(seq)));
                     }
                     // This file knows more of the session, although it is not longer.
                     Some(OtherFile::HasAll { .. }) if set_apart.contains(&normalized.session.id) => {
@@ -543,43 +574,82 @@ impl Archive {
         }
         // Sessions whose shortened fork reading was merged with what is stored replace their rows.
         carried_on.extend(fork_merged);
-        // Refuse rebased or conflicting event sequences before any write. A
+        // Find rebased or conflicting event sequences before any write. A
         // message at an already-accepted (session, seq) with a different id
         // cannot be stored; rows a same-generation snapshot replaces are exempt.
         // Append batches keep their own typed "must advance" rejection below.
+        let copies = copies_shown(batch);
         if !replay && !matches!(batch.mode, ImportMode::Append { .. }) {
-            let replaces_own = matches!(batch.mode, ImportMode::Snapshot) && !new_generation;
-            let checked = batch.sessions.iter().filter(|n| {
-                !held_elsewhere.contains_key(&n.session.id) && !moved_here.contains(&n.session.id)
-            });
-            for normalized in checked {
-                for message in &normalized.messages {
-                    let existing: Option<(String, String, i64)> = tx
-                        .one(
-                            "SELECT id,source_key,source_generation FROM messages WHERE session_id=?1 AND seq=?2 AND restored=0",
-                            params![normalized.session.id, message.seq],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )
-                        .optional()?;
-                    let Some((id, owner, generation)) = existing else {
-                        continue;
-                    };
-                    if id == message.id
-                        || (owner == key && carried_on.contains(&normalized.session.id))
-                        || (replaces_own && owner == key && generation == batch.source.generation as i64)
-                    {
-                        continue;
-                    }
-                    return refuse(&normalized.session.id, message.seq);
+            let replaced = (matches!(batch.mode, ImportMode::Snapshot) && !new_generation).then_some(batch.source.generation);
+            for normalized in &batch.sessions {
+                let id = &normalized.session.id;
+                if held_elsewhere.contains_key(id) || moved_here.contains(id) || misfits.iter().any(|(m, _)| m.id == *id) {
+                    continue;
+                }
+                let left = Beside::load(tx, &key, normalized, replaced)?;
+                let mut fits = left.fits(tx, normalized, carried_on.contains(id))?;
+                // An older reader can have put the same messages in another order, or read less of them. A reading
+                // that has every one takes their place, also when a part is from a file before this one.
+                if (left.own_moved || !matches!(fits, Fits::Yes))
+                    && !carried_on.contains(id)
+                    && accounts_for(tx, &key, normalized, batch, &copies)?
+                {
+                    carried_on.insert(id.clone());
+                    fits = left.fits(tx, normalized, true)?;
+                }
+                match fits {
+                    Fits::Yes => {}
+                    Fits::OtherAt(seq) => misfits.push((&normalized.session, Some(seq))),
+                    Fits::OtherWords => misfits.push((&normalized.session, None)),
                 }
             }
+        }
+        if !misfits.is_empty() {
+            // A conversation and what was taken back in it stay together.
+            let out: BTreeSet<_> = batch.sessions.iter().map(|n| &n.session)
+                .filter(|s| misfits.iter().any(|(m, _)| m.id == s.id || belong_together(m, s)))
+                .map(|s| s.id.clone())
+                .collect();
+            if batch.sessions.iter().any(|n| !out.contains(&n.session.id)) {
+                // A file with many sessions: these stay as they are stored, and the others come in. The request
+                // makes sure that these are tried again, also when the file does not change.
+                tx.execute_batch("ROLLBACK TO apart")?;
+                let rest = only(batch, |n| !out.contains(&n.session.id));
+                let outcome = Self::apply_batch(tx, &rest, Pass { listed: pass.listed.or(Some(&batch.sessions)), ..pass }, notice)?;
+                for (session, seq) in &misfits {
+                    conflicting_message(tx, &batch.source, &session.id, *seq)?;
+                }
+                diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, &misfits))?;
+                request_reading(tx, &key)?;
+                let refused = [outcome.refused, out.into_iter().collect()].concat();
+                return Ok(ImportOutcome { reason: Some("conflicting_sequence".into()), refused, ..outcome });
+            }
+            let part = pass.listed.is_some() || batch.sessions.len() > 1;
+            if part || misfits.iter().any(|(_, seq)| seq.is_some()) {
+                tx.execute_batch("ROLLBACK TO apart")?;
+                // Tried again, also when the file does not change. A file with one session waits until it does.
+                if pass.waiting || (again && batch.sessions.len() > 1) {
+                    request_reading(tx, &key)?;
+                }
+                for (session, seq) in &misfits {
+                    conflicting_message(tx, &batch.source, &session.id, *seq)?;
+                }
+                // The notice names the sessions of a file that has more than one.
+                diagnostic(tx, &batch.source.adapter_id, &conflict_notice(&batch.source, if part { &misfits } else { &[] }))?;
+                return Ok(ImportOutcome {
+                    reason: Some("conflicting_sequence".into()),
+                    refused: out.into_iter().collect(),
+                    ..Default::default()
+                });
+            }
+            // The first message that says something else is refused below.
         }
         // Only now, because a refused batch must not take anything away.
         let mut taken_over = HashMap::new();
         if newer_reading && matches!(batch.mode, ImportMode::Snapshot) && !batch.sessions.is_empty() {
-            taken_over = drop_misread_sessions(tx, &key, batch)?;
+            taken_over = drop_misread_sessions(tx, &key, batch, pass.listed.unwrap_or(&batch.sessions))?;
         }
-        if !replay && matches!(batch.mode, ImportMode::Snapshot) {
+        if !replay && pass.listed.is_none() && matches!(batch.mode, ImportMode::Snapshot) {
             drop_fork_under_another_id(tx, &key, batch)?;
             take_out_started_thread(tx, batch)?;
         }
@@ -767,7 +837,7 @@ impl Archive {
                         continue;
                     }
                     if !Accepted::new(&old).is(|old| old == message) {
-                        *notice = Some(conflict_notice(&batch.source));
+                        *notice = Some(conflict_notice(&batch.source, &[]));
                         return invalid("append or rotation changes an accepted native event; request a complete snapshot");
                     }
                     // The search text follows below, with the whole session.
@@ -799,6 +869,7 @@ impl Archive {
                 applied: sessions > 0,
                 sessions,
                 reason: (sessions == 0).then(|| "replay".into()),
+                ..Default::default()
             });
         }
         for mutation in &batch.live_updates {
@@ -807,7 +878,7 @@ impl Archive {
         Ok(ImportOutcome {
             applied: true,
             sessions: batch.sessions.len() as u64,
-            reason: None,
+            ..Default::default()
         })
     }
     pub fn source_checkpoint(&self, key: &str) -> Result<Option<SourceProvenance>> {
@@ -859,6 +930,30 @@ impl Archive {
     /// asks before it takes the smaller numbers of a newer reader for a truncated file.
     pub fn reading_holds_accepted(&self, key: &str, generation: u64, sessions: &[NormalizedSession]) -> Result<bool> {
         holds_accepted(&self.conn.lock().unwrap(), key, generation, sessions)
+    }
+    /// Notes that a file got smaller, or that another one took its place, although no session of that reading came
+    /// in. Without it, a later reading that is longer again would pass for the accepted file that went on, and would
+    /// replace the stored messages. The source is read again until every session of it fits. The importer calls this
+    /// for agents that keep all sessions in one database. Others keep one session per file and can edit an earlier
+    /// message there. Such a file is followed when it is as long as before.
+    pub fn remember_refused(&self, source: &SourceProvenance) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = writing(&mut conn)?;
+        let key = source.key();
+        let known: Option<String> = tx
+            .one("SELECT provenance FROM sources WHERE source_key=?1 AND tombstoned=0", params![key], |r| r.get(0))
+            .optional()?;
+        let Some(known) = known else { return Ok(()) };
+        let known: SourceProvenance = serde_json::from_str(&known)?;
+        if source.generation <= known.generation {
+            return Ok(());
+        }
+        queue_copies_of_older_writes(&tx)?;
+        tx.run("UPDATE sources SET provenance=?2 WHERE source_key=?1", params![key, serde_json::to_string(source)?])?;
+        tx.run("DELETE FROM unchecked_sources WHERE source_key=?1", params![key])?;
+        request_reading(&tx, &key)?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn confirm_source_deleted(&self, deletion: &ConfirmedSourceDeletion) -> Result<()> {
         if deletion.evidence.kind != "confirmed_source_deletion"
@@ -1671,17 +1766,18 @@ fn drop_misread_sessions(
     tx: &Transaction<'_>,
     key: &str,
     batch: &ImportBatch,
+    listed: &[NormalizedSession],
 ) -> Result<HashMap<String, EarlierUsage>> {
     let mut taken_over: HashMap<String, EarlierUsage> = HashMap::new();
     let mut held = tx.prepare_cached("SELECT session_id FROM source_sessions WHERE source_key=?1")?;
     let held: Vec<String> = held.query_map(params![key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for id in held.iter().filter(|id| batch.sessions.iter().all(|n| n.session.id != **id)) {
+    for id in held.iter().filter(|id| listed.iter().all(|n| n.session.id != **id)) {
         let elsewhere: bool = tx.one(
             "SELECT EXISTS(SELECT 1 FROM source_sessions WHERE session_id=?1 AND source_key<>?2)",
             params![id, key],
             |r| r.get(0),
         )?;
-        let named_now = matches!(&batch.sessions[..], [only] if only.session.native_id.is_some());
+        let named_now = matches!(listed, [only] if only.session.native_id.is_some());
         let misread = stored_session(tx, id)?.is_some_and(|s| {
             s.provenance.checkpoint.digest == batch.source.checkpoint.digest || (s.native_id.is_none() && named_now)
         });
@@ -1863,7 +1959,7 @@ enum ForkSession {
     Refused(&'static str),
 }
 fn shorter_fork(reason: &str) -> ImportOutcome {
-    ImportOutcome { applied: false, sessions: 0, reason: Some(reason.into()) }
+    ImportOutcome { reason: Some(reason.into()), ..Default::default() }
 }
 /// A fork child whose parent copy is cut or gone reads without the inherited messages, and says so
 /// with a "fork_boundary" diagnostic. While the child only grows, that reading must not freeze it
@@ -2197,20 +2293,26 @@ fn is_empty_copilot_call(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::ToolCall { name, input, files, .. }
         if name == "tool.execution_start" && input.is_null() && files.is_empty())
 }
-fn conflict_notice(source: &SourceProvenance) -> ImportDiagnostic {
-    ImportDiagnostic {
-        source_key: source.key(),
-        code: "conflict".into(),
-        message: format!("Not updated, conflicting messages in {}", source.source_path),
-        retryable: false,
+/// The file that was not updated, and the sessions in it when the others came in.
+fn conflict_notice(source: &SourceProvenance, sessions: &[(&Session, Option<u32>)]) -> ImportDiagnostic {
+    const NAMED: usize = 3;
+    let mut message = format!("Not updated, conflicting messages in {}", source.source_path);
+    for (i, (session, _)) in sessions.iter().take(NAMED).enumerate() {
+        let name = session.title.as_deref().or(session.native_id.as_deref()).unwrap_or(&session.id);
+        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        message += &format!("{} \"{name}\"", if i == 0 { ":" } else { "," });
     }
+    if sessions.len() > NAMED {
+        message += &format!(" and {} more", sessions.len() - NAMED);
+    }
+    ImportDiagnostic { source_key: source.key(), code: "conflict".into(), message, retryable: false }
 }
-fn conflicting_sequence(
-    tx: &Transaction<'_>,
-    source: &SourceProvenance,
-    id: &str,
-    seq: u32,
-) -> Result<ImportOutcome> {
+/// The technical diagnostic. The Field Guide shows the notice.
+fn conflicting_message(tx: &Transaction<'_>, source: &SourceProvenance, id: &str, seq: Option<u32>) -> Result<()> {
+    let found = match seq {
+        Some(seq) => format!("a different accepted message at seq {seq}"),
+        None => "other words in an accepted message".into(),
+    };
     diagnostic(
         tx,
         &source.adapter_id,
@@ -2218,19 +2320,242 @@ fn conflicting_sequence(
             source_key: source.key(),
             code: "conflicting_sequence".into(),
             message: format!(
-                "session {id} already has a different accepted message at seq {seq}; a rebased or conflicting event sequence was refused and accepted data preserved"
+                "session {id} already has {found}; a rebased or conflicting event sequence was refused and accepted data preserved"
             ),
             retryable: false,
         },
-    )?;
-    // Keep the technical diagnostic above. The Field Guide needs the rejected
-    // file's relative name, even when it has no accepted checkpoint.
-    diagnostic(tx, &source.adapter_id, &conflict_notice(source))?;
+    )
+}
+fn conflicting_sequence(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    session: &Session,
+    seq: u32,
+) -> Result<ImportOutcome> {
+    conflicting_message(tx, source, &session.id, Some(seq))?;
+    // The Field Guide needs the rejected file's relative name, even when it has no accepted checkpoint.
+    diagnostic(tx, &source.adapter_id, &conflict_notice(source, &[]))?;
     Ok(ImportOutcome {
-        applied: false,
-        sessions: 0,
         reason: Some("conflicting_sequence".into()),
+        refused: vec![session.id.clone()],
+        ..Default::default()
     })
+}
+/// How a batch, or a part of it, is applied.
+#[derive(Clone, Copy, Default)]
+struct Pass<'a> {
+    /// The source was noted for another read, see `read_again` in the schema.
+    again: bool,
+    /// Sessions that did not fit when the rest of this unchanged source was accepted.
+    waiting: bool,
+    /// Every session of the reading, when this batch has only some of them.
+    listed: Option<&'a [NormalizedSession]>,
+}
+fn only(batch: &ImportBatch, keep: impl Fn(&NormalizedSession) -> bool) -> ImportBatch {
+    let sessions: Vec<_> = batch.sessions.iter().filter(|n| keep(n)).cloned().collect();
+    let kept = |id: &String| sessions.iter().any(|n| n.session.id == *id);
+    ImportBatch {
+        source: batch.source.clone(),
+        mode: batch.mode.clone(),
+        read_status: batch.read_status,
+        // The others are stored already.
+        diagnostics: batch.diagnostics.iter().filter(|d| d.code == COPIES_SHOWN).cloned().collect(),
+        live_updates: batch.live_updates.iter().filter(|m| kept(&m.session_id)).cloned().collect(),
+        sessions,
+    }
+}
+/// The sessions of an unchanged source that did not come in when it was accepted: they still have what an earlier
+/// reading said, or are only known from another file.
+fn left_out_before(
+    tx: &Transaction<'_>,
+    key: &str,
+    batch: &ImportBatch,
+    accepted: &SourceProvenance,
+) -> Result<BTreeSet<String>> {
+    let mut waiting = BTreeSet::new();
+    if !matches!(batch.mode, ImportMode::Snapshot) {
+        return Ok(waiting);
+    }
+    let one = batch.sessions.len() < 2;
+    let mut from_here = tx.prepare_cached("SELECT 1 FROM source_sessions WHERE source_key=?1 AND session_id=?2")?;
+    for n in &batch.sessions {
+        let Some(stored) = stored_session(tx, &n.session.id)? else { continue };
+        let out = if stored.provenance.key() == key {
+            // The only session waits when nothing came in, see `remember_refused`.
+            if one { stored.provenance.generation < accepted.generation } else { stored.provenance != *accepted }
+        } else {
+            // A copy that went another way is a document of its own there.
+            !one && !keeps_branches(&batch.source) && !from_here.exists(params![key, stored.id])?
+        };
+        if out {
+            waiting.insert(stored.id);
+        }
+    }
+    // What was taken back is kept out together with its conversation, also when nothing is stored of it yet.
+    let with_them: Vec<_> = batch.sessions.iter().map(|n| &n.session)
+        .filter(|s| batch.sessions.iter().any(|n| waiting.contains(&n.session.id) && belong_together(s, &n.session)))
+        .map(|s| s.id.clone())
+        .collect();
+    waiting.extend(with_them);
+    Ok(waiting)
+}
+/// What is stored of a session and stays when a new reading of its file is written.
+struct Beside {
+    /// Id, number, and whether it is from the same file.
+    rows: Vec<(String, u32, bool)>,
+    /// A message from an earlier reading of the same file is not at its place in this one.
+    own_moved: bool,
+}
+enum Fits {
+    Yes,
+    /// Another message has this number.
+    OtherAt(u32),
+    /// A message says something else now.
+    OtherWords,
+}
+impl Beside {
+    /// `replaced` is the generation whose messages this reading replaces anyway.
+    fn load(tx: &Transaction<'_>, key: &str, new: &NormalizedSession, replaced: Option<u64>) -> Result<Self> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id,seq,source_key=?2 FROM messages
+             WHERE session_id=?1 AND restored=0 AND NOT (source_key=?2 AND source_generation IS ?3)",
+        )?;
+        let rows: Vec<(String, u32, bool)> = stmt
+            .query_map(params![new.session.id, key, replaced.map(|g| g as i64)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut own_moved = false;
+        if rows.iter().any(|(_, _, own)| *own) {
+            let now: HashMap<_, _> = new.messages.iter().map(|m| (m.id.as_str(), m.seq)).collect();
+            own_moved = rows.iter().any(|(id, seq, own)| *own && now.get(id.as_str()) != Some(seq));
+        }
+        Ok(Self { rows, own_moved })
+    }
+    /// Whether the reading can be written beside these rows, or, when it takes the place of those from its own
+    /// file (`carried_on`), beside the others.
+    fn fits(&self, tx: &Transaction<'_>, new: &NormalizedSession, carried_on: bool) -> Result<Fits> {
+        let rows = || self.rows.iter().filter(|(_, _, own)| !(carried_on && *own));
+        if rows().next().is_none() {
+            return Ok(Fits::Yes);
+        }
+        let places: HashMap<u32, &str> = rows().map(|(id, seq, _)| (*seq, id.as_str())).collect();
+        let ids: BTreeSet<&str> = places.values().copied().collect();
+        if let Some(m) = new.messages.iter().find(|m| places.get(&m.seq).is_some_and(|id| *id != m.id)) {
+            return Ok(Fits::OtherAt(m.seq));
+        }
+        for m in new.messages.iter().filter(|m| ids.contains(m.id.as_str())) {
+            let old: String = tx.one("SELECT payload FROM messages WHERE id=?1", params![m.id], |r| r.get(0))?;
+            let old: Message = serde_json::from_str(&old)?;
+            if old != *m && !Accepted::new(&old).is(|old| old == m) {
+                return Ok(Fits::OtherWords);
+            }
+        }
+        Ok(Fits::Yes)
+    }
+}
+/// What the reader found out about copies, see `CopiesShown` in the model.
+fn copies_shown(batch: &ImportBatch) -> CopiesShown {
+    let told = batch.diagnostics.iter().find(|d| d.code == COPIES_SHOWN);
+    told.and_then(|d| serde_json::from_str(&d.message).ok()).unwrap_or_default()
+}
+/// Whether a reading has every message that is stored of this session from the same file, in any order. The id that
+/// the agent gave tells which one it is. Each stored message needs one of its own, unless the file says that it is a
+/// copy. A newer reader can show more of it, never less.
+fn accounts_for(
+    tx: &Transaction<'_>,
+    key: &str,
+    new: &NormalizedSession,
+    batch: &ImportBatch,
+    copies: &CopiesShown,
+) -> Result<bool> {
+    let mut stmt = tx.prepare_cached("SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 ORDER BY seq")?;
+    let stored: Vec<Message> = decode_rows(&mut stmt, params![new.session.id, key])?;
+    let by_id = |messages: &'_ [Message]| -> HashMap<String, usize> {
+        messages.iter().enumerate().filter_map(|(i, m)| Some((m.native_id.clone()?, i))).collect()
+    };
+    let now = by_id(&new.messages);
+    // A copy can be shown in the conversation or in what was taken back in it.
+    let other = batch.sessions.iter().find(|n| belong_together(&n.session, &new.session));
+    let other = other.map_or(&[][..], |n| &n.messages);
+    let there = by_id(other);
+    let copies = [&new.session.native_id, &new.session.native_parent_id].into_iter().flatten().find_map(|id| copies.get(id));
+    let known: BTreeSet<_> = stored.iter().filter_map(|m| m.native_id.as_deref()).collect();
+    // The agent can have written a message again under another id. Then its time and its words tell which one it is.
+    let mut others: Vec<_> =
+        new.messages.iter().filter(|m| m.native_id.as_deref().is_none_or(|id| !known.contains(id))).collect();
+    let mut holds = |old: &Message| {
+        let same_time = |now: &Message| old.at.is_some() && old.at == now.at;
+        if let Some(id) = &old.native_id {
+            if let Some(&i) = now.get(id) {
+                let now = &new.messages[i];
+                return (old.at.is_none() || same_time(now)) && still_says(old, now, true);
+            }
+            if let Some(shown) = copies.and_then(|c| c.get(id)) {
+                let shown = now.get(shown).map(|&i| &new.messages[i]).or_else(|| there.get(shown).map(|&i| &other[i]));
+                return shown.is_some_and(|now| still_says(old, now, false) || (same_time(now) && is_shortened(old, now)));
+            }
+        }
+        let found = others.iter().position(|now| same_time(now) && still_says(old, now, false));
+        found.map(|i| others.remove(i)).is_some()
+    };
+    // The data of a picture is not kept, see `Accepted`.
+    Ok(stored.iter().all(|old| holds(old) || without_inline_data(old).is_some_and(|old| holds(&old))))
+}
+/// Whether a message of a new reading says all that the stored one said.
+/// `longer`: it is known to be the same message, so it can have been written on since.
+fn still_says(old: &Message, now: &Message, longer: bool) -> bool {
+    let words = |old: &str, now: &str| now.trim() == old.trim() || (longer && now.trim_start().starts_with(old.trim()));
+    let holds = |now: &ContentBlock, old: &ContentBlock| match (old, now) {
+        _ if old == now => true,
+        (
+            ContentBlock::ToolCall { call_id, native_id, name, input, files },
+            ContentBlock::ToolCall { call_id: now_id, native_id: now_native, name: now_name, input: now_input, files: now_files },
+        ) => {
+            let same_id = match (native_id, now_native) {
+                (Some(old), Some(now)) => old == now,
+                _ => call_id == now_id,
+            };
+            // Without an id of the agent, a copy got another one from the reader.
+            let no_id = native_id.is_none() && now_native.is_none();
+            // An older reader did not find the name and the input of some calls. Then only the id says which one it is.
+            let same_words = if name == "unknown" && input.is_null() {
+                same_id
+            } else {
+                (same_id || no_id) && name == now_name && input == now_input
+            };
+            same_words && files.iter().all(|f| now_files.contains(f))
+        }
+        (ContentBlock::Text { text: old }, ContentBlock::Text { text: now }) => words(old, now),
+        // It read the answer of a tool as text.
+        (ContentBlock::Text { text: old }, ContentBlock::ToolResult { output: serde_json::Value::String(now), .. }) => words(old, now),
+        (
+            ContentBlock::ToolResult { call_id, output: serde_json::Value::String(old), is_error: before },
+            ContentBlock::ToolResult { call_id: now_id, output: serde_json::Value::String(now), is_error },
+        ) => (call_id == now_id || call_id.is_empty() || now_id.is_empty()) && before == is_error && words(old, now),
+        _ => false,
+    };
+    let role = now.role == old.role || (old.role == "user" && now.role == "system");
+    role && Accepted::new(old).is(|old| {
+        // Every block has one of its own, in any order: the parts of a message can be sorted better now.
+        let mut blocks: Vec<_> = now.blocks.iter().collect();
+        old.blocks.iter().all(|o| {
+            let found = blocks.iter().position(|n| *n == o).or_else(|| blocks.iter().position(|n| holds(n, o)));
+            found.map(|i| blocks.swap_remove(i)).is_some()
+                || matches!(o, ContentBlock::Text { text } if text.trim().is_empty())
+        })
+    })
+}
+/// Whether a copy of a tool answer, as the file says it is, has only the note that Hermes left when it shortened it.
+fn is_shortened(old: &Message, now: &Message) -> bool {
+    let size = |m: &Message| m.blocks.iter().map(|b| b.search_text().len()).sum::<usize>();
+    fn calls(m: &Message) -> impl Iterator<Item = &String> {
+        m.blocks.iter().filter_map(|b| match b {
+            ContentBlock::ToolResult { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+    }
+    // Up to 0.1.8 the answer was stored as text, without the id of its call.
+    let same_call = calls(old).next().is_none() || calls(old).eq(calls(now));
+    old.role == "tool" && now.role == "tool" && same_call && size(old) < size(now)
 }
 /// What another file of the same store has of a session, compared with the file that is read now.
 enum OtherFile {
@@ -2410,9 +2735,16 @@ fn is_in(list: &[Message]) -> impl Fn(&Message) -> bool + '_ {
 }
 /// Moves the messages that a file says were taken back out of the conversation, together with their tokens.
 /// They come back below in the session for them. When another file has the conversation, only if nothing else
-/// differs. Gives the conversations that changed.
-fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedSession]) -> Result<BTreeSet<String>> {
-    let mut changed = BTreeSet::new();
+/// differs. Gives the conversations that changed, and those that stay as they are, because a message there has the ID
+/// of one that was taken back and says something else, with its number.
+fn set_taken_back_apart<'a>(
+    tx: &Transaction<'_>,
+    source: &SourceProvenance,
+    sessions: &'a [NormalizedSession],
+) -> Result<(BTreeSet<String>, Vec<(&'a Session, u32)>)> {
+    let key = source.key();
+    let key = key.as_str();
+    let (mut changed, mut other_words) = (BTreeSet::new(), Vec::new());
     for back in sessions {
         let Some(now) = sessions.iter().find(|n| is_taken_back_in(&back.session, &n.session)) else { continue };
         let id = &now.session.id;
@@ -2420,6 +2752,20 @@ fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedS
         let (gone, left): (Vec<_>, Vec<_>) = load_messages(tx, id)?.into_iter().partition(is_in(&back.messages));
         let covers = || left.len() <= now.messages.len() && same_start(&left, &now.messages).is_ok();
         if gone.is_empty() || (stored.provenance.key() != key && !covers()) {
+            continue;
+        }
+        let taken_back = by_native_id(&back.messages);
+        let mut other = None;
+        for m in &gone {
+            let same = m.native_id.as_deref().and_then(|id| taken_back.get(id)).is_none_or(|now| says_no_less(m, now));
+            // The file can write its own message anew while it goes on, as everywhere else.
+            if !same && !is_from(tx, &m.id, key, source.generation)? {
+                other = Some(m.seq);
+                break;
+            }
+        }
+        if let Some(seq) = other {
+            other_words.push((&now.session, seq));
             continue;
         }
         for m in &gone {
@@ -2440,7 +2786,22 @@ fn set_taken_back_apart(tx: &Transaction<'_>, key: &str, sessions: &[NormalizedS
         write_session(tx, &stored)?;
         changed.insert(id.clone());
     }
-    Ok(changed)
+    Ok((changed, other_words))
+}
+fn by_native_id(messages: &[Message]) -> HashMap<&str, &Message> {
+    messages.iter().filter_map(|m| Some((m.native_id.as_deref()?, m))).collect()
+}
+/// Whether two messages with one ID of the agent are the same one, and the new reading has all of it.
+fn says_no_less(old: &Message, now: &Message) -> bool {
+    (old.at.is_none() || old.at == now.at) && still_says(old, now, true)
+}
+/// Whether a stored message was read from this very file.
+fn is_from(tx: &Transaction<'_>, id: &str, key: &str, generation: u64) -> Result<bool> {
+    let mut found = tx.prepare_cached("SELECT 1 FROM messages WHERE id=?1 AND source_key=?2 AND source_generation=?3")?;
+    Ok(found.exists(params![id, key, generation as i64])?)
+}
+fn belong_together(a: &Session, b: &Session) -> bool {
+    is_taken_back_in(a, b) || is_taken_back_in(b, a)
 }
 fn is_taken_back_in(back: &Session, conversation: &Session) -> bool {
     conversation.native_id.is_some()
@@ -2873,6 +3234,18 @@ fn verify_replay(tx: &Transaction<'_>, b: &ImportBatch) -> Result<()> {
     }
     // Identical update/remove actions are harmless; replay does not apply them.
     Ok(())
+}
+/// Whether something newer is known about a live session. A reading that is tried again can have been made before it.
+fn is_older_than_live(tx: &Transaction<'_>, m: &LiveMutation) -> Result<bool> {
+    let at = match &m.action {
+        LiveAction::Preserve => return Ok(false),
+        LiveAction::Remove { evidence } => evidence.at,
+        LiveAction::Update { value } => Some(value.observed_at),
+    };
+    let known: Option<i64> = tx
+        .one("SELECT observed_at FROM live WHERE session_id=?1", params![m.session_id], |r| r.get(0))
+        .optional()?;
+    Ok(known.is_some_and(|known| at.is_none_or(|at| at < known)))
 }
 fn apply_live(tx: &Transaction<'_>, m: &LiveMutation) -> Result<()> {
     match &m.action {

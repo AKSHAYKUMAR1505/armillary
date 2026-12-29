@@ -158,13 +158,43 @@ permission failures, unsupported content and resource limits.
 
 Older generations/revisions are rejected. Conflicting data at the same revision,
 changed file identity or decreasing extent without a new generation are refused.
-Replay does not apply live mutations. A complete snapshot replaces content only for
+Replay does not apply live mutations, except for a rejected session that fits later.
+A complete snapshot replaces content only for
 its own source and sessions explicitly included. Missing sessions or missing files
 on a scan do not delete archive history. A new generation retains earlier events;
 rebased or conflicting event sequences are rejected rather than silently rewritten.
 A replaced file that still holds every accepted message, unchanged and at its place, is
 not one of those: it goes on, and messages without a native ID take their new IDs. It can
 still lack counts that are records of their own; those stay counted.
+A reading that has every accepted message of a session by its native ID, in any order,
+replaces them. Under another native ID, or without one, each accepted message needs a
+message of its own with the same time and words, and a tool answer the same `call_id`.
+One message can stand for several only when the reader says that the file has them as
+copies: a diagnostic with the code `copies_shown`, whose message is the JSON of
+`CopiesShown`. It holds only native IDs, is no problem of the source and is not stored.
+In a source with several sessions only the session that conflicts is rejected, together
+with what was taken back in it. When another session comes in, the outcome is `applied`
+with the reason `conflicting_sequence`. When none does, it has this reason and is not
+`applied`. `refused` lists the IDs of the rejected sessions. They are tried again from the
+same reading, and one that fits then gets its live mutation, unless something newer is known.
+A removal in the meantime is not known any more, so the older live state can come back.
+
+A message from an earlier file that moves into the session for what was taken back is matched
+by its native ID, and must have the same time, a matching role and all accepted words. If not,
+both sessions are rejected. A source other than the one a conversation is kept from moves turns
+out of it only when its reading has every stored message of it. A turn that is stored as taken
+back, and that a reading that comes in shows in the conversation, is stored there too and is
+then in both sessions. Another source that has nothing beyond the conversation but such turns,
+and says of none that they were taken back, adds nothing.
+
+When a shared database, other than the one of T3 Code, starts a new generation and no session
+of it is accepted, the importer calls `remember_refused`: the checkpoint moves on, and later
+readings are compared with what is stored. For other sources the accepted checkpoint stays, so
+a file in which an agent edited an earlier message goes on when it is as long as before.
+
+These checks compare with what an earlier generation or another source holds. A larger file
+with the same identity goes on, so a session with the same ID follows it, also when the
+database of another computer was copied over the file.
 Append and rotation preserve earlier known optional metadata and completion evidence.
 
 An import may replace a session only when it preserves the earlier content.
