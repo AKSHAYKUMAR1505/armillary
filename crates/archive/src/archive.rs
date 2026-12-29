@@ -951,8 +951,8 @@ impl Archive {
     /// Notes that a file got smaller, or that another one took its place, although no session of that reading came
     /// in. Without it, a later reading that is longer again would pass for the accepted file that went on, and would
     /// replace the stored messages. The source is read again until every session of it fits. The importer calls this
-    /// for a database with many sessions. A file with one session, in which an agent edits an earlier message, is
-    /// followed when it is as long as before.
+    /// for agents that keep all sessions in one database. Others keep one session per file and can edit an earlier
+    /// message there. Such a file is followed when it is as long as before.
     pub fn remember_refused(&self, source: &SourceProvenance) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = writing(&mut conn)?;

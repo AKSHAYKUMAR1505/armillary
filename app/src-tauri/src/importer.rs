@@ -1024,7 +1024,7 @@ impl Importer {
                                                 .reading_holds_accepted(&key, old.generation, &batch.sessions)
                                                 .map_err(|e| e.to_string())?);
 
-                                    // Only for a database with many sessions, see `remember_refused`.
+                                    // Only for agents that keep all sessions in one database, see `remember_refused`.
                                     other_file = rotated_or_truncated
                                         && source.source_unit.as_deref() == Some("shared_database")
                                         && target.adapter.id != T3_CODE;
