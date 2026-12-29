@@ -196,11 +196,12 @@ pub fn read_from_snapshot(
                     for m_res in m_rows.flatten() {
                         let (msg_id, role_opt, parts_str, model_opt, msg_created) = m_res;
 
-                        if session_model.is_none() && model_opt.is_some() {
-                            session_model = model_opt.clone();
+                        // A message of the person has an empty model.
+                        if session_model.is_none() {
+                            session_model = model_opt.filter(|m| !m.is_empty());
                         }
 
-                        let role = role_opt.unwrap_or_else(|| "user".to_string());
+                        let mut role = role_opt.unwrap_or_else(|| "user".to_string());
                         let mut blocks = Vec::new();
 
                         if let Some(parts_json) = parts_str {
@@ -223,6 +224,10 @@ pub fn read_from_snapshot(
                                                 .unwrap_or("")
                                                 .to_string();
                                             blocks.push(ContentBlock::Text { text });
+                                            // Crush wrote this one itself to go on, and does not show it.
+                                            if role == "user" && data.get("hidden") == Some(&Value::Bool(true)) {
+                                                role = "system".into();
+                                            }
                                         }
                                         "tool_call" => {
                                             let tool_name = data
@@ -322,6 +327,28 @@ pub fn read_from_snapshot(
                                                 .to_string();
                                             if !output.is_empty() {
                                                 blocks.push(ContentBlock::Text { text: output });
+                                            }
+                                        }
+                                        // A file the person attached, without its data. Go writes the field names as they are.
+                                        "binary" => {
+                                            let field = |key: &str| {
+                                                data.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string)
+                                            };
+                                            blocks.push(ContentBlock::Attachment {
+                                                reference: field("Path").unwrap_or_else(|| "inline file".into()),
+                                                mime_type: field("MIMEType"),
+                                                label: None,
+                                            });
+                                        }
+                                        // Why there is no answer, or only half of one. For a refusal Crush saves only the reason.
+                                        "finish" => {
+                                            let field = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("");
+                                            let reason = field("reason");
+                                            if matches!(reason, "error" | "content_filter") {
+                                                let said = [field("message"), field("details")];
+                                                let said: Vec<&str> = said.into_iter().filter(|s| !s.is_empty()).collect();
+                                                let message = if said.is_empty() { reason.to_string() } else { said.join(": ") };
+                                                blocks.push(ContentBlock::Error { message, code: Some(reason.into()) });
                                             }
                                         }
                                         // A subagent or background job reported back.
