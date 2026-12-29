@@ -14,7 +14,7 @@
         },
         "source_id": "crush-sqlite",
         "adapter_id": "crush",
-        "adapter_version": "0.2.0-unverified",
+        "adapter_version": "0.3.0-unverified",
         "source_path": ".crush/crush.db",
         "file_identity": "synthetic:.crush/crush.db",
         "generation": 1,

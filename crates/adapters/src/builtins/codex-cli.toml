@@ -3,7 +3,7 @@ name = "OpenAI Codex CLI"
 vendor = "OpenAI"
 family = "OpenAI"
 kind = "cli"
-adapter_version = "1.2.0"
+adapter_version = "1.3.0"
 store_namespace = "codex-history"
 homepage = "https://chatgpt.com/codex"
 docs_url = "https://github.com/openai/codex"
@@ -170,3 +170,31 @@ tool_types = ["custom_tool_call"]
 call_id_pointer = "/payload/call_id"
 name_pointer = "/payload/name"
 input_pointer = "/payload/input"
+
+# What OpenAI runs itself has no output in the file. The name of the tool is the type.
+[[history_sources.mapping.records.alternatives]]
+
+[history_sources.mapping.records.alternatives.tool_calls]
+match_type = "response_item"
+item_type_pointer = "/payload/type"
+tool_types = ["web_search_call"]
+call_id_pointer = "/payload/id"
+input_pointer = "/payload/action"
+
+[[history_sources.mapping.records.alternatives]]
+
+[history_sources.mapping.records.alternatives.tool_calls]
+match_type = "response_item"
+item_type_pointer = "/payload/type"
+tool_types = ["image_generation_call"]
+call_id_pointer = "/payload/id"
+input_pointer = "/payload/revised_prompt"
+
+[[history_sources.mapping.records.alternatives]]
+
+[history_sources.mapping.records.alternatives.tool_calls]
+match_type = "response_item"
+item_type_pointer = "/payload/type"
+tool_types = ["local_shell_call"]
+call_id_pointer = "/payload/call_id"
+input_pointer = "/payload/action"

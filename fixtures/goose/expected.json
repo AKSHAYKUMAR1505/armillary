@@ -14,7 +14,7 @@
         },
         "source_id": "goose-sessions-db",
         "adapter_id": "goose",
-        "adapter_version": "0.2.0-unverified",
+        "adapter_version": "0.3.0-unverified",
         "source_path": "sessions/sessions.sqlite",
         "file_identity": "synthetic:sessions/sessions.sqlite",
         "generation": 1,
@@ -22,7 +22,7 @@
           "revision": 1,
           "offset": 20480,
           "records": 1,
-          "digest": "07740c5948d0dd41837f6acebd75694f9ad7a477ecafbd7c0189db85b6f33de0"
+          "digest": "91253748eb100592bd3b6f390b94eda9d290f37fbed5767d9360b43b0e015ebd"
         }
       },
       "project_root": "/Users/developer/code/payments-api",
@@ -96,7 +96,7 @@
         },
         "source_id": "goose-sessions-db",
         "adapter_id": "goose",
-        "adapter_version": "0.2.0-unverified",
+        "adapter_version": "0.3.0-unverified",
         "source_path": "sessions/sessions.sqlite",
         "file_identity": "synthetic:sessions/sessions.sqlite",
         "generation": 1,
@@ -104,7 +104,7 @@
           "revision": 1,
           "offset": 20480,
           "records": 1,
-          "digest": "07740c5948d0dd41837f6acebd75694f9ad7a477ecafbd7c0189db85b6f33de0"
+          "digest": "91253748eb100592bd3b6f390b94eda9d290f37fbed5767d9360b43b0e015ebd"
         }
       },
       "project_root": "/Users/developer/code/payments-api",
@@ -149,7 +149,7 @@
         },
         "source_id": "goose-sessions-db",
         "adapter_id": "goose",
-        "adapter_version": "0.2.0-unverified",
+        "adapter_version": "0.3.0-unverified",
         "source_path": "sessions/sessions.sqlite",
         "file_identity": "synthetic:sessions/sessions.sqlite",
         "generation": 1,
@@ -157,7 +157,7 @@
           "revision": 1,
           "offset": 20480,
           "records": 1,
-          "digest": "07740c5948d0dd41837f6acebd75694f9ad7a477ecafbd7c0189db85b6f33de0"
+          "digest": "91253748eb100592bd3b6f390b94eda9d290f37fbed5767d9360b43b0e015ebd"
         }
       },
       "project_root": "/Users/developer/code/payments-api",

@@ -307,6 +307,12 @@ fn read_tables(
             }
             Some(m)
         });
+        // A session has a model only after the person chose one. Like OpenCode, take that of the last answer.
+        let model = model.or_else(|| {
+            let last = "SELECT json_extract(data,'$.model.id') FROM session_message
+                 WHERE session_id=?1 AND type='assistant' ORDER BY seq DESC LIMIT 1";
+            is_v2.then(|| conn.query_row(last, [&raw_id], |r| r.get(0)).ok()).flatten()
+        });
 
         let mut messages = Vec::new();
         if is_v2 {
@@ -794,9 +800,17 @@ fn read_v2_messages(
                         _ => {}
                     }
                 }
+                // Why there is no answer, or only a part of one. That the person stopped it is not an error.
+                let error = data.get("error").filter(|e| !kilo && e.get("type").and_then(Value::as_str) != Some("aborted"));
+                blocks.extend(error.and_then(|e| {
+                    let field = |key: &str| e.get(key).and_then(Value::as_str).map(str::to_owned);
+                    Some(ContentBlock::Error { message: field("message")?, code: field("type") })
+                }));
             }
-            "shell" if kilo => {
-                if let Some(call_id) = data.get("callID").and_then(Value::as_str) {
+            // A command the person ran with "!". Kilo names it callID and keeps the output as text, OpenCode
+            // names it shellID and keeps the output with its size (Shell in session-message.ts).
+            "shell" => {
+                if let Some(call_id) = data.get("callID").or_else(|| data.get("shellID")).and_then(Value::as_str) {
                     blocks.push(ContentBlock::ToolCall {
                         call_id: call_id.into(),
                         native_id: Some(call_id.into()),
@@ -804,7 +818,7 @@ fn read_v2_messages(
                         input: serde_json::json!({"command": data["command"]}),
                         files: Vec::new(),
                     });
-                    if let Some(output) = data.get("output") {
+                    if let Some(output) = data.pointer("/output/output").or_else(|| data.get("output")) {
                         blocks.push(ContentBlock::ToolResult {
                             call_id: call_id.into(),
                             output: output.clone(),

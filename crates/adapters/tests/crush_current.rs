@@ -180,3 +180,32 @@ fn the_known_part_types_are_unchanged() {
         ]
     );
 }
+
+/// Why an answer failed (`Finish`), an attached file (`BinaryContent`, whose fields have no JSON names) and a prompt
+/// that Crush wrote to go on (`TextContent.Hidden`), all in internal/message/content.go. A prompt has an empty model.
+#[test]
+fn failed_answers_attached_files_hidden_prompts_and_the_model_are_read() {
+    let sql = SCHEMA.to_string() + r#"
+        INSERT INTO sessions VALUES ('s1', NULL, 'Fix', 5, 100, 50, 0.0, 2000, 1000);
+        INSERT INTO messages (id, session_id, role, parts, model, created_at, updated_at) VALUES
+            ('m1', 's1', 'user', '[{"type":"text","data":{"text":"look"}},{"type":"binary","data":{"Path":"/blue/shot.png","MIMEType":"image/png","Data":"aGVsbG8="}}]', '', 1001, 1001),
+            ('m2', 's1', 'assistant', '[{"type":"finish","data":{"reason":"error","time":1002,"message":"Request timed out","details":"No answer in 60s."}}]', 'gpt-5', 1002, 1002),
+            ('m3', 's1', 'user', '[{"type":"text","data":{"text":"Go on.","hidden":true}}]', NULL, 1003, 1003),
+            ('m4', 's1', 'assistant', '[{"type":"finish","data":{"reason":"content_filter","time":1004}}]', NULL, 1004, 1004),
+            ('m5', 's1', 'assistant', '[{"type":"text","data":{"text":"Done."}},{"type":"finish","data":{"reason":"end_turn","time":1005}}]', NULL, 1005, 1005);
+    "#;
+    let sessions = read(&sql);
+    let error = |message: &str, code: &str| ContentBlock::Error { message: message.into(), code: Some(code.into()) };
+    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    let file = ContentBlock::Attachment { reference: "/blue/shot.png".into(), mime_type: Some("image/png".into()), label: None };
+    let got: Vec<_> = sessions[0].messages.iter().map(|m| (m.role.as_str(), m.blocks.clone())).collect();
+    assert_eq!(got, [
+        ("user", vec![text("look"), file]),
+        ("assistant", vec![error("Request timed out: No answer in 60s.", "error")]),
+        ("system", vec![text("Go on.")]),
+        ("assistant", vec![error("content_filter", "content_filter")]),
+        ("assistant", vec![text("Done.")]),
+    ]);
+    assert_eq!(sessions[0].session.turns, 1);
+    assert_eq!(sessions[0].session.model.as_deref(), Some("gpt-5"));
+}

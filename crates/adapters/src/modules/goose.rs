@@ -184,12 +184,11 @@ pub fn read_from_snapshot(
             Err(_) => continue,
         };
 
-        // Skip non-user sessions. A session archived in Goose keeps its messages and is still
-        // history, so it is imported like any other.
-        if let Some(stype) = &session_type {
-            if !stype.trim().is_empty() && stype != "user" {
-                continue;
-            }
+        // Only the sessions Goose keeps for itself are left out. A chat from an editor ("acp"), from
+        // `goose term`, from a messenger ("gateway") or from a schedule is as much one as "user"
+        // (SessionType in session_manager.rs). A session archived in Goose is still history too.
+        if matches!(session_type.as_deref(), Some("sub_agent" | "hidden")) {
+            continue;
         }
 
         let session_id = normalized_session_id(
@@ -239,6 +238,8 @@ pub fn read_from_snapshot(
                 "NULL"
             };
 
+            let meta_col = if msg_cols.contains("metadata_json") { "metadata_json" } else { "NULL" };
+
             // Goose itself reads a conversation in the first of these orders.
             let order_col = if msg_cols.contains("created_timestamp") && msg_cols.contains("id") {
                 "created_timestamp, id"
@@ -251,7 +252,7 @@ pub fn read_from_snapshot(
             };
 
             let msg_sql = format!(
-                "SELECT message_id, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC",
+                "SELECT message_id, {}, {}, {}, {}, {} FROM messages WHERE session_id = ?1 ORDER BY {} ASC",
                 if has_role { "role" } else { "NULL" },
                 if has_content {
                     content_col_name
@@ -260,6 +261,7 @@ pub fn read_from_snapshot(
                 },
                 if has_tc { tc_col_name } else { "NULL" },
                 time_col,
+                meta_col,
                 order_col
             );
 
@@ -270,11 +272,19 @@ pub fn read_from_snapshot(
                     let content_raw: Option<String> = m_row.get(2).ok();
                     let tc_raw: Option<String> = m_row.get(3).ok();
                     let created_str: Option<String> = m_row.get(4).ok();
-                    Ok((mid, role, content_raw, tc_raw, created_str))
+                    let metadata: Option<String> = m_row.get(5).ok();
+                    Ok((mid, role, content_raw, tc_raw, created_str, metadata))
                 }) {
                     for m_res in m_rows.flatten() {
-                        let (mid, role_opt, content_raw, tc_raw, created_str) = m_res;
-                        let role = role_opt.unwrap_or_else(|| "user".to_string());
+                        let (mid, role_opt, content_raw, tc_raw, created_str, metadata) = m_res;
+                        let mut role = role_opt.unwrap_or_else(|| "user".to_string());
+                        // Goose tells the model the time and folder of each turn, and sums up a long chat, in
+                        // messages by "user" that it does not show (`MessageMetadata::agent_only`).
+                        let hidden = metadata.and_then(|m| serde_json::from_str::<Value>(&m).ok())
+                            .is_some_and(|m| m.get("userVisible") == Some(&Value::Bool(false)));
+                        if role == "user" && hidden {
+                            role = "system".into();
+                        }
                         let at = created_str.as_deref().and_then(parse_time);
 
                         let mut blocks = Vec::new();
@@ -284,8 +294,8 @@ pub fn read_from_snapshot(
                                 match parsed {
                                     Value::Array(items) => {
                                         for item in items {
-                                            if let Some(tool) = tool_block(&item) {
-                                                blocks.push(tool);
+                                            if let Some(block) = tool_block(&item).or_else(|| other_block(&item)) {
+                                                blocks.push(block);
                                             } else if let Some(t) =
                                                 item.get("text").and_then(|v| v.as_str())
                                             {
@@ -487,6 +497,21 @@ fn tool_block(item: &Value) -> Option<ContentBlock> {
                 is_error: Some(failed || result.pointer("/value/isError") == Some(&Value::Bool(true))),
             })
         }
+        _ => None,
+    }
+}
+
+/// A picture or a document, without its data, and an error that Goose showed in the chat (`ImageContent`,
+/// `DocumentContent` and `ErrorContent` in Goose's conversation/message.rs).
+fn other_block(item: &Value) -> Option<ContentBlock> {
+    let field = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_string);
+    match item.get("type").and_then(Value::as_str)? {
+        kind @ ("image" | "document") => Some(ContentBlock::Attachment {
+            reference: field("name").unwrap_or_else(|| format!("inline {kind}")),
+            mime_type: field("mimeType"),
+            label: Some(kind.into()),
+        }),
+        "error" => Some(ContentBlock::Error { message: field("message")?, code: field("kind") }),
         _ => None,
     }
 }
