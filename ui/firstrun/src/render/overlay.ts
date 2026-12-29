@@ -597,9 +597,7 @@ export class Overlay {
       if (t.style === "sun" && !t.transform) {
         // The Orrery's rule under the name: two hairlines meeting at a diamond.
         const P = this.pal();
-        const len = t.text.length;
-        const plateW = Math.max(90, Math.round(Math.max(68, Math.round(len * 8.2)) + 22));
-        const rw = Math.min(plateW, width + 10) * clamp(t.reveal * 1.3);
+        const rw = (width + 10) * clamp(t.reveal * 1.3);
         const ry = t.y - 4.5 + 9;
         ctx.strokeStyle = css(P.gilt, 0.55 * t.alpha);
         ctx.lineWidth = 0.75;
