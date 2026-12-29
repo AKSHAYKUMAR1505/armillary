@@ -142,175 +142,6 @@ fn a_taken_back_message_with_other_words_replaces_nothing() {
     assert_eq!(held(&archive), [(false, vec![1, 2, 5, 6], Some(4)), (true, vec![3, 4], Some(2))]);
 }
 
-/// Always the same reader. `anew`: like Hermes, it numbers the messages of each part from one.
-fn reading(n: u32, back: &[u32], place: (u64, u64), named: bool, anew: bool) -> ImportBatch {
-    let mut b = read("a", n, back, place, named);
-    b.source.adapter_version = "2".into();
-    for s in &mut b.sessions {
-        s.session.provenance = b.source.clone();
-        if anew {
-            s.messages.iter_mut().zip(1..).for_each(|(m, seq)| m.seq = seq);
-        }
-    }
-    b
-}
-fn words(archive: &Archive) -> Vec<(bool, Vec<String>, Option<u64>)> {
-    let page = archive.sessions_query(&SessionFilter::default()).unwrap();
-    let mut all: Vec<_> = page.items.iter().map(|s| {
-        let messages = archive.session_messages(&s.id).unwrap();
-        assert!(messages.windows(2).all(|m| m[0].seq < m[1].seq));
-        assert_eq!(s.turns as usize, messages.iter().filter(|m| m.role == "user").count());
-        let said = messages.iter().map(|m| m.blocks[0].search_text().split(' ').next().unwrap().replace("canary", ""));
-        (s.native_parent_id.is_some(), said.collect(), s.usage.input_tokens)
-    }).collect();
-    all.sort();
-    for n in 1..=9 {
-        assert!(archive.search(&format!("canary{n}"), &Default::default()).unwrap().len() < 2, "canary{n} is there twice");
-    }
-    all
-}
-fn parts(conversation: &[u32], back: &[u32]) -> Vec<(bool, Vec<String>, Option<u64>)> {
-    let part = |of_back, n: &[u32]| (of_back, n.iter().map(u32::to_string).collect(), Some(n.len() as u64));
-    let mut parts = vec![part(false, conversation)];
-    if !back.is_empty() {
-        parts.push(part(true, back));
-    }
-    parts
-}
-const KINDS: [(bool, bool); 3] = [(true, false), (false, false), (true, true)];
-
-/// A copy from before the rewind takes the place of the file. The rewind is known, so nothing is there twice.
-#[test]
-fn turns_do_not_come_back_with_an_older_copy_in_the_place_of_the_file() {
-    for (named, anew) in KINDS {
-        for (n, back) in [(6, vec![3, 4]), (4, vec![3, 4]), (6, vec![1, 2]), (6, vec![5, 6]), (5, vec![3, 4])] {
-            if !named && n < 6 {
-                // Without an ID, a shorter file waits until it is as long as before.
-                continue;
-            }
-            let about = format!("{named} {anew} {n} {back:?}");
-            let archive = archive();
-            archive.import_batch(&reading(6, &[], (1, 1), named, anew)).unwrap();
-            archive.import_batch(&reading(6, &back, (2, 1), named, anew)).unwrap();
-            let left: Vec<u32> = (1..=6).filter(|i| !back.contains(i)).collect();
-            assert_eq!(words(&archive), parts(&left, &back), "{about}");
-            let older = reading(n, &[], (3, 1), named, anew);
-            for round in 0..3 {
-                let outcome = archive.import_batch(&older).unwrap_or_else(|e| panic!("{about}, round {round}: {e}"));
-                assert_eq!(outcome.applied, round == 0, "{about}");
-                assert_eq!(words(&archive), parts(&left, &back), "{about}, round {round}");
-            }
-            // It goes on.
-            for (revision, n) in [(2, 7), (3, 8)] {
-                assert!(archive.import_batch(&reading(n, &[], (3, revision), named, anew)).unwrap().applied, "{about}");
-                let left: Vec<u32> = (1..=n).filter(|i| !back.contains(i)).collect();
-                assert_eq!(words(&archive), parts(&left, &back), "{about}, {n}");
-            }
-            assert_eq!(archive.recent_diagnostics(9).unwrap().len(), 0, "{about}");
-        }
-    }
-}
-
-/// The agent shows the turns again in the same file, all of them or some.
-#[test]
-fn turns_come_back_when_their_own_file_has_them_again() {
-    for (named, anew) in KINDS {
-        for before in [vec![(1, 1)], vec![(1, 1), (2, 1)]] {
-            for back in [&[][..], &[4], &[3], &[5, 6]] {
-                let about = format!("{named} {anew} {before:?} {back:?}");
-                let archive = archive();
-                archive.import_batch(&reading(6, &[], (1, 1), named, anew)).unwrap();
-                let (mut generation, mut revision) = (1, 1);
-                for (g, r) in &before {
-                    (generation, revision) = (*g, r + 1);
-                    assert!(archive.import_batch(&reading(6, &[3, 4], (generation, revision), named, anew)).unwrap().applied, "{about}");
-                }
-                assert_eq!(words(&archive), parts(&[1, 2, 5, 6], &[3, 4]), "{about}");
-                let now = reading(7, back, (generation, revision + 1), named, anew);
-                for round in 0..2 {
-                    assert_eq!(archive.import_batch(&now).unwrap().applied, round == 0, "{about}");
-                    let left: Vec<u32> = (1..=7).filter(|i| !back.contains(i)).collect();
-                    assert_eq!(words(&archive), parts(&left, back), "{about}");
-                }
-                assert_eq!(archive.recent_diagnostics(9).unwrap().len(), 0, "{about}");
-            }
-        }
-    }
-}
-
-/// Rewinds, turns that are shown again, older copies and unchanged files in any order. No message is ever gone or there
-/// twice, and a file that has them all ends as it is.
-#[test]
-fn any_order_of_rewinds_and_copies_keeps_every_message_once() {
-    // ARMILLARY_SEEDS=61-5000 tries more of them.
-    let seeds = std::env::var("ARMILLARY_SEEDS").unwrap_or("1-60".into());
-    let (first, last) = seeds.split_once('-').expect("ARMILLARY_SEEDS is like 61-5000");
-    for seed in first.parse::<u64>().unwrap()..=last.parse().unwrap() {
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut below = |n: u32| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % u64::from(n)) as u32
-        };
-        let (named, anew) = KINDS[seed as usize % 3];
-        let archive = archive();
-        let (mut n, mut back, mut place) = (3 + below(3), vec![], (1, 1));
-        let mut log = format!("seed {seed}, {named} {anew}: {n}");
-        assert!(archive.import_batch(&reading(n, &back, place, named, anew)).unwrap().applied);
-        let stored = || -> (Vec<String>, Vec<String>) {
-            let mut all = words(&archive).into_iter();
-            (all.next().unwrap().1, all.next().map(|b| b.1).unwrap_or_default())
-        };
-        for _ in 0..8 {
-            let before = stored();
-            match below(5) {
-                0 | 1 => n = (n + 1 + below(2)).min(9),
-                2 => back = (1..=n).filter(|i| back.contains(i) || (*i > 1 && below(3) == 0)).collect(),
-                3 => back.retain(|_| below(2) == 0),
-                _ => {
-                    place = (place.0 + 1, 0);
-                    n -= below(n - 1);
-                    back.retain(|i| *i <= n && below(2) == 0);
-                }
-            }
-            place.1 += 1;
-            log += &format!("; {place:?} {n} {back:?}");
-            let now = reading(n, &back, place, named, anew);
-            let outcome = archive.import_batch(&now);
-            let taken = outcome.as_ref().is_ok_and(|o| o.applied && o.reason.is_none());
-            let after = stored();
-            let sorted = |(a, b): &(Vec<String>, Vec<String>)| {
-                let mut all = [&a[..], &b[..]].concat();
-                all.sort();
-                all
-            };
-            let (had, has) = (sorted(&before), sorted(&after));
-            assert!(had.iter().all(|w| has.contains(w)), "{log}: {before:?} became {after:?}");
-            if !taken {
-                assert_eq!(before, after, "{log}: {outcome:?}");
-            }
-            // A file that has every stored message, and shows none again that another file took back.
-            let whole = had.len() <= n as usize && before.1.iter().all(|w| back.contains(&w.parse().unwrap()));
-            if whole {
-                let left: Vec<u32> = (1..=n).filter(|i| !back.contains(i)).collect();
-                assert!(taken, "{log}: {outcome:?}");
-                assert_eq!(words(&archive), parts(&left, &back), "{log}");
-            }
-            if taken {
-                for _ in 0..2 {
-                    let again = archive.import_batch(&now);
-                    assert!(again.as_ref().is_ok_and(|o| !o.applied), "{log}, unchanged: {again:?}");
-                    assert_eq!(stored(), after, "{log}, unchanged");
-                }
-            } else {
-                // The importer goes on from the reading that was accepted last.
-                break;
-            }
-        }
-    }
-}
-
 /// The numbers of the messages in the conversation and in the session next to it.
 fn numbers(archive: &Archive) -> [Vec<u32>; 2] {
     let page = archive.sessions_query(&SessionFilter::default()).unwrap();
@@ -355,34 +186,73 @@ fn a_copy_made_while_turns_were_taken_back_takes_nothing_from_the_chat() {
     }
 }
 
-/// Two files took back other turns, and one of them shows a turn again that the other took back too. It stays where
-/// it is, with its tokens.
+/// Each of two files says for itself what was taken back. A turn that one shows and the other took back is in both
+/// sessions, whichever file says so first.
 #[test]
-fn a_turn_that_another_file_took_back_too_keeps_its_tokens() {
-    let first = archive();
-    first.import_batch(&read("a", 5, &[3, 4], (1, 1), true)).unwrap();
-    for (revision, back) in [(1, &[3, 5][..]), (2, &[5]), (3, &[5])] {
-        let now = read("b", 6, back, (1, revision), true);
-        for applied in [true, false] {
-            let outcome = first.import_batch(&now).unwrap_or_else(|e| panic!("{revision}: {e}"));
-            assert_eq!(outcome.applied, applied, "{revision}");
-            assert_eq!(held(&first), [(false, vec![1, 2, 6], Some(3)), (true, vec![3, 4, 5], Some(3))], "{revision}");
+fn a_turn_that_only_one_of_two_files_took_back_is_in_both_sessions() {
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        let archive = archive();
+        archive.import_batch(&read(first, 5, &[3, 4], (1, 1), true)).unwrap();
+        for (revision, back, left) in [(1, &[3, 5][..], &[1, 2, 4, 6][..]), (2, &[5], &[1, 2, 3, 4, 6]), (3, &[5], &[1, 2, 3, 4, 6])] {
+            let now = read(second, 6, back, (1, revision), true);
+            for applied in [true, false] {
+                assert_eq!(archive.import_batch(&now).unwrap().applied, applied, "{first} {revision}");
+                assert_eq!(numbers(&archive), [left.to_vec(), vec![3, 4, 5]], "{first} {revision}");
+            }
         }
     }
-    // An older copy shows all of them. Only the one that it had taken back itself goes.
-    let second = archive();
-    for b in [read("a", 6, &[2], (1, 1), true), read("b", 4, &[4], (1, 1), true), read("b", 4, &[], (1, 2), true)] {
-        assert!(second.import_batch(&b).unwrap().applied);
+}
+
+/// The copy was made during a rewind, and is read before the original: "chat copy.jsonl" comes before "chat.jsonl".
+#[test]
+fn a_copy_that_is_read_first_takes_nothing_from_the_chat() {
+    for named in [true, false] {
+        for other_words in [false, true] {
+            let archive = archive();
+            let mut copy = read("b", 4, &[3, 4], (1, 1), named);
+            if other_words {
+                for m in &mut copy.sessions[1].messages {
+                    m.blocks = vec![ContentBlock::Text { text: format!("another {}", m.seq) }];
+                }
+            }
+            archive.import_batch(&copy).unwrap();
+            for (n, revision) in [(6, 1), (6, 1), (7, 2)] {
+                let outcome = archive.import_batch(&read("a", n, &[], (1, revision), named)).unwrap();
+                assert_eq!(outcome.refused, [""; 0], "{named} {other_words} {n}");
+                assert_eq!(numbers(&archive), [(1..=n).collect(), vec![3, 4]], "{named} {other_words} {n}");
+                assert!(!archive.import_batch(&copy).unwrap().applied);
+            }
+        }
     }
-    assert_eq!(held(&second), [(false, vec![1, 3, 4, 5, 6], Some(5)), (true, vec![2], Some(1))]);
+}
+/// The copy was made during a rewind that was undone in the original later.
+#[test]
+fn an_unchanged_copy_is_not_refused_after_the_rewind_was_undone() {
+    for named in [true, false] {
+        let archive = archive();
+        archive.import_batch(&read("a", 6, &[], (1, 1), named)).unwrap();
+        archive.import_batch(&read("a", 6, &[3, 4], (1, 2), named)).unwrap();
+        let copy = read("b", 6, &[3, 4], (1, 1), named);
+        archive.import_batch(&copy).unwrap();
+        for (n, revision) in [(7, 3), (8, 4)] {
+            assert!(archive.import_batch(&read("a", n, &[], (1, revision), named)).unwrap().applied, "{named}");
+            for _ in 0..2 {
+                assert!(!archive.import_batch(&copy).unwrap_or_else(|e| panic!("{named} {n}: {e}")).applied);
+                assert_eq!(numbers(&archive)[0], (1..=n).collect::<Vec<_>>(), "{named} {n}");
+            }
+        }
+    }
 }
 
 /// Two files of one chat. The second one is a copy that is made at any moment, and then both go on, with the same
-/// messages or with others. A message stays in the session it is in. It moves only when the file that is read says so.
+/// messages or with others. Either one is read first. A message stays in the session it is in, and moves only when the
+/// file that is read says so. No count is missing in the conversation. That of a message that moved can stay behind.
 #[test]
 fn a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is() {
     #[derive(Clone)]
     struct File { path: &'static str, n: u32, back: Vec<u32>, place: (u64, u64), own_after: u32 }
+    /// The words in the conversation and in the session next to it, and the tokens of each.
+    type Stored = [(Vec<String>, usize); 2];
     let seeds = std::env::var("ARMILLARY_SEEDS").unwrap_or("1-60".into());
     let (first, last) = seeds.split_once('-').expect("ARMILLARY_SEEDS is like 61-5000");
     for seed in first.parse::<u64>().unwrap()..=last.parse().unwrap() {
@@ -395,7 +265,6 @@ fn a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is() {
         };
         let named = seed % 3 > 0;
         let own_words = seed % 4 == 0;
-        // What a file says, and the words that it shows and that it says were taken back.
         let reading = |f: &File| {
             let mut b = read(f.path, f.n, &f.back, f.place, named);
             b.source.adapter_version = "2".into();
@@ -418,32 +287,31 @@ fn a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is() {
         };
         let word = |m: &Message| m.blocks[0].search_text().split(' ').next().unwrap().to_string();
         let archive = archive();
-        let tokens = std::cell::RefCell::new(vec![]);
-        let stored = || -> [Vec<String>; 2] {
-            tokens.borrow_mut().clear();
+        let stored = || -> Stored {
             let page = archive.sessions_query(&SessionFilter::default()).unwrap();
             [false, true].map(|back| {
-                page.items.iter().filter(|s| s.native_parent_id.is_some() == back).flat_map(|s| {
-                    let messages = archive.session_messages(&s.id).unwrap();
-                    assert!(messages.windows(2).all(|m| m[0].seq < m[1].seq));
-                    assert_eq!(s.turns as usize, messages.iter().filter(|m| m.role == "user").count());
-                    tokens.borrow_mut().push((back, s.usage.input_tokens.unwrap_or(0) as usize, messages.len()));
-                    messages.iter().map(word).collect::<Vec<_>>()
-                }).collect()
+                let Some(s) = page.items.iter().find(|s| s.native_parent_id.is_some() == back) else { return Default::default() };
+                let messages = archive.session_messages(&s.id).unwrap();
+                assert!(messages.windows(2).all(|m| m[0].seq < m[1].seq));
+                assert_eq!(s.turns as usize, messages.iter().filter(|m| m.role == "user").count());
+                (messages.iter().map(word).collect(), s.usage.input_tokens.unwrap_or(0) as usize)
             })
         };
+        let words = |s: Stored| s.map(|s| s.0);
         let mut files = vec![File { path: "a", n: 3 + below(3), back: vec![], place: (1, 1), own_after: 99 }];
-        let mut log = format!("seed {seed}, {named} {own_words}: a {}", files[0].n);
-        assert!(archive.import_batch(&reading(&files[0])).unwrap().applied);
-        for _ in 0..12 {
-            let mut i = below(files.len() as u32) as usize;
+        // What was accepted last of each file, unless it has changed since, and all that each one ever took back.
+        let (mut accepted, mut said) = ([None, None], [vec![], vec![]]);
+        let (mut changed, mut moved) = ([true, false], vec![]);
+        let mut log = format!("seed {seed}, {named} {own_words}");
+        for _ in 0..14 {
             if files.len() == 1 && below(3) == 0 {
                 let mut copy = files[0].clone();
                 (copy.path, copy.place) = ("b", (1, 1));
                 copy.own_after = if own_words { copy.n } else { 99 };
                 files.push(copy);
-                i = 1;
+                changed[1] = true;
             } else {
+                let i = below(files.len() as u32) as usize;
                 let f = &mut files[i];
                 match below(6) {
                     0..=2 => f.n = (f.n + 1 + below(2)).min(9),
@@ -456,50 +324,61 @@ fn a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is() {
                     }
                 }
                 f.place.1 += 1;
+                changed[i] = true;
             }
-            let f = &files[i];
-            log += &format!("; {} {:?} {} {:?}", f.path, f.place, f.n, f.back);
-            let before = stored();
-            let now = reading(f);
-            let outcome = archive.import_batch(&now);
-            let after = stored();
-            let [shown, back] = [false, true].map(|back| -> Vec<String> {
-                now.sessions.iter().filter(|s| s.session.native_parent_id.is_some() == back).flat_map(|s| s.messages.iter().map(word)).collect()
-            });
-            let about = format!("{log}: {before:?} became {after:?}, {outcome:?}");
-            // No count is lost. When neither file has all of the other, one that moved can also stay in the conversation.
-            let counted = |(back, tokens, messages): &(bool, usize, usize)| tokens == messages || (!back && tokens > messages);
-            assert!(tokens.borrow().iter().all(counted), "tokens {tokens:?}. {about}");
-            for (from, to, says) in [(0, 1, &back), (1, 0, &shown)] {
-                for w in &before[from] {
-                    assert!(after[from].contains(w) || (says.contains(w) && after[to].contains(w)), "{w} is gone. {about}");
+            // Not every change is read on its own.
+            let order = [[0, 1], [1, 0], [0, 0], [1, 1], [2, 2]][below(5) as usize];
+            for i in order {
+                if i >= files.len() || !std::mem::take(&mut changed[i]) {
+                    continue;
+                }
+                let f = &files[i];
+                log += &format!("; {} {:?} {} {:?}", f.path, f.place, f.n, f.back);
+                let before = stored();
+                let now = reading(f);
+                let outcome = archive.import_batch(&now);
+                let after = stored();
+                let taken = outcome.as_ref().is_ok_and(|o| o.applied && o.reason.is_none());
+                let about = format!("{log}: {before:?} became {after:?}, {outcome:?}");
+                let [shown, back] = [false, true].map(|back| -> Vec<String> {
+                    now.sessions.iter().filter(|s| s.session.native_parent_id.is_some() == back).flat_map(|s| s.messages.iter().map(word)).collect()
+                });
+                for (from, to, says) in [(0, 1, &back), (1, 0, &shown)] {
+                    for w in before[from].0.iter().filter(|w| !after[from].0.contains(w)) {
+                        assert!(says.contains(w) && after[to].0.contains(w), "{w} is gone. {about}");
+                        moved.push(w.clone());
+                    }
+                }
+                if taken {
+                    said[i].extend(back.iter().cloned());
+                    assert!(back.iter().all(|w| after[1].0.contains(w)), "not taken back. {about}");
+                    // An older copy, in the place of the file or beside it, can still show what was taken back since.
+                    let older = shown.iter().all(|w| before[0].0.contains(w) || before[1].0.contains(w));
+                    for w in shown.iter().filter(|w| !after[0].0.contains(w)) {
+                        assert!(before[1].0.contains(w) && (older || said[i].contains(w)), "{w} is left out. {about}");
+                    }
+                } else {
+                    assert_eq!(before, after, "changed. {about}");
+                }
+                let (left, tokens) = &after[0];
+                let behind = moved.iter().filter(|w| !left.contains(w)).count();
+                assert!((left.len()..=left.len() + behind).contains(tokens), "tokens. {about}");
+                accepted[i] = taken.then_some(now);
+                // Both are read again as they are. One that has what the other lost is asked for once more, and then
+                // nothing changes any more.
+                for round in 0..3 {
+                    for unchanged in accepted.iter().flatten() {
+                        let before = words(stored());
+                        let again = archive.import_batch(unchanged);
+                        let after = words(stored());
+                        let about = format!("unchanged {}. {about}, {again:?}: {before:?} became {after:?}", unchanged.source.source_path);
+                        let applied = again.as_ref().unwrap_or_else(|e| panic!("{e}: {about}")).applied;
+                        assert!(!applied || round < 2, "{about}");
+                        assert!(applied || before == after, "{about}");
+                        assert!(before.iter().flatten().all(|w| after.iter().flatten().any(|a| a == w)), "{about}");
+                    }
                 }
             }
-            if outcome.as_ref().is_ok_and(|o| o.applied && o.reason.is_none()) {
-                assert!(back.iter().all(|w| after[1].contains(w)), "{about}");
-                assert!(shown.iter().all(|w| after[0].contains(w) || before[1].contains(w)), "{about}");
-                let again = archive.import_batch(&now);
-                assert!(again.as_ref().is_ok_and(|o| !o.applied), "{about}, unchanged: {again:?}");
-                assert_eq!(stored(), after, "{about}, unchanged");
-            } else {
-                assert_eq!(before, after, "{about}");
-            }
-        }
-    }
-}
-
-/// Another history under the same number does not come between.
-#[test]
-fn a_shown_message_with_the_id_of_one_that_was_taken_back_needs_its_words() {
-    for anew in [true, false] {
-        let archive = archive();
-        archive.import_batch(&reading(6, &[], (1, 1), true, anew)).unwrap();
-        archive.import_batch(&reading(6, &[3, 4], (2, 1), true, anew)).unwrap();
-        let mut other = reading(4, &[], (3, 1), true, anew);
-        other.sessions[0].messages[2].blocks = vec![ContentBlock::Text { text: "foreign".into() }];
-        for _ in 0..2 {
-            assert_eq!(archive.import_batch(&other).unwrap().reason.as_deref(), Some("conflicting_sequence"));
-            assert_eq!(words(&archive), parts(&[1, 2, 5, 6], &[3, 4]));
         }
     }
 }
