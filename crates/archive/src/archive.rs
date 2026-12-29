@@ -771,6 +771,9 @@ impl Archive {
                     session.usage = earlier.with(&session)?;
                     replaced = Some(earlier);
                     keep_earlier(previous, &mut session);
+                } else if let Some(earlier) = said_by_another_too(tx, batch, &previous, &session)? {
+                    session.usage = earlier.with(&session)?;
+                    replaced = Some(earlier);
                 } else if let Some(earlier) = EarlierUsage::load(tx, &key, &session.id)? {
                     session.usage = earlier.with(&session)?;
                 }
@@ -2904,20 +2907,52 @@ fn bring_back(tx: &Transaction<'_>, batch: &ImportBatch) -> Result<()> {
         for m in &again {
             tx.run("DELETE FROM messages WHERE id=?1", params![m.id])?;
         }
-        if load_messages(tx, &back.id)?.is_empty() && !batch.sessions.iter().any(|other| other.session.id == back.id) {
+        let stay = load_messages(tx, &back.id)?;
+        if stay.is_empty() && !batch.sessions.iter().any(|other| other.session.id == back.id) {
             drop_session(tx, &back.id)?;
             continue;
         }
-        let counts = &n.session.usage.observations;
+        // An older copy can show the turns that stay here too. Their counts stay with them.
+        let stay_at: BTreeSet<_> = stay.iter().map(|m| m.at).collect();
+        let again_at: BTreeSet<_> = again.iter().map(|m| m.at).collect();
+        let mut counts = n.session.usage.observations.clone();
+        counts.retain(|o| again_at.contains(&o.at) || !stay_at.contains(&o.at));
         if let Some(mut earlier) = EarlierUsage::load(tx, &batch.source.key(), &back.id)? {
-            earlier.observations = without_counts(&earlier.observations, counts);
+            earlier.observations = without_counts(&earlier.observations, &counts);
             earlier.save(tx, &batch.source.key(), &back.id)?;
         }
-        let left = without_counts(&back.usage.observations, counts);
+        let left = without_counts(&back.usage.observations, &counts);
         back.usage = Usage::from_observations(left).map_err(ArchiveError::Invalid)?;
         finish_session(tx, &mut back)?;
     }
     Ok(())
+}
+/// This file does not say any more that some turns were taken back, but another one did, so they stay in the session
+/// for them. Gives the counts that stay with them, or none when there are no such turns.
+fn said_by_another_too(
+    tx: &Transaction<'_>,
+    batch: &ImportBatch,
+    previous: &Session,
+    back: &Session,
+) -> Result<Option<EarlierUsage>> {
+    let Some(n) = batch.sessions.iter().find(|n| is_taken_back_in(back, &n.session)) else { return Ok(None) };
+    let Some((_, stay)) = stored_as_taken_back(tx, &batch.source, &n.session, false)? else { return Ok(None) };
+    let mut earlier = EarlierUsage::load(tx, &batch.source.key(), &back.id)?.unwrap_or_else(|| EarlierUsage {
+        adapter_version: previous.provenance.adapter_version.clone(),
+        observations: vec![],
+    });
+    if earlier.adapter_version != previous.provenance.adapter_version {
+        return Ok(None);
+    }
+    let at: BTreeSet<_> = stay.iter().map(|m| m.at).collect();
+    let known = [&earlier.observations[..], &back.usage.observations].concat();
+    let mut left = without_counts(&previous.usage.observations, &known);
+    left.retain(|o| at.contains(&o.at));
+    if left.is_empty() {
+        return Ok(None);
+    }
+    earlier.observations.extend(left);
+    Ok(Some(earlier))
 }
 /// The counts of `all` without those that `taken` has too. An ID names the session as well, so the count and the
 /// time tell which ones are the same.

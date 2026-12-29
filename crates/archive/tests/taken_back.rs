@@ -355,6 +355,28 @@ fn a_copy_made_while_turns_were_taken_back_takes_nothing_from_the_chat() {
     }
 }
 
+/// Two files took back other turns, and one of them shows a turn again that the other took back too. It stays where
+/// it is, with its tokens.
+#[test]
+fn a_turn_that_another_file_took_back_too_keeps_its_tokens() {
+    let first = archive();
+    first.import_batch(&read("a", 5, &[3, 4], (1, 1), true)).unwrap();
+    for (revision, back) in [(1, &[3, 5][..]), (2, &[5]), (3, &[5])] {
+        let now = read("b", 6, back, (1, revision), true);
+        for applied in [true, false] {
+            let outcome = first.import_batch(&now).unwrap_or_else(|e| panic!("{revision}: {e}"));
+            assert_eq!(outcome.applied, applied, "{revision}");
+            assert_eq!(held(&first), [(false, vec![1, 2, 6], Some(3)), (true, vec![3, 4, 5], Some(3))], "{revision}");
+        }
+    }
+    // An older copy shows all of them. Only the one that it had taken back itself goes.
+    let second = archive();
+    for b in [read("a", 6, &[2], (1, 1), true), read("b", 4, &[4], (1, 1), true), read("b", 4, &[], (1, 2), true)] {
+        assert!(second.import_batch(&b).unwrap().applied);
+    }
+    assert_eq!(held(&second), [(false, vec![1, 3, 4, 5, 6], Some(5)), (true, vec![2], Some(1))]);
+}
+
 /// Two files of one chat. The second one is a copy that is made at any moment, and then both go on, with the same
 /// messages or with others. A message stays in the session it is in. It moves only when the file that is read says so.
 #[test]
@@ -381,6 +403,11 @@ fn a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is() {
                 s.session.provenance = b.source.clone();
                 for m in s.messages.iter_mut().filter(|m| m.seq > f.own_after) {
                     m.blocks = vec![ContentBlock::Text { text: format!("{}{}", f.path, m.seq) }];
+                    // Another message has another time.
+                    for o in s.session.usage.observations.iter_mut().filter(|o| o.at == m.at) {
+                        o.at = o.at.map(|t| t + 1);
+                    }
+                    m.at = m.at.map(|t| t + 1);
                     if named {
                         m.native_id = Some(format!("{}{}", f.path, m.seq));
                         m.id = normalized_message_id(&s.session.id, m.native_id.as_deref(), &b.source.key(), b.source.generation, m.seq);
@@ -391,13 +418,16 @@ fn a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is() {
         };
         let word = |m: &Message| m.blocks[0].search_text().split(' ').next().unwrap().to_string();
         let archive = archive();
+        let tokens = std::cell::RefCell::new(vec![]);
         let stored = || -> [Vec<String>; 2] {
+            tokens.borrow_mut().clear();
             let page = archive.sessions_query(&SessionFilter::default()).unwrap();
             [false, true].map(|back| {
                 page.items.iter().filter(|s| s.native_parent_id.is_some() == back).flat_map(|s| {
                     let messages = archive.session_messages(&s.id).unwrap();
                     assert!(messages.windows(2).all(|m| m[0].seq < m[1].seq));
                     assert_eq!(s.turns as usize, messages.iter().filter(|m| m.role == "user").count());
+                    tokens.borrow_mut().push((back, s.usage.input_tokens.unwrap_or(0) as usize, messages.len()));
                     messages.iter().map(word).collect::<Vec<_>>()
                 }).collect()
             })
@@ -437,6 +467,9 @@ fn a_chat_and_its_copy_that_both_go_on_keep_every_message_where_it_is() {
                 now.sessions.iter().filter(|s| s.session.native_parent_id.is_some() == back).flat_map(|s| s.messages.iter().map(word)).collect()
             });
             let about = format!("{log}: {before:?} became {after:?}, {outcome:?}");
+            // No count is lost. When neither file has all of the other, one that moved can also stay in the conversation.
+            let counted = |(back, tokens, messages): &(bool, usize, usize)| tokens == messages || (!back && tokens > messages);
+            assert!(tokens.borrow().iter().all(counted), "tokens {tokens:?}. {about}");
             for (from, to, says) in [(0, 1, &back), (1, 0, &shown)] {
                 for w in &before[from] {
                     assert!(after[from].contains(w) || (says.contains(w) && after[to].contains(w)), "{w} is gone. {about}");
