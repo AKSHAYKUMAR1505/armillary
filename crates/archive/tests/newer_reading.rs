@@ -595,6 +595,38 @@ fn a_call_that_an_older_reader_did_not_understand_needs_the_same_id() {
     }
 }
 
+/// Up to 0.1.8 Goose and Crush messages with only a picture or an error were stored with an empty text, hidden notes of
+/// Goose as words of the user, and commands and errors of OpenCode not at all, so what follows has another number now.
+#[test]
+fn what_a_newer_reader_finds_in_a_replaced_database_is_no_other_chat() {
+    let say = |id: &str, role: &str, words: &str| said(id, id.parse().unwrap(), role, text(words));
+    let old = || vec![say("1", "user", "ask"), say("2", "assistant", ""), say("3", "user", "<turn-context>"), say("5", "assistant", "answer")];
+    let error = || ContentBlock::Error { message: "timed out".into(), code: None };
+    let picture = || ContentBlock::Attachment { reference: "/w/a.png".into(), mime_type: Some("image/png".into()), label: None };
+    let command = || ContentBlock::ToolCall {
+        call_id: "sh".into(), native_id: Some("sh".into()), name: "shell".into(), input: serde_json::json!({"command": "pwd"}), files: vec![],
+    };
+    let new = |found: ContentBlock| vec![
+        say("1", "user", "ask"), said("2", 2, "assistant", found), say("3", "system", "<turn-context>"),
+        said("4", 4, "assistant", command()), say("5", "assistant", "answer"), say("6", "user", "go on"),
+    ];
+    for found in [error(), picture(), text("some words")] {
+        assert!(takes_the_place(old(), new(found.clone()), &[]), "{found:?}");
+        // Another history has another time or other words, or a message is missing.
+        let mut other_time = new(found.clone());
+        other_time[1].at = Some(1);
+        let mut other_words = new(found.clone());
+        other_words[2].blocks = vec![text("<other>")];
+        let mut other_role = new(found.clone());
+        other_role[4].role = "system".into();
+        let mut one_less = new(found);
+        one_less.remove(4);
+        for other in [other_time, other_words, other_role, one_less] {
+            assert!(!takes_the_place(old(), other.clone(), &[]), "{other:?}");
+        }
+    }
+}
+
 /// What was taken back in a conversation is a session of its own since 0.1.9. It is kept out together with the
 /// conversation, and then nothing is stored of it. The same file is tried again until it fits, and says so each time.
 #[test]
