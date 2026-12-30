@@ -586,6 +586,14 @@ impl Archive {
                 if held_elsewhere.contains_key(id) || moved_here.contains(id) || misfits.iter().any(|(m, _)| m.id == *id) {
                     continue;
                 }
+                if let Some(generation) = replaced {
+                    if !keeps_branches(&batch.source) {
+                        if let Some(seq) = conflicting_rewrite(tx, &key, generation, normalized)? {
+                            misfits.push((&normalized.session, Some(seq)));
+                            continue;
+                        }
+                    }
+                }
                 let left = Beside::load(tx, &key, normalized, replaced)?;
                 let mut fits = left.fits(tx, normalized, carried_on.contains(id))?;
                 // An older reader can have put the same messages in another order, or read less of them. A reading
@@ -1388,6 +1396,25 @@ fn only_got_shorter(tx: &Transaction<'_>, key: &str, generation: u64, normalized
     )?;
     let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
     Ok(accepted.iter().zip(&normalized.messages).all(|(a, b)| same_message(a, b)))
+}
+/// A non-growing rewrite cannot discard a different sequence while another live file still has the session.
+/// Unlike a prefix shortening, it cannot recover the missing messages by reading that file again.
+fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normalized: &NormalizedSession) -> Result<Option<u32>> {
+    let kept: u32 = tx.one(
+        "SELECT count(*) FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 AND restored=0
+         AND EXISTS (SELECT 1 FROM source_sessions o JOIN sources s ON s.source_key=o.source_key
+                     WHERE o.session_id=?1 AND o.source_key<>?2 AND s.tombstoned=0)",
+        params![normalized.session.id, key, generation as i64],
+        |r| r.get(0),
+    )?;
+    if kept == 0 || normalized.messages.len() > kept as usize {
+        return Ok(None);
+    }
+    let mut stmt = tx.prepare_cached(
+        "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 AND restored=0 ORDER BY seq",
+    )?;
+    let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
+    Ok(accepted.iter().zip(&normalized.messages).find_map(|(a, b)| (!same_message(a, b)).then_some(a.seq)))
 }
 fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
     let messages = load_messages(tx, &session.id)?;

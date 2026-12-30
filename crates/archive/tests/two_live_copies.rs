@@ -484,21 +484,143 @@ fn upgrading_after_the_owner_went_on_does_not_retry_a_divergent_backup() {
     }
 }
 
+/// A middle message can disappear or a summary can replace the beginning.
+fn nonprefix_rewrite(ids: bool, summary: bool, fewer: bool) -> ImportBatch {
+    let mut changed = first(5, 6, 2, "a.jsonl", ids);
+    if summary {
+        say(&mut changed, 0, "summary");
+        if fewer {
+            changed.sessions[0].messages.remove(1);
+        }
+    } else {
+        changed.sessions[0].messages.remove(2);
+    }
+    let session = &mut changed.sessions[0];
+    session.session.turns = session.messages.iter().filter(|m| m.role == "user").count() as u32;
+    let n = session.messages.len();
+    count(changed, n)
+}
+
+fn refused_rewrite_preserves_live_copy(ids: bool, changed: ImportBatch) {
+    let archive = archive();
+    let a = count(first(5, 5, 1, "a.jsonl", ids), 5);
+    let b = count(first(5, 5, 1, "b.jsonl", ids), 5);
+    archive.import_batch(&a).unwrap();
+    archive.import_batch(&b).unwrap();
+    let id = &a.sessions[0].session.id;
+    let before = archive.get_session(id).unwrap();
+    let stats = archive.stats().unwrap();
+    for _ in 0..2 {
+        let outcome = archive.import_batch(&changed).unwrap();
+        assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"), "{outcome:?}");
+        assert!(!outcome.applied);
+        assert_eq!(outcome.refused, [id.clone()]);
+        assert!(archive.diagnostics(&a.source.key()).unwrap().iter().any(|d| d.code == "conflicting_sequence"));
+        assert_eq!(archive.source_checkpoint(&a.source.key()).unwrap(), Some(a.source.clone()));
+        assert_eq!(archive.source_checkpoint(&b.source.key()).unwrap(), Some(b.source.clone()));
+        assert_eq!(archive.get_session(id).unwrap(), before);
+        assert_eq!(archive.session_messages(id).unwrap(), a.sessions[0].messages);
+        assert_eq!(archive.stats().unwrap(), stats);
+        assert_eq!(tokens(&archive), 50);
+        assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+        assert_eq!(found(&archive, "summary"), 0);
+        assert!(!archive.needs_reading(&b.source.key()).unwrap());
+        for old in [&b, &a] {
+            assert_eq!(archive.import_batch(old).unwrap().reason.as_deref(), Some("replay"));
+        }
+        assert_eq!(archive.session_messages(id).unwrap(), a.sessions[0].messages);
+        assert_eq!(tokens(&archive), 50);
+    }
+}
+
 #[test]
 fn dropping_a_middle_message_is_not_a_prefix_rewrite() {
     for ids in [true, false] {
-        let archive = archive();
-        let b = first(5, 5, 1, "b.jsonl", ids);
-        archive.import_batch(&first(5, 5, 1, "a.jsonl", ids)).unwrap();
-        archive.import_batch(&b).unwrap();
-        let mut changed = first(5, 6, 2, "a.jsonl", ids);
-        changed.sessions[0].messages.remove(2);
-        changed.sessions[0].session.turns = 2;
-        assert!(archive.import_batch(&changed).unwrap().applied);
-        assert!(!archive.needs_reading(&b.source.key()).unwrap());
-        assert_eq!(archive.import_batch(&b).unwrap().reason.as_deref(), Some("replay"));
-        assert_eq!(words(&archive), [1, 1, 0, 1, 1, 0]);
+        refused_rewrite_preserves_live_copy(ids, nonprefix_rewrite(ids, false, true));
     }
+}
+
+#[test]
+fn a_summary_with_fewer_or_as_many_messages_cannot_replace_a_live_copy() {
+    for ids in [true, false] {
+        for fewer in [true, false] {
+            refused_rewrite_preserves_live_copy(ids, nonprefix_rewrite(ids, true, fewer));
+        }
+    }
+}
+
+#[test]
+fn a_file_alone_can_still_replace_its_messages() {
+    for ids in [true, false] {
+        for deleted in [true, false] {
+            for (summary, fewer) in [(false, true), (true, true), (true, false)] {
+                let archive = archive();
+                let a = count(first(5, 5, 1, "a.jsonl", ids), 5);
+                archive.import_batch(&a).unwrap();
+                if deleted {
+                    let b = count(first(5, 5, 1, "b.jsonl", ids), 5);
+                    archive.import_batch(&b).unwrap();
+                    archive.confirm_source_deleted(&ConfirmedSourceDeletion {
+                        source: b.source,
+                        evidence: evidence("confirmed_source_deletion"),
+                    }).unwrap();
+                }
+                let changed = nonprefix_rewrite(ids, summary, fewer);
+                let id = &a.sessions[0].session.id;
+                assert!(archive.import_batch(&changed).unwrap().applied);
+                assert_eq!(archive.source_checkpoint(&a.source.key()).unwrap(), Some(changed.source.clone()));
+                assert_eq!(archive.session_messages(id).unwrap(), changed.sessions[0].messages);
+                let n = changed.sessions[0].messages.len();
+                assert_eq!(archive.stats().unwrap().messages, n as u64);
+                // Deleting a previously shared copy retains its accepted token counts.
+                assert_eq!(tokens(&archive), if deleted { 50 } else { n as u64 * 10 });
+                assert_eq!(found(&archive, "summary"), usize::from(summary));
+                assert_eq!(archive.import_batch(&changed).unwrap().reason.as_deref(), Some("replay"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shared_file_can_be_read_again_with_the_same_messages() {
+    let archive = archive();
+    let a = count(first(5, 5, 1, "a.jsonl", false), 5);
+    let b = count(first(5, 5, 1, "b.jsonl", false), 5);
+    archive.import_batch(&a).unwrap();
+    archive.import_batch(&b).unwrap();
+    let next = count(first(5, 6, 2, "a.jsonl", false), 5);
+    assert!(archive.import_batch(&next).unwrap().applied);
+    assert_eq!(archive.source_checkpoint(&a.source.key()).unwrap(), Some(next.source));
+    assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+}
+
+#[test]
+fn only_the_rewritten_session_is_refused() {
+    let archive = archive();
+    let a = count(first(5, 5, 1, "a.jsonl", true), 5);
+    let b = count(first(5, 5, 1, "b.jsonl", true), 5);
+    archive.import_batch(&a).unwrap();
+    archive.import_batch(&b).unwrap();
+    let mut changed = nonprefix_rewrite(true, false, true);
+    let mut other = first(1, 6, 2, "a.jsonl", true).sessions.remove(0);
+    other.session.provenance = changed.source.clone();
+    other.session.native_id = Some("other".into());
+    other.session.id = stable_session_id(&changed.source.store.id, "other");
+    for m in &mut other.messages {
+        m.session_id = other.session.id.clone();
+        m.id = stable_message_id(&m.session_id, m.native_id.as_deref().unwrap());
+        m.blocks = vec![ContentBlock::Text { text: "unrelated".into() }];
+    }
+    changed.sessions.push(other.clone());
+    let outcome = archive.import_batch(&changed).unwrap();
+    assert!(outcome.applied);
+    assert_eq!(outcome.reason.as_deref(), Some("conflicting_sequence"));
+    assert_eq!(outcome.refused, [a.sessions[0].session.id.clone()]);
+    assert_eq!(archive.session_messages(&a.sessions[0].session.id).unwrap(), a.sessions[0].messages);
+    assert_eq!(archive.session_messages(&other.session.id).unwrap(), other.messages);
+    assert_eq!(archive.stats().unwrap().messages, 6);
+    assert_eq!(tokens(&archive), 50);
+    assert_eq!(found(&archive, "unrelated"), 1);
 }
 
 #[test]
