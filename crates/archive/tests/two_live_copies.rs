@@ -549,6 +549,81 @@ fn a_summary_with_fewer_or_as_many_messages_cannot_replace_a_live_copy() {
     }
 }
 
+/// The number of messages can stay the same while the last one is still being written.
+#[test]
+fn a_last_message_that_grows_is_no_rewrite() {
+    for ids in [true, false] {
+        let archive = archive();
+        let a = count(first(5, 5, 1, "a.jsonl", ids), 5);
+        let b = count(first(5, 5, 1, "b.jsonl", ids), 5);
+        archive.import_batch(&a).unwrap();
+        archive.import_batch(&b).unwrap();
+        let mut next = count(first(5, 6, 2, "a.jsonl", ids), 5);
+        let ContentBlock::Text { text } = &mut next.sessions[0].messages[4].blocks[0] else { panic!("text") };
+        text.push_str(" and the rest");
+        let id = &next.sessions[0].session.id;
+        let outcome = archive.import_batch(&next).unwrap();
+        assert!(outcome.applied, "ids {ids}: {outcome:?}");
+        assert_eq!(archive.session_messages(id).unwrap(), next.sessions[0].messages);
+        assert_eq!(found(&archive, "rest"), 1);
+        assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+        assert_eq!(tokens(&archive), 50);
+        assert_eq!(archive.import_batch(&next).unwrap().reason.as_deref(), Some("replay"));
+    }
+}
+
+#[test]
+fn a_shorter_or_differently_timed_last_message_is_still_refused() {
+    for ids in [true, false] {
+        let mut shorter = count(first(5, 6, 2, "a.jsonl", ids), 5);
+        say(&mut shorter, 4, "canary5");
+        refused_rewrite_preserves_live_copy(ids, shorter);
+        let mut different_time = count(first(5, 6, 2, "a.jsonl", ids), 5);
+        say(&mut different_time, 4, "canary5 synthetic message and the rest");
+        different_time.sessions[0].messages[4].at = Some(1_700_000_100_000);
+        refused_rewrite_preserves_live_copy(ids, different_time);
+    }
+}
+
+/// A newer reader of the same file can sort all the old messages differently.
+fn reordered_reading(ids: bool) -> ImportBatch {
+    let mut next = count(first(5, 6, 2, "a.jsonl", ids), 5);
+    next.source.adapter_version = "2".into();
+    next.sessions[0].session.provenance = next.source.clone();
+    let messages = &mut next.sessions[0].messages;
+    messages.swap(1, 2);
+    (messages[1].seq, messages[2].seq) = (2, 3);
+    if ids { next } else { nameless(next) }
+}
+
+#[test]
+fn a_new_reader_can_reorder_the_messages_of_a_live_copy() {
+    for ids in [true, false] {
+        let archive = archive();
+        let a = count(first(5, 5, 1, "a.jsonl", ids), 5);
+        let b = count(first(5, 5, 1, "b.jsonl", ids), 5);
+        archive.import_batch(&a).unwrap();
+        archive.import_batch(&b).unwrap();
+        let next = reordered_reading(ids);
+        let id = &next.sessions[0].session.id;
+        let outcome = archive.import_batch(&next).unwrap();
+        assert!(outcome.applied, "ids {ids}: {outcome:?}");
+        assert_eq!(archive.session_messages(id).unwrap(), next.sessions[0].messages);
+        assert_eq!(words(&archive), [1, 1, 1, 1, 1, 0]);
+        assert_eq!(tokens(&archive), 50);
+        assert_eq!(archive.import_batch(&next).unwrap().reason.as_deref(), Some("replay"));
+    }
+}
+
+#[test]
+fn a_reordered_reading_that_loses_words_is_still_refused() {
+    for ids in [true, false] {
+        let mut changed = reordered_reading(ids);
+        say(&mut changed, 4, "summary");
+        refused_rewrite_preserves_live_copy(ids, changed);
+    }
+}
+
 #[test]
 fn a_file_alone_can_still_replace_its_messages() {
     for ids in [true, false] {

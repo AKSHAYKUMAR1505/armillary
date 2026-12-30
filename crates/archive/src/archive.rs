@@ -589,8 +589,11 @@ impl Archive {
                 if let Some(generation) = replaced {
                     if !keeps_branches(&batch.source) {
                         if let Some(seq) = conflicting_rewrite(tx, &key, generation, normalized)? {
-                            misfits.push((&normalized.session, Some(seq)));
-                            continue;
+                            // A newer reader may have put the same messages in another order.
+                            if !accounts_for(tx, &key, normalized, batch, &copies)? {
+                                misfits.push((&normalized.session, Some(seq)));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1414,7 +1417,9 @@ fn conflicting_rewrite(tx: &Transaction<'_>, key: &str, generation: u64, normali
         "SELECT payload FROM messages WHERE session_id=?1 AND source_key=?2 AND source_generation=?3 AND restored=0 ORDER BY seq",
     )?;
     let accepted: Vec<Message> = decode_rows(&mut stmt, params![normalized.session.id, key, generation as i64])?;
-    Ok(accepted.iter().zip(&normalized.messages).find_map(|(a, b)| (!same_message(a, b)).then_some(a.seq)))
+    // A message that only went on, such as the last one while it is being written, lost nothing.
+    let holds = |a: &Message, b: &Message| Accepted::new(a).is(|a| same_message(a, b) || (a.at == b.at && still_says(a, b, true)));
+    Ok(accepted.iter().zip(&normalized.messages).find_map(|(a, b)| (!holds(a, b)).then_some(a.seq)))
 }
 fn finish_session(tx: &Transaction<'_>, session: &mut Session) -> Result<()> {
     let messages = load_messages(tx, &session.id)?;
